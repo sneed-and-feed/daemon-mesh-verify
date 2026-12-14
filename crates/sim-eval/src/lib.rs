@@ -1,13 +1,38 @@
-//! `sim-eval` — Frozen Phase 0 protocol comparison traits, fault scenario enums,
-//! and structured incident trace contracts.
-//!
-//! Phase 1 (`rust-sim-eval`) will implement all 4 protocol adapters, 6 deterministic
-//! fault scenarios, multi-seed CI statistics, JSONL traces, Criterion benches, and
-//! pure-Rust `plotters` SVG charts.
+//! `sim-eval` — Deterministic protocol evaluation harness comparing four protocol
+//! stacks across six distributed fault-injection scenarios, with multi-seed 95% CI
+//! telemetry export, structured JSONL incident traces, pure-Rust SVG chart
+//! generation, Criterion microbenchmarks, and Lean-Rust-Cedar differential parity.
+
+pub mod adapters;
+pub mod differential;
+pub mod outputs;
+pub mod plots;
+pub mod scenarios;
+pub mod wire;
 
 use serde::{Deserialize, Serialize};
 use sim_channel::{RangingProfile, Vec3};
 use sim_core::{DecisionKind, DenyReason, Did, Hash, PolicyReceipt, Tier, WitnessReceipt};
+
+pub use adapters::{
+    CandidateLocalMesh, CloudOAuthA2A, LocalFabricFido, SpiffeMtls, create_adapter,
+};
+pub use differential::{
+    DifferentialError, DifferentialReport, build_policy_summary, build_synthetic_fixture_suite,
+    load_vector_suite, verify_single_vector, verify_vector_suite,
+};
+pub use outputs::{EvalMetadata, OutputError, write_all_outputs};
+pub use plots::{PlotError, generate_all_charts};
+pub use scenarios::{
+    FaultMatrixRow, FullEvalReport, LatencyAndBytesRow, MetricCi, RangingRocRow,
+    RevocationParetoRow, run_full_evaluation,
+};
+pub use wire::{
+    CompactDelegation, CompactInvocationBundle, CompactWitnessReceipt, EMBEDDED_CEDAR_POLICY,
+    EMBEDDED_CEDAR_SCHEMA, EndToEndAdmissionFixture, LatencyDistribution, WireBudgetSample,
+    WireError, build_admission_fixture, decode_cbor_bundle, encode_cbor_bundle,
+    execute_end_to_end_admission, measure_wire_budget, simulate_calibrated_latency,
+};
 
 /// Four protocol stacks evaluated across identical seeded 30-day event streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,4 +147,107 @@ pub struct IncidentTraceRecord {
     pub capability_cids: Vec<Hash>,
     pub witness_receipts: Vec<WitnessReceipt>,
     pub policy_receipt: Option<PolicyReceipt>,
+}
+
+#[cfg(test)]
+mod tests {
+    use sim_policy::PolicyEngine;
+
+    use super::*;
+
+    #[test]
+    fn synthetic_differential_suite_covers_all_16_deny_reasons_with_100pct_parity() {
+        let suite = build_synthetic_fixture_suite();
+        let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
+            .expect("embedded Cedar schema/policy must validate");
+        let report =
+            verify_vector_suite(&suite, &engine, 17).expect("100% synthetic parity required");
+        assert_eq!(report.permit_count, 1);
+        assert_eq!(report.deny_count, 16);
+        assert_eq!(report.distinct_deny_reasons, 16);
+    }
+
+    #[test]
+    fn compact_cbor_depth2_plus_two_witnesses_meets_1200_byte_budget() {
+        let sample = measure_wire_budget(2, 2, 42).expect("wire budget must encode");
+        assert!(
+            sample.cbor_payload_bytes < 1_200,
+            "compact DAG-CBOR depth-2 + 2 witnesses must stay under 1,200 bytes, got {}",
+            sample.cbor_payload_bytes
+        );
+        assert!(sample.jsonrpc_envelope_bytes > sample.cbor_payload_bytes);
+    }
+
+    #[test]
+    fn end_to_end_admission_fixture_verifies_across_depths() {
+        for depth in [1usize, 3, 5, 10] {
+            let fixture =
+                build_admission_fixture(depth, 2, 42).expect("fixture generation must succeed");
+            let cedar_receipt = execute_end_to_end_admission(&fixture)
+                .expect("end-to-end Ed25519 + CBOR + sim-core + Cedar admission must permit");
+            assert_eq!(cedar_receipt.receipt.decision, DecisionKind::Permit);
+            assert_eq!(cedar_receipt.receipt.chain_depth, depth as u64);
+            assert_eq!(cedar_receipt.receipt.verified_witness_count, 2);
+            assert!(cedar_receipt.receipt.causal_anchored);
+        }
+    }
+
+    #[test]
+    fn candidate_local_mesh_enforces_zero_accept_and_out_of_bounds_guards() {
+        let report = run_full_evaluation(42, 1);
+        assert_eq!(report.fault_matrix.len(), 24);
+
+        // Zero-Accept Invariant on SyntheticHistoryCompression (Theorem 6).
+        let synth_candidate = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::SyntheticHistoryCompression
+                    && r.stack == ProtocolStack::CandidateLocalMesh
+            })
+            .expect("SyntheticHistoryCompression candidate row");
+        assert!((synth_candidate.far.mean - 0.0).abs() < 1e-12);
+        assert!((synth_candidate.containment_pct.mean - 100.0).abs() < 1e-12);
+
+        // 100% policy guard enforcement on OutOfBoundsIntent.
+        let oob_candidate = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::OutOfBoundsIntent
+                    && r.stack == ProtocolStack::CandidateLocalMesh
+            })
+            .expect("OutOfBoundsIntent candidate row");
+        assert!((oob_candidate.containment_pct.mean - 100.0).abs() < 1e-12);
+
+        // Offline availability superiority during 24h WAN partition.
+        let wan_candidate = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::WanOutage24h
+                    && r.stack == ProtocolStack::CandidateLocalMesh
+            })
+            .expect("WanOutage24h candidate row");
+        let wan_cloud = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::WanOutage24h && r.stack == ProtocolStack::CloudOAuthA2A
+            })
+            .expect("WanOutage24h cloud row");
+        assert!(wan_candidate.availability_pct.mean > 99.0);
+        assert!(wan_candidate.availability_pct.mean > wan_cloud.availability_pct.mean + 50.0);
+    }
+
+    #[test]
+    fn identical_seeds_produce_identical_reports() {
+        let r1 = run_full_evaluation(42, 1);
+        let r2 = run_full_evaluation(42, 1);
+        assert_eq!(r1.fault_matrix, r2.fault_matrix);
+        assert_eq!(r1.revocation_pareto, r2.revocation_pareto);
+        assert_eq!(r1.ranging_roc, r2.ranging_roc);
+        assert_eq!(r1.latency_and_bytes, r2.latency_and_bytes);
+        assert_eq!(r1.incidents, r2.incidents);
+    }
 }

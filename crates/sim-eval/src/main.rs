@@ -1,6 +1,8 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser;
+use sim_eval::{EvalMetadata, generate_all_charts, run_full_evaluation, write_all_outputs};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -8,30 +10,54 @@ use clap::Parser;
     about = "Deterministic offline-first inter-daemon capability & co-presence evaluator"
 )]
 struct Cli {
-    /// Single deterministic seed for byte-identical replay (Gate 6).
+    /// Starting deterministic seed for reproducible replay (Gate 6).
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
-    /// Number of consecutive seeds for multi-seed mean ± 95% CI evaluation.
+    /// Optional number of consecutive seeds (`seed..seed+n`) for mean and 95% CI output.
     #[arg(long)]
-    seeds: Option<u64>,
+    seeds: Option<usize>,
 
-    /// Emit deterministic pure-Rust SVG charts under `<out-dir>/charts/`.
+    /// Emit deterministic pure-Rust SVG charts under `<out>/charts/`.
     #[arg(long, default_value_t = false)]
     plots: bool,
 
     /// Output directory for CSVs, JSONL traces, and SVG charts.
-    #[arg(long, default_value = "../results")]
-    out_dir: PathBuf,
+    #[arg(long = "out", alias = "out-dir", default_value = "../results")]
+    out: PathBuf,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    let seed_count = cli.seeds.unwrap_or(1).max(1);
+    let meta = EvalMetadata::resolve(cli.seed, seed_count);
+
+    let report = run_full_evaluation(cli.seed, seed_count);
+
+    if let Err(err) = write_all_outputs(&cli.out, &meta, &report) {
+        eprintln!("sim-eval output error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if cli.plots
+        && let Err(err) = generate_all_charts(&cli.out, &report)
+    {
+        eprintln!("sim-eval plot generation error: {err}");
+        return ExitCode::FAILURE;
+    }
+
     println!(
-        "sim-eval Phase 0 stub (seed={}, seeds={:?}, plots={}, out_dir={})",
-        cli.seed,
-        cli.seeds,
+        "sim-eval complete: {} | git_sha={} | lean_toolchain={} | matrix_rows={} | pareto_rows={} | roc_rows={} | incidents={} | plots={} | out={}",
+        meta.seed_spec,
+        meta.git_sha,
+        meta.lean_toolchain,
+        report.fault_matrix.len(),
+        report.revocation_pareto.len(),
+        report.ranging_roc.len(),
+        report.incidents.len(),
         cli.plots,
-        cli.out_dir.display()
+        cli.out.display()
     );
+
+    ExitCode::SUCCESS
 }

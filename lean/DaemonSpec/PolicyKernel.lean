@@ -125,4 +125,75 @@ def evaluateIntent (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest
     causalAnchored := anchored
   }
 
+/-! ### PolicyKernel Unpacking Lemmas -/
+
+theorem causalAnchorResolved_iff (st : NodeState) (req : IntentRequest) :
+    causalAnchorResolved st req = true ↔
+      ∃ anchorHash, req.causalAnchor = some anchorHash ∧ hasKnownEpoch st anchorHash = true := by
+  unfold causalAnchorResolved
+  cases req.causalAnchor with
+  | none => simp
+  | some h => simp
+
+theorem validateWitnesses_none_elim
+    {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest} {anchorHash : Hash}
+    (h : validateWitnesses oracle st req anchorHash = none) :
+    st.quorumK ≥ 1 ∧
+    (qualifiedWitnessDids oracle st req.invoker anchorHash req.now req.witnesses).length ≥ st.quorumK := by
+  unfold validateWitnesses at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  dsimp only at h
+  split at h <;> try contradiction
+  rename_i hK _ _ _ _ _ hLen
+  simp only [beq_iff_eq] at hK
+  omega
+
+theorem admit_high_permit_elim
+    {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest}
+    (hTier : req.tier = .High)
+    (hPermit : admit oracle st req = .Permit) :
+    validChain oracle st req.chain req.invoker req.requiredScope req.now = true ∧
+    ∃ anchorHash,
+      req.causalAnchor = some anchorHash ∧
+      hasKnownEpoch st anchorHash = true ∧
+      validateWitnesses oracle st req anchorHash = none ∧
+      req.policyForbidFlag = false ∧
+      req.biometricRecent = true := by
+  unfold admit at hPermit
+  cases hVal : validateChain oracle st req.chain req.invoker req.requiredScope req.now with
+  | some r =>
+      simp [hVal] at hPermit
+  | none =>
+      simp only [hVal, hTier] at hPermit
+      cases hAnc : req.causalAnchor with
+      | none =>
+          simp [hAnc] at hPermit
+      | some anchorHash =>
+          simp only [hAnc] at hPermit
+          cases hKnown : hasKnownEpoch st anchorHash with
+          | false =>
+              simp [hKnown] at hPermit
+          | true =>
+              simp only [hKnown, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hPermit
+              cases hWit : validateWitnesses oracle st req anchorHash with
+              | some r =>
+                  simp [hWit] at hPermit
+              | none =>
+                  simp only [hWit] at hPermit
+                  cases hForbid : req.policyForbidFlag with
+                  | true =>
+                      simp [hForbid] at hPermit
+                  | false =>
+                      cases hBio : req.biometricRecent with
+                      | false =>
+                          simp [hForbid, hBio] at hPermit
+                      | true =>
+                          exact ⟨(validChain_iff_validateChain_none ..).mpr hVal,
+                            anchorHash, rfl, hKnown, hWit, rfl, rfl⟩
+
 end DaemonSpec

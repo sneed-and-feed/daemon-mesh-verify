@@ -1,0 +1,20 @@
+# Lean 4 build outputs
+lean/.lake/build/
+lean/.lake/packages/
+lean/lake-packages/
+
+# Rust / Cargo build outputs
+crates/target/
+
+# Temporary Gate 6 replay directories and scratch outputs
+results_run*/
+*.tmp
+*.bak
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

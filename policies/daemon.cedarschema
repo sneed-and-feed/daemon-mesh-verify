@@ -1,0 +1,32 @@
+// Frozen Phase 0 Cedar 4.15 Schema for DaemonMesh PolicyKernel
+// Mirrors DaemonSpec.PolicyKernel and Rust sim-core / sim-policy.
+
+namespace DaemonMesh {
+  entity Daemon = {
+    did: Long,
+    revoked: Bool,
+    equivocating: Bool,
+  };
+
+  entity IntentTarget = {
+    resourceId: Long,
+    requiredTier: String,
+  };
+
+  action "InvokeLow", "InvokeMedium", "InvokeHigh" appliesTo {
+    principal: [Daemon],
+    resource: [IntentTarget],
+    context: {
+      chainValid: Bool,
+      revoked: Bool,
+      hasEquivocator: Bool,
+      causalAnchored: Bool,
+      quorumK: Long,
+      witnessCount: Long,
+      witnessInRange: Bool,
+      witnessFresh: Bool,
+      biometricRecent: Bool,
+      policyForbidFlag: Bool,
+    }
+  };
+}

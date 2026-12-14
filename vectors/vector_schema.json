@@ -1,0 +1,337 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daemon-mesh-verify.local/schemas/vector_schema.json",
+  "title": "DaemonSpec Golden Vector Suite",
+  "description": "Frozen Phase 0 JSON contract shared 1:1 between Lean 4 DaemonSpec, Rust sim-core, and Cedar sim-policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "leanToolchain",
+    "seed",
+    "vectorCount",
+    "vectors"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "leanToolchain": {
+      "type": "string",
+      "const": "leanprover/lean4:v4.36.0"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "vectorCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "vectors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GoldenVector"
+      }
+    }
+  },
+  "$defs": {
+    "UInt64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "Tier": {
+      "type": "string",
+      "enum": [
+        "Low",
+        "Medium",
+        "High"
+      ]
+    },
+    "DecisionKind": {
+      "type": "string",
+      "enum": [
+        "Permit",
+        "Deny"
+      ]
+    },
+    "DenyReason": {
+      "type": "string",
+      "description": "Canonical 16-variant DenyReason enum. Precedence order in PolicyKernel.admit: 1. EmptyOrMalformedChain, 2. CyclicChain, 3. ChainDepthExceeded, 4. InvalidSignature (chain), 5. RevokedCid, 6. RevokedIssuer, 7. EquivocatingActor (chain), 8. NotYetValid, 9. ExpiredDelegation, 10. ScopeEscalation, 11. MissingCausalAnchor (Medium/High), 12a. InsufficientWitnessQuorum (quorumK == 0 on High), 12b. InvalidSignature (witness), 12c. RevokedWitness, 12d. EquivocatingActor (witness), 12e. WitnessOutOfRange, 12f. WitnessStale, 12g. InsufficientWitnessQuorum (qualified < quorumK), 13. PolicyForbid.",
+      "enum": [
+        "InvalidSignature",
+        "EmptyOrMalformedChain",
+        "CyclicChain",
+        "ChainDepthExceeded",
+        "ExpiredDelegation",
+        "NotYetValid",
+        "ScopeEscalation",
+        "RevokedCid",
+        "RevokedIssuer",
+        "RevokedWitness",
+        "EquivocatingActor",
+        "InsufficientWitnessQuorum",
+        "WitnessOutOfRange",
+        "WitnessStale",
+        "MissingCausalAnchor",
+        "PolicyForbid"
+      ]
+    },
+    "ScopeEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "resourceMask"],
+      "properties": {
+        "action": { "$ref": "#/$defs/UInt64" },
+        "resourceMask": { "$ref": "#/$defs/UInt64" }
+      }
+    },
+    "Sig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signer", "payloadHash", "tag"],
+      "properties": {
+        "signer": { "$ref": "#/$defs/UInt64" },
+        "payloadHash": { "$ref": "#/$defs/UInt64" },
+        "tag": { "$ref": "#/$defs/UInt64" }
+      }
+    },
+    "OracleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signer", "payloadHash"],
+      "properties": {
+        "signer": { "$ref": "#/$defs/UInt64" },
+        "payloadHash": { "$ref": "#/$defs/UInt64" }
+      }
+    },
+    "Delegation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cid",
+        "issuer",
+        "audience",
+        "scope",
+        "notBefore",
+        "expiry",
+        "parentCid",
+        "sig"
+      ],
+      "properties": {
+        "cid": { "$ref": "#/$defs/UInt64" },
+        "issuer": { "$ref": "#/$defs/UInt64" },
+        "audience": { "$ref": "#/$defs/UInt64" },
+        "scope": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ScopeEntry" }
+        },
+        "notBefore": { "$ref": "#/$defs/UInt64" },
+        "expiry": { "$ref": "#/$defs/UInt64" },
+        "parentCid": {
+          "oneOf": [
+            { "$ref": "#/$defs/UInt64" },
+            { "type": "null" }
+          ]
+        },
+        "sig": { "$ref": "#/$defs/Sig" }
+      }
+    },
+    "WitnessReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "witness",
+        "subject",
+        "epochHash",
+        "distanceCm",
+        "timestamp",
+        "sig"
+      ],
+      "properties": {
+        "witness": { "$ref": "#/$defs/UInt64" },
+        "subject": { "$ref": "#/$defs/UInt64" },
+        "epochHash": { "$ref": "#/$defs/UInt64" },
+        "distanceCm": { "$ref": "#/$defs/UInt64" },
+        "timestamp": { "$ref": "#/$defs/UInt64" },
+        "sig": { "$ref": "#/$defs/Sig" }
+      }
+    },
+    "EpochHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "author",
+        "seq",
+        "parents",
+        "witnessCountersigs",
+        "timestamp",
+        "rootHash",
+        "sig"
+      ],
+      "properties": {
+        "author": { "$ref": "#/$defs/UInt64" },
+        "seq": { "$ref": "#/$defs/UInt64" },
+        "parents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
+        "witnessCountersigs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WitnessReceipt" }
+        },
+        "timestamp": { "$ref": "#/$defs/UInt64" },
+        "rootHash": { "$ref": "#/$defs/UInt64" },
+        "sig": { "$ref": "#/$defs/Sig" }
+      }
+    },
+    "NodeState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "localClock",
+        "revokedCids",
+        "revokedDids",
+        "trustedWitnesses",
+        "knownEpochs",
+        "equivocators",
+        "quorumK",
+        "maxChainDepth",
+        "radiusCm",
+        "maxWitnessAgeSec"
+      ],
+      "properties": {
+        "localClock": { "$ref": "#/$defs/UInt64" },
+        "revokedCids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
+        "revokedDids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
+        "trustedWitnesses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
+        "knownEpochs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EpochHeader" }
+        },
+        "equivocators": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
+        "quorumK": { "$ref": "#/$defs/UInt64" },
+        "maxChainDepth": { "$ref": "#/$defs/UInt64" },
+        "radiusCm": { "$ref": "#/$defs/UInt64" },
+        "maxWitnessAgeSec": { "$ref": "#/$defs/UInt64" }
+      }
+    },
+    "IntentRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "invoker",
+        "tier",
+        "requiredScope",
+        "now",
+        "chain",
+        "witnesses",
+        "causalAnchor",
+        "biometricRecent",
+        "policyForbidFlag"
+      ],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/UInt64" },
+        "invoker": { "$ref": "#/$defs/UInt64" },
+        "tier": { "$ref": "#/$defs/Tier" },
+        "requiredScope": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ScopeEntry" }
+        },
+        "now": { "$ref": "#/$defs/UInt64" },
+        "chain": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Delegation" }
+        },
+        "witnesses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WitnessReceipt" }
+        },
+        "causalAnchor": {
+          "oneOf": [
+            { "$ref": "#/$defs/UInt64" },
+            { "type": "null" }
+          ]
+        },
+        "biometricRecent": { "type": "boolean" },
+        "policyForbidFlag": { "type": "boolean" }
+      }
+    },
+    "PolicyReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "decision",
+        "denyReason",
+        "evaluatedAt",
+        "verifiedWitnessCount",
+        "chainDepth",
+        "causalAnchored"
+      ],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/UInt64" },
+        "decision": { "$ref": "#/$defs/DecisionKind" },
+        "denyReason": {
+          "oneOf": [
+            { "$ref": "#/$defs/DenyReason" },
+            { "type": "null" }
+          ]
+        },
+        "evaluatedAt": { "$ref": "#/$defs/UInt64" },
+        "verifiedWitnessCount": { "$ref": "#/$defs/UInt64" },
+        "chainDepth": { "$ref": "#/$defs/UInt64" },
+        "causalAnchored": { "type": "boolean" }
+      }
+    },
+    "GoldenVector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "category",
+        "description",
+        "validSignatures",
+        "state",
+        "request",
+        "expectedDecision",
+        "expectedDenyReason",
+        "expectedReceipt"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "category": { "type": "string", "enum": ["boundary", "fuzz"] },
+        "description": { "type": "string" },
+        "validSignatures": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OracleEntry" }
+        },
+        "state": { "$ref": "#/$defs/NodeState" },
+        "request": { "$ref": "#/$defs/IntentRequest" },
+        "expectedDecision": { "$ref": "#/$defs/DecisionKind" },
+        "expectedDenyReason": {
+          "oneOf": [
+            { "$ref": "#/$defs/DenyReason" },
+            { "type": "null" }
+          ]
+        },
+        "expectedReceipt": { "$ref": "#/$defs/PolicyReceipt" }
+      }
+    }
+  }
+}

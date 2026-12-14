@@ -1,0 +1,17 @@
+[package]
+name = "sim-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+symcc = ["dep:cedar-policy-symcc"]
+
+[dependencies]
+sim-core.workspace = true
+cedar-policy.workspace = true
+cedar-policy-symcc = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

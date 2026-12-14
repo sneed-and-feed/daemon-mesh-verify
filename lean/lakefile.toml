@@ -1,0 +1,14 @@
+name = "daemon_spec"
+version = "0.1.0"
+defaultTargets = ["DaemonSpec", "export_vectors"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "DaemonSpec"
+
+[[lean_exe]]
+name = "export_vectors"
+root = "DaemonSpec.ExportVectors"

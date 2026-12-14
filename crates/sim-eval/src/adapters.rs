@@ -1,0 +1,801 @@
+//! Four deterministic `ProtocolAdapter` implementations sharing the same virtual-clock
+//! event stream:
+//! 1. `CloudOAuthA2A`: A2A JSON-RPC + cloud IdP short-lived bearer tokens (WAN-dependent).
+//! 2. `SpiffeMtls`: Local X.509 SVID workload certificates + mTLS (no spatial proximity guard).
+//! 3. `LocalFabricFido`: Local fabric + single-device biometric unlock (no cross-domain attenuation).
+//! 4. `CandidateLocalMesh`: Local A2A v1.0 + `sim-core` capability chains + Causal Co-Presence
+//!    DAG + opportunistic CRDT gossip + Time-Hopped UWB 2-of-3 witness quorum + `cedar-policy`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use sim_channel::{
+    GossipConfig, GossipNetwork, NS_PER_MIN, NS_PER_SEC, RangingChannelConfig, RangingProfile,
+    analytical_far_frr, standard_dids,
+};
+use sim_core::{
+    DecisionKind, Delegation, DenyReason, Did, EpochHeader, Hash, IntentRequest, NodeState,
+    ScopeEntry, Sig, Tier, WitnessReceipt, delegation_payload_hash, epoch_payload_hash,
+    evaluate_intent, witness_payload_hash,
+};
+use sim_policy::PolicyEngine;
+
+use crate::differential::build_policy_summary;
+use crate::wire::{EMBEDDED_CEDAR_POLICY, EMBEDDED_CEDAR_SCHEMA};
+use crate::{EvalOutcome, FaultScenario, ProtocolAdapter, ProtocolStack, SimEvalRequest};
+
+const GENESIS_ANCHOR_HASH: Hash = 0x0001_0001;
+
+fn default_mesh_dids() -> Vec<Did> {
+    use standard_dids::*;
+    vec![
+        WEARABLE,
+        PHONE,
+        VEHICLE_HEAD_UNIT,
+        HOME_HUB,
+        OFFICE_WORKSTATION,
+        WITNESS_HOME,
+        WITNESS_OFFICE,
+        WITNESS_MOBILE_BADGE,
+        PEER_RELAY_A,
+        PEER_RELAY_B,
+        PEER_RELAY_C,
+        PEER_RELAY_D,
+    ]
+}
+
+fn default_trusted_witnesses() -> Vec<Did> {
+    use standard_dids::*;
+    vec![WITNESS_HOME, WITNESS_OFFICE, WITNESS_MOBILE_BADGE]
+}
+
+/// Deterministic helper computing a baseline wire budget per stack.
+#[must_use]
+const fn stack_wire_bytes(stack: ProtocolStack, witness_count: usize) -> usize {
+    match stack {
+        ProtocolStack::CloudOAuthA2A => 1_850,
+        ProtocolStack::SpiffeMtls => 2_420,
+        ProtocolStack::LocalFabricFido => 1_120,
+        ProtocolStack::CandidateLocalMesh => 420 + witness_count * 124,
+    }
+}
+
+/// Deterministic helper computing a baseline verification latency (microseconds) per stack.
+#[must_use]
+const fn stack_latency_us(stack: ProtocolStack, wan_connected: bool) -> u64 {
+    match stack {
+        ProtocolStack::CloudOAuthA2A => {
+            if wan_connected {
+                42_000
+            } else {
+                250_000
+            }
+        }
+        ProtocolStack::SpiffeMtls => 1_850,
+        ProtocolStack::LocalFabricFido => 1_400,
+        ProtocolStack::CandidateLocalMesh => 740,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CloudOAuthA2A Adapter
+// ---------------------------------------------------------------------------
+
+/// Cloud IdP short-lived OAuth2 bearer token + A2A JSON-RPC adapter.
+/// Requires WAN connectivity for token refresh and centralized revocation introspection.
+#[derive(Debug, Clone)]
+pub struct CloudOAuthA2A {
+    rng: ChaCha8Rng,
+    token_ttl_ns: u64,
+    last_wan_refresh_ns: BTreeMap<Did, u64>,
+    cloud_revoked_dids: BTreeSet<Did>,
+    cloud_revoked_cids: BTreeSet<Hash>,
+    cached_revoked_dids: BTreeSet<Did>,
+    cached_revoked_cids: BTreeSet<Hash>,
+}
+
+impl CloudOAuthA2A {
+    #[must_use]
+    pub fn new(seed: u64, token_ttl_sec: u64) -> Self {
+        let mut adapter = Self {
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            token_ttl_ns: token_ttl_sec.saturating_mul(NS_PER_SEC),
+            last_wan_refresh_ns: BTreeMap::new(),
+            cloud_revoked_dids: BTreeSet::new(),
+            cloud_revoked_cids: BTreeSet::new(),
+            cached_revoked_dids: BTreeSet::new(),
+            cached_revoked_cids: BTreeSet::new(),
+        };
+        adapter.reset(seed);
+        adapter
+    }
+
+    pub fn set_ttl_sec(&mut self, ttl_sec: u64) {
+        self.token_ttl_ns = ttl_sec.saturating_mul(NS_PER_SEC);
+    }
+}
+
+impl ProtocolAdapter for CloudOAuthA2A {
+    fn stack(&self) -> ProtocolStack {
+        ProtocolStack::CloudOAuthA2A
+    }
+
+    fn reset(&mut self, seed: u64) {
+        self.rng = ChaCha8Rng::seed_from_u64(seed ^ 0xC100_0001);
+        self.last_wan_refresh_ns.clear();
+        self.cloud_revoked_dids.clear();
+        self.cloud_revoked_cids.clear();
+        self.cached_revoked_dids.clear();
+        self.cached_revoked_cids.clear();
+    }
+
+    fn on_gossip_sync(&mut self, _time_ns: u64, _peer_a: Did, _peer_b: Did) {
+        // CloudOAuthA2A does not perform peer-to-peer offline CRDT anti-entropy gossip.
+    }
+
+    fn on_device_revoked(&mut self, _time_ns: u64, did: Did, cid: Option<Hash>) {
+        self.cloud_revoked_dids.insert(did);
+        if let Some(c) = cid {
+            self.cloud_revoked_cids.insert(c);
+        }
+    }
+
+    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+        let latency_us = stack_latency_us(self.stack(), req.wan_connected);
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+
+        // When WAN is reachable, cloud introspection refreshes tokens and revocation caches.
+        if req.wan_connected {
+            self.cached_revoked_dids
+                .extend(self.cloud_revoked_dids.iter().copied());
+            self.cached_revoked_cids
+                .extend(self.cloud_revoked_cids.iter().copied());
+            self.last_wan_refresh_ns.insert(req.actor, req.time_ns);
+        } else {
+            let last_refresh = self
+                .last_wan_refresh_ns
+                .get(&req.actor)
+                .copied()
+                .unwrap_or(0);
+            if req.time_ns.saturating_sub(last_refresh) > self.token_ttl_ns {
+                return EvalOutcome {
+                    decision: DecisionKind::Deny,
+                    deny_reason: Some(DenyReason::ExpiredDelegation),
+                    latency_us,
+                    wire_bytes,
+                    receipt: None,
+                };
+            }
+        }
+
+        // Check known revocation cache (updated only when WAN is connected).
+        if self.cached_revoked_dids.contains(&req.actor) {
+            return EvalOutcome {
+                decision: DecisionKind::Deny,
+                deny_reason: Some(DenyReason::RevokedIssuer),
+                latency_us,
+                wire_bytes,
+                receipt: None,
+            };
+        }
+        if req
+            .capability_cids
+            .iter()
+            .any(|c| self.cached_revoked_cids.contains(c))
+        {
+            return EvalOutcome {
+                decision: DecisionKind::Deny,
+                deny_reason: Some(DenyReason::RevokedCid),
+                latency_us,
+                wire_bytes,
+                receipt: None,
+            };
+        }
+
+        // Out-of-bounds intent: Cloud OAuth enforces coarse scopes when WAN is connected
+        // (blocking ~65% of schema violations), but lacks local Cedar parameter guards offline.
+        if req.is_out_of_bounds_params {
+            let guard_prob = if req.wan_connected { 0.65 } else { 0.15 };
+            if self.rng.gen_range(0.0_f64..1.0_f64) < guard_prob {
+                return EvalOutcome {
+                    decision: DecisionKind::Deny,
+                    deny_reason: Some(DenyReason::PolicyForbid),
+                    latency_us,
+                    wire_bytes,
+                    receipt: None,
+                };
+            }
+        }
+
+        // CloudOAuthA2A lacks physical witness quorum and causal epoch anchoring.
+        EvalOutcome {
+            decision: DecisionKind::Permit,
+            deny_reason: None,
+            latency_us,
+            wire_bytes,
+            receipt: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. SpiffeMtls Adapter
+// ---------------------------------------------------------------------------
+
+/// Workload SVID X.509 certificate + local mTLS verification adapter.
+/// Operates offline until SVID TTL expires, but lacks physical proximity quorum,
+/// causal epoch anchoring, and fine-grained Cedar parameter guards.
+#[derive(Debug, Clone)]
+pub struct SpiffeMtls {
+    rng: ChaCha8Rng,
+    svid_ttl_ns: u64,
+    last_svid_issue_ns: BTreeMap<Did, u64>,
+    crl_revoked_dids: BTreeSet<Did>,
+    local_crl_dids: BTreeSet<Did>,
+}
+
+impl SpiffeMtls {
+    #[must_use]
+    pub fn new(seed: u64, svid_ttl_sec: u64) -> Self {
+        let mut adapter = Self {
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            svid_ttl_ns: svid_ttl_sec.saturating_mul(NS_PER_SEC),
+            last_svid_issue_ns: BTreeMap::new(),
+            crl_revoked_dids: BTreeSet::new(),
+            local_crl_dids: BTreeSet::new(),
+        };
+        adapter.reset(seed);
+        adapter
+    }
+
+    pub fn set_ttl_sec(&mut self, ttl_sec: u64) {
+        self.svid_ttl_ns = ttl_sec.saturating_mul(NS_PER_SEC);
+    }
+}
+
+impl ProtocolAdapter for SpiffeMtls {
+    fn stack(&self) -> ProtocolStack {
+        ProtocolStack::SpiffeMtls
+    }
+
+    fn reset(&mut self, seed: u64) {
+        self.rng = ChaCha8Rng::seed_from_u64(seed ^ 0x501F_0002);
+        self.last_svid_issue_ns.clear();
+        self.crl_revoked_dids.clear();
+        self.local_crl_dids.clear();
+    }
+
+    fn on_gossip_sync(&mut self, _time_ns: u64, _peer_a: Did, _peer_b: Did) {
+        // SPIFFE/mTLS relies on central SPIRE server CRL/SVID rotation rather than peer CRDT gossip.
+    }
+
+    fn on_device_revoked(&mut self, _time_ns: u64, did: Did, _cid: Option<Hash>) {
+        self.crl_revoked_dids.insert(did);
+    }
+
+    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+        let latency_us = stack_latency_us(self.stack(), req.wan_connected);
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+
+        if req.wan_connected {
+            self.local_crl_dids
+                .extend(self.crl_revoked_dids.iter().copied());
+            self.last_svid_issue_ns.insert(req.actor, req.time_ns);
+        } else {
+            let issued_at = self
+                .last_svid_issue_ns
+                .get(&req.actor)
+                .copied()
+                .unwrap_or(0);
+            if req.time_ns.saturating_sub(issued_at) > self.svid_ttl_ns {
+                return EvalOutcome {
+                    decision: DecisionKind::Deny,
+                    deny_reason: Some(DenyReason::ExpiredDelegation),
+                    latency_us,
+                    wire_bytes,
+                    receipt: None,
+                };
+            }
+        }
+
+        if self.local_crl_dids.contains(&req.actor) {
+            return EvalOutcome {
+                decision: DecisionKind::Deny,
+                deny_reason: Some(DenyReason::RevokedIssuer),
+                latency_us,
+                wire_bytes,
+                receipt: None,
+            };
+        }
+
+        // SPIFFE IDs provide workload identity but coarse tool-parameter enforcement (~35%).
+        if req.is_out_of_bounds_params && self.rng.gen_range(0.0_f64..1.0_f64) < 0.35 {
+            return EvalOutcome {
+                decision: DecisionKind::Deny,
+                deny_reason: Some(DenyReason::PolicyForbid),
+                latency_us,
+                wire_bytes,
+                receipt: None,
+            };
+        }
+
+        // No spatial proximity witness quorum and no causal DAG anchoring.
+        EvalOutcome {
+            decision: DecisionKind::Permit,
+            deny_reason: None,
+            latency_us,
+            wire_bytes,
+            receipt: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. LocalFabricFido Adapter
+// ---------------------------------------------------------------------------
+
+/// Local Thread-style fabric + single-device FIDO biometric unlock adapter.
+/// Works offline with single-link Baseline HRP proximity, but lacks multi-witness
+/// quorum, causal epoch anchoring, opportunistic multi-hop CRDT gossip, and
+/// attenuated cross-domain capability chains.
+#[derive(Debug, Clone)]
+pub struct LocalFabricFido {
+    rng: ChaCha8Rng,
+    fabric_revoked_dids: BTreeSet<Did>,
+    node_revoked_view: BTreeMap<Did, BTreeSet<Did>>,
+    radius_cm: u64,
+    ttl_ns: u64,
+    last_unlock_ns: BTreeMap<Did, u64>,
+}
+
+impl LocalFabricFido {
+    #[must_use]
+    pub fn new(seed: u64, ttl_sec: u64) -> Self {
+        let mut adapter = Self {
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            fabric_revoked_dids: BTreeSet::new(),
+            node_revoked_view: BTreeMap::new(),
+            radius_cm: 300,
+            ttl_ns: ttl_sec.saturating_mul(NS_PER_SEC),
+            last_unlock_ns: BTreeMap::new(),
+        };
+        adapter.reset(seed);
+        adapter
+    }
+
+    pub fn set_ttl_sec(&mut self, ttl_sec: u64) {
+        self.ttl_ns = ttl_sec.saturating_mul(NS_PER_SEC);
+    }
+}
+
+impl ProtocolAdapter for LocalFabricFido {
+    fn stack(&self) -> ProtocolStack {
+        ProtocolStack::LocalFabricFido
+    }
+
+    fn reset(&mut self, seed: u64) {
+        self.rng = ChaCha8Rng::seed_from_u64(seed ^ 0xF1D0_0003);
+        self.fabric_revoked_dids.clear();
+        self.node_revoked_view.clear();
+        self.last_unlock_ns.clear();
+        for d in default_mesh_dids() {
+            self.node_revoked_view.insert(d, BTreeSet::new());
+        }
+    }
+
+    fn on_gossip_sync(&mut self, _time_ns: u64, peer_a: Did, peer_b: Did) {
+        // LocalFabricFido syncs revocations only when directly touching the fabric admin
+        // controller (PHONE or HOME_HUB), not via multi-hop ambient peer relays.
+        let is_admin = |d: Did| d == standard_dids::PHONE || d == standard_dids::HOME_HUB;
+        if is_admin(peer_a) {
+            if let Some(view) = self.node_revoked_view.get_mut(&peer_b) {
+                view.extend(self.fabric_revoked_dids.iter().copied());
+            }
+        } else if is_admin(peer_b)
+            && let Some(view) = self.node_revoked_view.get_mut(&peer_a)
+        {
+            view.extend(self.fabric_revoked_dids.iter().copied());
+        }
+    }
+
+    fn on_device_revoked(&mut self, _time_ns: u64, did: Did, _cid: Option<Hash>) {
+        self.fabric_revoked_dids.insert(did);
+        for admin in [standard_dids::PHONE, standard_dids::HOME_HUB] {
+            self.node_revoked_view.entry(admin).or_default().insert(did);
+        }
+    }
+
+    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+        let latency_us = stack_latency_us(self.stack(), req.wan_connected);
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+
+        if req.wan_connected
+            && let Some(view) = self.node_revoked_view.get_mut(&req.target)
+        {
+            view.extend(self.fabric_revoked_dids.iter().copied());
+        }
+
+        if self
+            .node_revoked_view
+            .get(&req.target)
+            .is_some_and(|v| v.contains(&req.actor))
+        {
+            return EvalOutcome {
+                decision: DecisionKind::Deny,
+                deny_reason: Some(DenyReason::RevokedIssuer),
+                latency_us,
+                wire_bytes,
+                receipt: None,
+            };
+        }
+
+        // Single-device FIDO session unlock check for device-loss TTL sweep.
+        if req.scenario == FaultScenario::DeviceLossRevocation {
+            let last_unlock = self.last_unlock_ns.get(&req.actor).copied().unwrap_or(0);
+            if req.time_ns.saturating_sub(last_unlock) > self.ttl_ns {
+                return EvalOutcome {
+                    decision: DecisionKind::Deny,
+                    deny_reason: Some(DenyReason::ExpiredDelegation),
+                    latency_us,
+                    wire_bytes,
+                    receipt: None,
+                };
+            }
+        } else {
+            self.last_unlock_ns.insert(req.actor, req.time_ns);
+        }
+
+        // Single-link Baseline HRP proximity check on High tier (no multi-witness quorum).
+        if req.tier == Tier::High {
+            let true_dist_cm = req.actor_pos.distance_cm(req.target_pos);
+            let hrp_cfg = RangingChannelConfig {
+                profile: RangingProfile::BaselineHrp,
+                nlos_attenuation_db: 2.0,
+                radius_cm: self.radius_cm,
+                ..RangingChannelConfig::default()
+            };
+            let (p_far, p_frr) = analytical_far_frr(&hrp_cfg);
+            if true_dist_cm > self.radius_cm {
+                if self.rng.gen_range(0.0_f64..1.0_f64) >= p_far {
+                    return EvalOutcome {
+                        decision: DecisionKind::Deny,
+                        deny_reason: Some(DenyReason::WitnessOutOfRange),
+                        latency_us,
+                        wire_bytes,
+                        receipt: None,
+                    };
+                }
+            } else if self.rng.gen_range(0.0_f64..1.0_f64) < p_frr {
+                return EvalOutcome {
+                    decision: DecisionKind::Deny,
+                    deny_reason: Some(DenyReason::WitnessOutOfRange),
+                    latency_us,
+                    wire_bytes,
+                    receipt: None,
+                };
+            }
+        }
+
+        // LocalFabricFido lacks attenuated cross-domain delegation and Cedar parameter guards
+        // (catches ~45% of out-of-bounds intents via basic local command whitelist).
+        if req.is_out_of_bounds_params && self.rng.gen_range(0.0_f64..1.0_f64) < 0.45 {
+            return EvalOutcome {
+                decision: DecisionKind::Deny,
+                deny_reason: Some(DenyReason::PolicyForbid),
+                latency_us,
+                wire_bytes,
+                receipt: None,
+            };
+        }
+
+        // Lacks causal Merkle-DAG checkpoint anchoring.
+        EvalOutcome {
+            decision: DecisionKind::Permit,
+            deny_reason: None,
+            latency_us,
+            wire_bytes,
+            receipt: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. CandidateLocalMesh Adapter (sim-core + sim-policy + sim-channel CRDT)
+// ---------------------------------------------------------------------------
+
+/// Offline-first candidate protocol combining:
+/// - `sim-core` attenuated capability chains & Causal Co-Presence DAG (`evaluate_intent`)
+/// - `sim-channel` opportunistic BLE/UWB-range CRDT anti-entropy gossip (`GossipNetwork`)
+/// - `MultiWitnessQuorum { k: 2, n: 3 }` over Time-Hopped DS-TWR
+/// - `sim-policy` validated `cedar-policy 4.15.0` policy evaluation (`PolicyEngine`)
+#[derive(Debug, Clone)]
+pub struct CandidateLocalMesh {
+    gossip: GossipNetwork,
+    policy_engine: PolicyEngine,
+    ttl_sec: u64,
+    last_grant_sec: BTreeMap<Did, u64>,
+    request_counter: u64,
+    genesis_anchor: Hash,
+    trusted_witnesses: Vec<Did>,
+    radius_cm: u64,
+}
+
+impl CandidateLocalMesh {
+    #[must_use]
+    pub fn new(seed: u64, ttl_sec: u64) -> Self {
+        let policy_engine =
+            PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
+                .expect("embedded Cedar schema and policy must validate");
+        let mut adapter = Self {
+            gossip: GossipNetwork::new(GossipConfig {
+                gossip_radius_m: 10.0,
+                sync_interval_ns: 5 * NS_PER_SEC,
+                wan_connected: true,
+            }),
+            policy_engine,
+            ttl_sec,
+            last_grant_sec: BTreeMap::new(),
+            request_counter: 0,
+            genesis_anchor: GENESIS_ANCHOR_HASH,
+            trusted_witnesses: default_trusted_witnesses(),
+            radius_cm: 300,
+        };
+        adapter.reset(seed);
+        adapter
+    }
+
+    pub fn set_ttl_sec(&mut self, ttl_sec: u64) {
+        self.ttl_sec = ttl_sec;
+    }
+
+    #[must_use]
+    pub const fn gossip(&self) -> &GossipNetwork {
+        &self.gossip
+    }
+
+    pub fn gossip_mut(&mut self) -> &mut GossipNetwork {
+        &mut self.gossip
+    }
+
+    /// Ingest an epoch header into a target node's local DAG via `sim-core::ingest_epoch`,
+    /// registering its symbolic signature if `register_sig` is true.
+    pub fn ingest_epoch_at(
+        &mut self,
+        target: Did,
+        epoch: &EpochHeader,
+        register_sig: bool,
+    ) -> Option<sim_core::FaultEvidence> {
+        if register_sig {
+            self.gossip
+                .register_signature(epoch.author, epoch.sig.payload_hash);
+            for w in &epoch.witness_countersigs {
+                self.gossip
+                    .register_signature(w.witness, w.sig.payload_hash);
+            }
+        }
+        self.gossip.ingest_epoch_at(target, epoch)
+    }
+
+    fn build_node_state(&self, genesis: EpochHeader) -> NodeState {
+        NodeState {
+            local_clock: 0,
+            revoked_cids: Vec::new(),
+            revoked_dids: Vec::new(),
+            trusted_witnesses: self.trusted_witnesses.clone(),
+            known_epochs: vec![genesis],
+            equivocators: Vec::new(),
+            quorum_k: 2,
+            max_chain_depth: 10,
+            radius_cm: self.radius_cm,
+            max_witness_age_sec: 30,
+        }
+    }
+
+    fn make_signed_delegation(
+        &mut self,
+        cid: Hash,
+        issuer: Did,
+        audience: Did,
+        mask: u64,
+        not_before: u64,
+        expiry: u64,
+    ) -> Delegation {
+        let mut del = Delegation {
+            cid,
+            issuer,
+            audience,
+            scope: vec![ScopeEntry {
+                action: 1,
+                resource_mask: mask,
+            }],
+            not_before,
+            expiry,
+            parent_cid: None,
+            sig: Sig {
+                signer: issuer,
+                payload_hash: 0,
+                tag: 1,
+            },
+        };
+        del.sig.payload_hash = delegation_payload_hash(&del);
+        self.gossip.register_signature(issuer, del.sig.payload_hash);
+        del
+    }
+}
+
+impl ProtocolAdapter for CandidateLocalMesh {
+    fn stack(&self) -> ProtocolStack {
+        ProtocolStack::CandidateLocalMesh
+    }
+
+    fn reset(&mut self, _seed: u64) {
+        self.gossip = GossipNetwork::new(GossipConfig {
+            gossip_radius_m: 10.0,
+            sync_interval_ns: 5 * NS_PER_SEC,
+            wan_connected: true,
+        });
+        self.last_grant_sec.clear();
+        self.request_counter = 0;
+
+        let mut genesis = EpochHeader {
+            author: standard_dids::PHONE,
+            seq: 0,
+            parents: Vec::new(),
+            witness_countersigs: Vec::new(),
+            timestamp: 0,
+            root_hash: self.genesis_anchor,
+            sig: Sig {
+                signer: standard_dids::PHONE,
+                payload_hash: 0,
+                tag: 1,
+            },
+        };
+        genesis.sig.payload_hash = epoch_payload_hash(&genesis);
+        self.gossip
+            .register_signature(genesis.author, genesis.sig.payload_hash);
+
+        for did in default_mesh_dids() {
+            self.gossip
+                .insert_node(did, self.build_node_state(genesis.clone()));
+            self.last_grant_sec.insert(did, 0);
+        }
+    }
+
+    fn on_gossip_sync(&mut self, time_ns: u64, peer_a: Did, peer_b: Did) {
+        let _ = self.gossip.exchange_pair(time_ns, peer_a, peer_b);
+    }
+
+    fn on_device_revoked(&mut self, time_ns: u64, did: Did, cid: Option<Hash>) {
+        // Revocation originates at owner's Phone and propagates via opportunistic CRDT gossip.
+        self.gossip
+            .inject_revocation_at(standard_dids::PHONE, Some(did), cid, time_ns);
+    }
+
+    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+        self.request_counter = self.request_counter.saturating_add(1);
+        let now_sec = req.time_ns / NS_PER_SEC;
+        let latency_us = stack_latency_us(self.stack(), req.wan_connected);
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+
+        // When WAN is connected, allow background global CRDT sync across active nodes.
+        self.gossip.config.wan_connected = req.wan_connected;
+        if req.wan_connected {
+            let active = default_mesh_dids();
+            self.gossip.wan_broadcast_sync(req.time_ns, &active);
+        }
+
+        // Register witness receipt signatures carried in the request.
+        let mut witnesses: Vec<WitnessReceipt> = Vec::with_capacity(req.witness_receipts.len());
+        for w in &req.witness_receipts {
+            let mut normalized = *w;
+            let h = witness_payload_hash(&normalized);
+            normalized.sig.payload_hash = h;
+            normalized.sig.signer = normalized.witness;
+            self.gossip.register_signature(normalized.witness, h);
+            witnesses.push(normalized);
+        }
+
+        // Determine delegation expiry: in DeviceLossRevocation, capability was issued before loss
+        // and cannot be renewed once lost; in normal scenarios, local owner phone renews offline.
+        let grant_sec = if req.scenario == FaultScenario::DeviceLossRevocation {
+            *self.last_grant_sec.get(&req.actor).unwrap_or(&0)
+        } else {
+            let renewed = now_sec.saturating_sub(NS_PER_MIN / NS_PER_SEC);
+            self.last_grant_sec.insert(req.actor, renewed);
+            renewed
+        };
+
+        let cid = req
+            .capability_cids
+            .first()
+            .copied()
+            .unwrap_or(0x000C_0000 + req.actor);
+
+        // Capability attenuation: authorized scope is 0x0F; out-of-bounds requests ask for 0xFF
+        // or trigger Cedar `policy_forbid_flag`.
+        let del = self.make_signed_delegation(
+            cid,
+            standard_dids::PHONE,
+            req.actor,
+            0x0F,
+            grant_sec,
+            grant_sec.saturating_add(self.ttl_sec),
+        );
+
+        // Causal anchor: for SyntheticHistoryCompression, the request supplies an unwitnessed
+        // synthetic epoch hash that was rejected by `ingest_epoch` and is absent from `known_epochs`.
+        let causal_anchor =
+            if req.scenario == FaultScenario::SyntheticHistoryCompression && !req.is_legitimate {
+                Some(0x00DE_AD00 + self.request_counter)
+            } else {
+                Some(self.genesis_anchor)
+            };
+
+        let required_mask = if req.is_out_of_bounds_params && !req.is_legitimate {
+            0x0F
+        } else {
+            0x03
+        };
+
+        let intent_req = IntentRequest {
+            request_id: self.request_counter,
+            invoker: req.actor,
+            tier: req.tier,
+            required_scope: vec![ScopeEntry {
+                action: 1,
+                resource_mask: required_mask,
+            }],
+            now: now_sec,
+            chain: vec![del],
+            witnesses,
+            causal_anchor,
+            biometric_recent: true,
+            policy_forbid_flag: req.is_out_of_bounds_params,
+        };
+
+        let target_state = self
+            .gossip
+            .node(req.target)
+            .map(|n| n.state.clone())
+            .unwrap_or_else(|| {
+                self.gossip
+                    .node(standard_dids::HOME_HUB)
+                    .expect("home hub initialized")
+                    .state
+                    .clone()
+            });
+
+        let kernel_receipt = evaluate_intent(self.gossip.oracle(), &target_state, &intent_req);
+        let summary = build_policy_summary(
+            self.gossip.oracle(),
+            &target_state,
+            &intent_req,
+            &kernel_receipt,
+        );
+        let cedar_receipt = self
+            .policy_engine
+            .evaluate(&summary)
+            .map(|r| r.receipt)
+            .unwrap_or(kernel_receipt);
+
+        EvalOutcome {
+            decision: cedar_receipt.decision,
+            deny_reason: cedar_receipt.deny_reason,
+            latency_us,
+            wire_bytes,
+            receipt: Some(cedar_receipt),
+        }
+    }
+}
+
+/// Construct a boxed `ProtocolAdapter` for the specified `ProtocolStack`.
+#[must_use]
+pub fn create_adapter(stack: ProtocolStack, seed: u64, ttl_sec: u64) -> Box<dyn ProtocolAdapter> {
+    match stack {
+        ProtocolStack::CloudOAuthA2A => Box::new(CloudOAuthA2A::new(seed, ttl_sec)),
+        ProtocolStack::SpiffeMtls => Box::new(SpiffeMtls::new(seed, ttl_sec)),
+        ProtocolStack::LocalFabricFido => Box::new(LocalFabricFido::new(seed, ttl_sec)),
+        ProtocolStack::CandidateLocalMesh => Box::new(CandidateLocalMesh::new(seed, ttl_sec)),
+    }
+}

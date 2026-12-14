@@ -1958,9 +1958,12 @@ dependencies = [
 name = "sim-eval"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "ciborium",
  "clap",
  "criterion",
  "csv",
+ "ed25519-dalek",
  "plotters",
  "rand 0.8.8",
  "rand_chacha",

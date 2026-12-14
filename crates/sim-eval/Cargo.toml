@@ -8,8 +8,11 @@ license.workspace = true
 sim-core.workspace = true
 sim-policy.workspace = true
 sim-channel.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
 clap.workspace = true
 csv.workspace = true
+ed25519-dalek.workspace = true
 plotters.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
@@ -19,3 +22,11 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+
+[[bench]]
+name = "admission_latency"
+harness = false
+
+[[bench]]
+name = "wire_budget"
+harness = false

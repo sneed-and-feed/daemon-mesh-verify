@@ -1,0 +1,374 @@
+//! Feature-gated SMT policy verification suite (`--features symcc`) using
+//! `cedar-policy-symcc 0.9.1` and `cvc5`.
+//!
+//! Proves three formal properties directly over `policies/daemon.cedar` +
+//! `policies/daemon.cedarschema` across all 64-bit `Long`, `String`, and `Bool` inputs:
+//! 1. No dead, pairwise-subsumed, or operationally redundant `forbid` rules (and zero eval errors).
+//! 2. No `InvokeHigh` permit without valid chain + causal anchor + non-revoked + non-equivocator
+//!    + witness quorum >= k (with k >= 1) + witnessInRange + witnessFresh + biometricRecent.
+//! 3. Every `forbid` rule strictly dominates all `permit` rules (zero escalation paths).
+
+#![cfg(feature = "symcc")]
+
+use std::str::FromStr;
+
+use cedar_policy::{Effect, Policy, PolicySet};
+use sim_policy::PolicyEngine;
+use sim_policy::symcc_support::{
+    CedarSymCompiler, CompiledPolicy, CompiledPolicySet, CompiledSchema, LocalSolver, block_on,
+    cvc5_available, daemon_request_envs,
+};
+
+fn require_or_skip_cvc5() -> bool {
+    if cvc5_available() {
+        return true;
+    }
+    if std::env::var("SIM_POLICY_REQUIRE_CVC5").as_deref() == Ok("1") {
+        panic!("SIM_POLICY_REQUIRE_CVC5=1 is set, but `cvc5` was not found on PATH or $CVC5");
+    }
+    eprintln!("SKIP symcc SMT solver execution (cvc5 not found on PATH or $CVC5)");
+    false
+}
+
+/// Rewrite a `forbid (...)` policy text into an otherwise identical `permit (...)` policy
+/// so `check_disjoint_opt(pset, forbid_as_permit)` directly tests whether `pset` can EVER
+/// allow a request matched by the `forbid` rule.
+fn forbid_policy_as_permit(policy: &Policy) -> Policy {
+    let text = policy.to_string();
+    let rewritten = text.replacen("forbid", "permit", 1);
+    Policy::from_str(&rewritten).expect("rewriting forbid to permit must parse cleanly")
+}
+
+#[test]
+fn symcc_compiles_schema_and_policies_without_solver() {
+    let engine = PolicyEngine::default_embedded().expect("embedded schema and policies");
+    let compiled_schema =
+        CompiledSchema::new(engine.schema()).expect("daemon.cedarschema must compile for SymCC");
+    let envs = daemon_request_envs();
+    assert_eq!(envs.len(), 3);
+
+    for (label, req_env) in &envs {
+        let _compiled_pset =
+            CompiledPolicySet::compile(engine.policies(), req_env, &compiled_schema)
+                .unwrap_or_else(|e| panic!("failed to compile PolicySet for {label}: {e}"));
+        for policy in engine.policies().policies() {
+            let _compiled_pol = CompiledPolicy::compile(policy, req_env, &compiled_schema)
+                .unwrap_or_else(|e| {
+                    panic!("failed to compile policy {} for {label}: {e}", policy.id())
+                });
+        }
+    }
+}
+
+#[test]
+fn symcc_invariant_1_no_dead_subsumed_or_redundant_forbid_rules() {
+    if !require_or_skip_cvc5() {
+        return;
+    }
+
+    let engine = PolicyEngine::default_embedded().expect("engine");
+    let compiled_schema = CompiledSchema::new(engine.schema()).expect("compiled schema");
+    let envs = daemon_request_envs();
+    let forbids: Vec<&Policy> = engine
+        .policies()
+        .policies()
+        .filter(|p| p.effect() == Effect::Forbid)
+        .collect();
+    assert_eq!(
+        forbids.len(),
+        6,
+        "expected 6 explicit forbid guards in daemon.cedar"
+    );
+
+    block_on(async {
+        let solver = LocalSolver::cvc5().expect("spawn cvc5");
+        let mut compiler = CedarSymCompiler::new(solver).expect("init CedarSymCompiler");
+
+        // 1a. No policy in daemon.cedar can ever produce a runtime evaluation error.
+        for (label, req_env) in &envs {
+            for policy in engine.policies().policies() {
+                let c_pol = CompiledPolicy::compile(policy, req_env, &compiled_schema)
+                    .expect("compile policy");
+                let never_errors = compiler
+                    .check_never_errors_opt(&c_pol)
+                    .await
+                    .expect("check_never_errors_opt");
+                assert!(
+                    never_errors,
+                    "policy {} can error on request env {label}",
+                    policy.id()
+                );
+            }
+        }
+
+        // 1b. Every forbid rule is non-dead (matches at least one valid request).
+        for f in &forbids {
+            let mut matched_some_env = false;
+            for (_, req_env) in &envs {
+                let cf = CompiledPolicy::compile(f, req_env, &compiled_schema).expect("compile");
+                let never_matches = compiler
+                    .check_never_matches_opt(&cf)
+                    .await
+                    .expect("check_never_matches_opt");
+                if !never_matches {
+                    matched_some_env = true;
+                    break;
+                }
+            }
+            assert!(
+                matched_some_env,
+                "forbid policy {} is dead code (never matches any action)",
+                f.id()
+            );
+        }
+
+        // 1c. No forbid rule is pairwise subsumed by any other forbid rule across all actions.
+        for (i, fi) in forbids.iter().enumerate() {
+            for (j, fj) in forbids.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let mut subsumed_everywhere = true;
+                for (_, req_env) in &envs {
+                    let cfi =
+                        CompiledPolicy::compile(fi, req_env, &compiled_schema).expect("compile fi");
+                    let cfj =
+                        CompiledPolicy::compile(fj, req_env, &compiled_schema).expect("compile fj");
+                    let implies = compiler
+                        .check_matches_implies_opt(&cfi, &cfj)
+                        .await
+                        .expect("check_matches_implies_opt");
+                    if !implies {
+                        subsumed_everywhere = false;
+                        break;
+                    }
+                }
+                assert!(
+                    !subsumed_everywhere,
+                    "forbid policy {} is subsumed by {}",
+                    fi.id(),
+                    fj.id()
+                );
+            }
+        }
+
+        // 1d. Every forbid rule is operationally active: removing it changes authorization decisions.
+        for f in &forbids {
+            let reduced_policies = engine
+                .policies()
+                .policies()
+                .filter(|p| p.id() != f.id())
+                .cloned();
+            let reduced_pset =
+                PolicySet::from_policies(reduced_policies).expect("build reduced PolicySet");
+
+            let mut makes_difference = false;
+            for (_, req_env) in &envs {
+                let c_full =
+                    CompiledPolicySet::compile(engine.policies(), req_env, &compiled_schema)
+                        .expect("compile full");
+                let c_reduced =
+                    CompiledPolicySet::compile(&reduced_pset, req_env, &compiled_schema)
+                        .expect("compile reduced");
+                let equiv = compiler
+                    .check_equivalent_opt(&c_full, &c_reduced)
+                    .await
+                    .expect("check_equivalent_opt");
+                if !equiv {
+                    makes_difference = true;
+                    break;
+                }
+            }
+            assert!(
+                makes_difference,
+                "forbid policy {} is operationally redundant (removing it yields an equivalent policy set)",
+                f.id()
+            );
+        }
+    });
+}
+
+#[test]
+fn symcc_invariant_2_tier_high_requires_all_security_guards() {
+    if !require_or_skip_cvc5() {
+        return;
+    }
+
+    let engine = PolicyEngine::default_embedded().expect("engine");
+    let compiled_schema = CompiledSchema::new(engine.schema()).expect("compiled schema");
+    let envs = daemon_request_envs();
+    let (_, high_env) = envs
+        .iter()
+        .find(|(label, _)| *label == "InvokeHigh")
+        .expect("InvokeHigh env");
+
+    let safe_high_spec = PolicySet::from_str(
+        r#"
+        permit (
+          principal is DaemonMesh::Daemon,
+          action == DaemonMesh::Action::"InvokeHigh",
+          resource is DaemonMesh::IntentTarget
+        )
+        when {
+          context.chainValid &&
+          context.causalAnchored &&
+          !principal.revoked &&
+          !context.revoked &&
+          !principal.equivocating &&
+          !context.hasEquivocator &&
+          context.quorumK >= 1 &&
+          context.witnessCount >= context.quorumK &&
+          context.witnessInRange &&
+          context.witnessFresh &&
+          context.biometricRecent &&
+          !context.policyForbidFlag
+        };
+        "#,
+    )
+    .expect("parse safe_high_spec");
+
+    let unsafe_high_spec = PolicySet::from_str(
+        r#"
+        permit (
+          principal is DaemonMesh::Daemon,
+          action == DaemonMesh::Action::"InvokeHigh",
+          resource is DaemonMesh::IntentTarget
+        )
+        when {
+          !context.chainValid ||
+          !context.causalAnchored ||
+          principal.revoked ||
+          context.revoked ||
+          principal.equivocating ||
+          context.hasEquivocator ||
+          context.quorumK < 1 ||
+          context.witnessCount < context.quorumK ||
+          !context.witnessInRange ||
+          !context.witnessFresh ||
+          !context.biometricRecent ||
+          context.policyForbidFlag
+        };
+        "#,
+    )
+    .expect("parse unsafe_high_spec");
+
+    block_on(async {
+        let solver = LocalSolver::cvc5().expect("spawn cvc5");
+        let mut compiler = CedarSymCompiler::new(solver).expect("init CedarSymCompiler");
+
+        let c_full = CompiledPolicySet::compile(engine.policies(), high_env, &compiled_schema)
+            .expect("compile full");
+        let c_safe = CompiledPolicySet::compile(&safe_high_spec, high_env, &compiled_schema)
+            .expect("compile safe spec");
+        let c_unsafe = CompiledPolicySet::compile(&unsafe_high_spec, high_env, &compiled_schema)
+            .expect("compile unsafe spec");
+
+        let implies_safe = compiler
+            .check_implies_opt(&c_full, &c_safe)
+            .await
+            .expect("check_implies_opt");
+        assert!(
+            implies_safe,
+            "InvokeHigh permitted a request violating required safety invariants"
+        );
+
+        let equiv_safe = compiler
+            .check_equivalent_opt(&c_full, &c_safe)
+            .await
+            .expect("check_equivalent_opt");
+        assert!(
+            equiv_safe,
+            "InvokeHigh authorization behavior must be exactly equivalent to safe_high_spec"
+        );
+
+        let disjoint_unsafe = compiler
+            .check_disjoint_opt(&c_full, &c_unsafe)
+            .await
+            .expect("check_disjoint_opt");
+        assert!(
+            disjoint_unsafe,
+            "InvokeHigh must be strictly disjoint from any unsafe high-tier request"
+        );
+    });
+}
+
+#[test]
+fn symcc_invariant_3_forbid_strictly_dominates_permit() {
+    if !require_or_skip_cvc5() {
+        return;
+    }
+
+    let engine = PolicyEngine::default_embedded().expect("engine");
+    let compiled_schema = CompiledSchema::new(engine.schema()).expect("compiled schema");
+    let envs = daemon_request_envs();
+
+    // Even if an unconditional `permit (principal, action, resource)` were added,
+    // every `forbid` rule in daemon.cedar MUST still strictly dominate and deny.
+    let allow_all = Policy::from_str(
+        r#"
+        @id("unconditional-allow-all")
+        permit (
+          principal is DaemonMesh::Daemon,
+          action in [
+            DaemonMesh::Action::"InvokeLow",
+            DaemonMesh::Action::"InvokeMedium",
+            DaemonMesh::Action::"InvokeHigh"
+          ],
+          resource is DaemonMesh::IntentTarget
+        );
+        "#,
+    )
+    .expect("parse allow_all");
+
+    let mut augmented_policies: Vec<Policy> = engine.policies().policies().cloned().collect();
+    augmented_policies.push(allow_all);
+    let augmented_pset =
+        PolicySet::from_policies(augmented_policies).expect("build augmented PolicySet");
+
+    let forbids: Vec<&Policy> = engine
+        .policies()
+        .policies()
+        .filter(|p| p.effect() == Effect::Forbid)
+        .collect();
+
+    block_on(async {
+        let solver = LocalSolver::cvc5().expect("spawn cvc5");
+        let mut compiler = CedarSymCompiler::new(solver).expect("init CedarSymCompiler");
+
+        for (label, req_env) in &envs {
+            let c_full = CompiledPolicySet::compile(engine.policies(), req_env, &compiled_schema)
+                .expect("compile full");
+            let c_aug = CompiledPolicySet::compile(&augmented_pset, req_env, &compiled_schema)
+                .expect("compile augmented");
+
+            for f in &forbids {
+                let f_permit = forbid_policy_as_permit(f);
+                let f_permit_set =
+                    PolicySet::from_policies(std::iter::once(f_permit)).expect("singleton");
+                let c_f_permit =
+                    CompiledPolicySet::compile(&f_permit_set, req_env, &compiled_schema)
+                        .expect("compile f_as_permit");
+
+                let disjoint_full = compiler
+                    .check_disjoint_opt(&c_full, &c_f_permit)
+                    .await
+                    .expect("check_disjoint_opt full");
+                assert!(
+                    disjoint_full,
+                    "forbid {} failed to dominate daemon.cedar permits on {label}",
+                    f.id()
+                );
+
+                let disjoint_aug = compiler
+                    .check_disjoint_opt(&c_aug, &c_f_permit)
+                    .await
+                    .expect("check_disjoint_opt augmented");
+                assert!(
+                    disjoint_aug,
+                    "forbid {} failed to dominate unconditional permit on {label}",
+                    f.id()
+                );
+            }
+        }
+    });
+}

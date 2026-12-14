@@ -1,7 +1,10 @@
 //! Frozen Phase 0 domain types mirroring `lean/DaemonSpec/Types.lean` and
 //! `vectors/vector_schema.json` 1:1.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 pub type Did = u64;
 pub type Hash = u64;
@@ -98,6 +101,30 @@ impl DenyReason {
         Self::MissingCausalAnchor,
         Self::PolicyForbid,
     ];
+
+    /// Canonical string identifier matching `DaemonSpec.DenyReason.toCanonicalString`
+    /// and `vectors/vector_schema.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidSignature => "InvalidSignature",
+            Self::EmptyOrMalformedChain => "EmptyOrMalformedChain",
+            Self::CyclicChain => "CyclicChain",
+            Self::ChainDepthExceeded => "ChainDepthExceeded",
+            Self::ExpiredDelegation => "ExpiredDelegation",
+            Self::NotYetValid => "NotYetValid",
+            Self::ScopeEscalation => "ScopeEscalation",
+            Self::RevokedCid => "RevokedCid",
+            Self::RevokedIssuer => "RevokedIssuer",
+            Self::RevokedWitness => "RevokedWitness",
+            Self::EquivocatingActor => "EquivocatingActor",
+            Self::InsufficientWitnessQuorum => "InsufficientWitnessQuorum",
+            Self::WitnessOutOfRange => "WitnessOutOfRange",
+            Self::WitnessStale => "WitnessStale",
+            Self::MissingCausalAnchor => "MissingCausalAnchor",
+            Self::PolicyForbid => "PolicyForbid",
+        }
+    }
 }
 
 /// Flat JSON decision kind matching `vector_schema.json`.
@@ -272,4 +299,85 @@ pub struct GoldenVectorSuite {
     pub seed: u64,
     pub vector_count: usize,
     pub vectors: Vec<GoldenVector>,
+}
+
+/// Expected golden vector contract schema version from `vectors/vector_schema.json`.
+pub const VECTOR_SCHEMA_VERSION: &str = "1.0.0";
+
+/// Expected Lean 4 toolchain string from `vectors/vector_schema.json`.
+pub const EXPECTED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+
+/// Errors returned while loading or validating Lean-exported golden vector suites.
+#[derive(Debug, Error)]
+pub enum VectorError {
+    #[error("I/O error reading golden vector suite: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON parse error in golden vector suite: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported vector schemaVersion '{0}'; expected '{VECTOR_SCHEMA_VERSION}'")]
+    InvalidSchemaVersion(String),
+    #[error("unexpected leanToolchain '{0}'; expected '{EXPECTED_LEAN_TOOLCHAIN}'")]
+    InvalidLeanToolchain(String),
+    #[error("vectorCount ({declared}) does not match vectors.len() ({actual})")]
+    VectorCountMismatch { declared: usize, actual: usize },
+    #[error("vector '{id}' has invalid category '{category}'; expected 'boundary' or 'fuzz'")]
+    InvalidCategory { id: String, category: String },
+    #[error("vector at index {0} has an empty id")]
+    EmptyVectorId(usize),
+}
+
+impl GoldenVector {
+    /// Evaluate this vector through `sim-core`'s `PolicyKernel` mirror.
+    #[must_use]
+    pub fn evaluate(&self) -> PolicyReceipt {
+        let oracle = crate::dolev_yao::ListOracle::new(self.valid_signatures.clone());
+        crate::kernel::evaluate_intent(&oracle, &self.state, &self.request)
+    }
+}
+
+impl GoldenVectorSuite {
+    /// Parse and validate a `GoldenVectorSuite` JSON string against `vectors/vector_schema.json`.
+    pub fn from_json_str(json: &str) -> Result<Self, VectorError> {
+        let suite: Self = serde_json::from_str(json)?;
+        suite.validate_contract()?;
+        Ok(suite)
+    }
+
+    /// Load, parse, and validate a `GoldenVectorSuite` from disk.
+    pub fn from_file(path: &Path) -> Result<Self, VectorError> {
+        let json = std::fs::read_to_string(path)?;
+        Self::from_json_str(&json)
+    }
+
+    /// Verify schema-level invariants declared in `vectors/vector_schema.json`.
+    pub fn validate_contract(&self) -> Result<(), VectorError> {
+        if self.schema_version != VECTOR_SCHEMA_VERSION {
+            return Err(VectorError::InvalidSchemaVersion(
+                self.schema_version.clone(),
+            ));
+        }
+        if self.lean_toolchain != EXPECTED_LEAN_TOOLCHAIN {
+            return Err(VectorError::InvalidLeanToolchain(
+                self.lean_toolchain.clone(),
+            ));
+        }
+        if self.vector_count != self.vectors.len() {
+            return Err(VectorError::VectorCountMismatch {
+                declared: self.vector_count,
+                actual: self.vectors.len(),
+            });
+        }
+        for (idx, vec) in self.vectors.iter().enumerate() {
+            if vec.id.is_empty() {
+                return Err(VectorError::EmptyVectorId(idx));
+            }
+            if vec.category != "boundary" && vec.category != "fuzz" {
+                return Err(VectorError::InvalidCategory {
+                    id: vec.id.clone(),
+                    category: vec.category.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }

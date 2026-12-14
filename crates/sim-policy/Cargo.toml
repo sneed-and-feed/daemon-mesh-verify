@@ -6,12 +6,13 @@ license.workspace = true
 
 [features]
 default = []
-symcc = ["dep:cedar-policy-symcc"]
+symcc = ["dep:cedar-policy-symcc", "dep:tokio"]
 
 [dependencies]
 sim-core.workspace = true
 cedar-policy.workspace = true
 cedar-policy-symcc = { workspace = true, optional = true }
+tokio = { version = "1.52", default-features = false, features = ["rt"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

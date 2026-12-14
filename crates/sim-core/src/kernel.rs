@@ -103,6 +103,19 @@ pub fn validate_chain<O: VerifyOracle + ?Sized>(
     }
 }
 
+/// Boolean predicate wrapper mirroring `DaemonSpec.validChain`.
+#[must_use]
+pub fn valid_chain<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    st: &NodeState,
+    chain: &[Delegation],
+    invoker: Did,
+    required_scope: &[ScopeEntry],
+    now: Timestamp,
+) -> bool {
+    validate_chain(oracle, st, chain, invoker, required_scope, now).is_none()
+}
+
 #[must_use]
 pub fn witness_sig_valid<O: VerifyOracle + ?Sized>(oracle: &O, w: &WitnessReceipt) -> bool {
     w.sig.signer == w.witness && verify_sig(oracle, &w.sig, witness_payload_hash(w))
@@ -225,7 +238,9 @@ pub fn detect_equivocation<O: VerifyOracle + ?Sized>(
         })
 }
 
-fn validate_witnesses<O: VerifyOracle + ?Sized>(
+/// Validate witness bundle for `Tier::High` requests following canonical precedence 12a–12g.
+#[must_use]
+pub fn validate_witnesses<O: VerifyOracle + ?Sized>(
     oracle: &O,
     st: &NodeState,
     req: &IntentRequest,
@@ -370,6 +385,46 @@ pub fn merge_state(a: &NodeState, b: &NodeState) -> NodeState {
         radius_cm: a.radius_cm,
         max_witness_age_sec: a.max_witness_age_sec,
     }
+}
+
+/// Set-equivalence predicate on slices mirroring `DaemonSpec.ListSetEq`.
+#[must_use]
+pub fn list_set_eq<T: Eq>(xs: &[T], ys: &[T]) -> bool {
+    xs.iter().all(|x| ys.contains(x)) && ys.iter().all(|y| xs.contains(y))
+}
+
+/// Security-set equivalence mirroring `DaemonSpec.SecuritySetsEq` over
+/// `(revoked_cids, revoked_dids, equivocators)`.
+#[must_use]
+pub fn security_sets_eq(a: &NodeState, b: &NodeState) -> bool {
+    list_set_eq(&a.revoked_cids, &b.revoked_cids)
+        && list_set_eq(&a.revoked_dids, &b.revoked_dids)
+        && list_set_eq(&a.equivocators, &b.equivocators)
+}
+
+/// Monotonic revocation merge mirroring `Step.mergeRevocations`.
+#[must_use]
+pub fn merge_revocations(st: &NodeState, cids: &[Hash], dids: &[Did]) -> NodeState {
+    let mut next = st.clone();
+    next.revoked_cids = union_unique(&st.revoked_cids, cids);
+    next.revoked_dids = union_unique(&st.revoked_dids, dids);
+    next
+}
+
+/// Monotonic equivocator merge mirroring `Step.mergeEquivocators`.
+#[must_use]
+pub fn merge_equivocators(st: &NodeState, eqs: &[Did]) -> NodeState {
+    let mut next = st.clone();
+    next.equivocators = union_unique(&st.equivocators, eqs);
+    next
+}
+
+/// Monotonic virtual clock advance mirroring `Step.advanceClock`.
+#[must_use]
+pub fn advance_clock(st: &NodeState, delta: Timestamp) -> NodeState {
+    let mut next = st.clone();
+    next.local_clock = st.local_clock.saturating_add(delta);
+    next
 }
 
 /// Deterministic epoch ingestion mirroring `DaemonSpec.StateMachine.ingestEpochFn`.

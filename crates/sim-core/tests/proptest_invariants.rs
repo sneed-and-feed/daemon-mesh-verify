@@ -1,0 +1,421 @@
+//! Property-based invariant tests (`proptest`) for `sim-core`:
+//! 1. Deterministic DAG-CBOR round-trip identity across chains, receipts, epochs, and bundles
+//! 2. Single-bit tamper rejection on Ed25519 signatures and BLAKE3 CIDs
+//! 3. CRDT `merge_state` join-semilattice laws (commutativity, associativity, idempotence)
+
+use proptest::prelude::*;
+use sim_core::{
+    CapabilityBundle, Cid, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION, DOMAIN_WITNESS,
+    DaemonKeypair, Delegation, DelegationBody, EpochHeader, EpochHeaderBody, NodeState,
+    RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedEpochHeader, SignedRevocation,
+    SignedWitnessReceipt, WitnessReceipt, WitnessReceiptBody, blake3_cid, from_dag_cbor,
+    merge_state, security_sets_eq, to_dag_cbor, verify_cid,
+};
+
+fn arb_cid() -> impl Strategy<Value = Cid> {
+    prop::array::uniform32(any::<u8>()).prop_map(Cid)
+}
+
+fn arb_scope_entry() -> impl Strategy<Value = ScopeEntry> {
+    (0u64..16, any::<u64>()).prop_map(|(action, resource_mask)| ScopeEntry {
+        action,
+        resource_mask,
+    })
+}
+
+fn arb_scope() -> impl Strategy<Value = Vec<ScopeEntry>> {
+    prop::collection::vec(arb_scope_entry(), 0..6)
+}
+
+fn arb_sig() -> impl Strategy<Value = Sig> {
+    (any::<u64>(), any::<u64>(), any::<u64>()).prop_map(|(signer, payload_hash, tag)| Sig {
+        signer,
+        payload_hash,
+        tag,
+    })
+}
+
+fn arb_delegation() -> impl Strategy<Value = Delegation> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        arb_scope(),
+        any::<u64>(),
+        any::<u64>(),
+        proptest::option::of(any::<u64>()),
+        arb_sig(),
+    )
+        .prop_map(
+            |(cid, issuer, audience, scope, not_before, expiry, parent_cid, sig)| Delegation {
+                cid,
+                issuer,
+                audience,
+                scope,
+                not_before,
+                expiry,
+                parent_cid,
+                sig,
+            },
+        )
+}
+
+fn arb_witness_receipt() -> impl Strategy<Value = WitnessReceipt> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        arb_sig(),
+    )
+        .prop_map(
+            |(witness, subject, epoch_hash, distance_cm, timestamp, sig)| WitnessReceipt {
+                witness,
+                subject,
+                epoch_hash,
+                distance_cm,
+                timestamp,
+                sig,
+            },
+        )
+}
+
+fn arb_epoch_header() -> impl Strategy<Value = EpochHeader> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        prop::collection::vec(any::<u64>(), 0..4),
+        prop::collection::vec(arb_witness_receipt(), 0..4),
+        any::<u64>(),
+        any::<u64>(),
+        arb_sig(),
+    )
+        .prop_map(
+            |(author, seq, parents, witness_countersigs, timestamp, root_hash, sig)| EpochHeader {
+                author,
+                seq,
+                parents,
+                witness_countersigs,
+                timestamp,
+                root_hash,
+                sig,
+            },
+        )
+}
+
+fn arb_delegation_body() -> impl Strategy<Value = DelegationBody> {
+    (
+        1u64..1000,
+        1u64..1000,
+        arb_scope(),
+        0u64..100_000,
+        0u64..100_000,
+        proptest::option::of(arb_cid()),
+    )
+        .prop_map(
+            |(issuer, audience, scope, not_before, expiry, parent_cid)| DelegationBody {
+                issuer,
+                audience,
+                scope,
+                not_before,
+                expiry,
+                parent_cid,
+            },
+        )
+}
+
+fn arb_witness_body() -> impl Strategy<Value = WitnessReceiptBody> {
+    (
+        1u64..1000,
+        1u64..1000,
+        arb_cid(),
+        0u64..50_000,
+        0u64..100_000,
+    )
+        .prop_map(
+            |(witness, subject, epoch_cid, distance_cm, timestamp)| WitnessReceiptBody {
+                witness,
+                subject,
+                epoch_cid,
+                distance_cm,
+                timestamp,
+            },
+        )
+}
+
+fn arb_epoch_body() -> impl Strategy<Value = EpochHeaderBody> {
+    (
+        1u64..1000,
+        0u64..10_000,
+        prop::collection::vec(arb_cid(), 0..4),
+        0u64..100_000,
+        arb_cid(),
+    )
+        .prop_map(
+            |(author, seq, parents, timestamp, root_cid)| EpochHeaderBody {
+                author,
+                seq,
+                parents,
+                timestamp,
+                root_cid,
+            },
+        )
+}
+
+fn arb_revocation_body() -> impl Strategy<Value = RevocationBody> {
+    (
+        proptest::option::of(arb_cid()),
+        proptest::option::of(1u64..1000),
+        1u64..1000,
+        0u64..100_000,
+    )
+        .prop_map(
+            |(target_cid, target_did, issuer, timestamp)| RevocationBody {
+                target_cid,
+                target_did,
+                issuer,
+                timestamp,
+            },
+        )
+}
+
+fn arb_node_state() -> impl Strategy<Value = NodeState> {
+    (
+        0u64..1_000_000,
+        prop::collection::vec(0u64..32, 0..16),
+        prop::collection::vec(0u64..32, 0..16),
+        prop::collection::vec(0u64..32, 0..16),
+    )
+        .prop_map(
+            |(local_clock, revoked_cids, revoked_dids, equivocators)| NodeState {
+                local_clock,
+                revoked_cids,
+                revoked_dids,
+                trusted_witnesses: vec![10, 11, 12],
+                known_epochs: Vec::new(),
+                equivocators,
+                quorum_k: 2,
+                max_chain_depth: 10,
+                radius_cm: 300,
+                max_witness_age_sec: 30,
+            },
+        )
+}
+
+proptest! {
+    #[test]
+    fn prop_dag_cbor_roundtrip_symbolic_types(
+        del in arb_delegation(),
+        wit in arb_witness_receipt(),
+        epoch in arb_epoch_header(),
+    ) {
+        let del_bytes = to_dag_cbor(&del).expect("delegation encode");
+        let del_bytes_2 = to_dag_cbor(&del).expect("delegation deterministic encode");
+        prop_assert_eq!(&del_bytes, &del_bytes_2);
+        let del_decoded: Delegation = from_dag_cbor(&del_bytes).expect("delegation decode");
+        prop_assert_eq!(del_decoded, del);
+
+        let wit_bytes = to_dag_cbor(&wit).expect("witness encode");
+        let wit_decoded: WitnessReceipt = from_dag_cbor(&wit_bytes).expect("witness decode");
+        prop_assert_eq!(wit_decoded, wit);
+
+        let ep_bytes = to_dag_cbor(&epoch).expect("epoch encode");
+        let ep_decoded: EpochHeader = from_dag_cbor(&ep_bytes).expect("epoch decode");
+        prop_assert_eq!(ep_decoded, epoch);
+
+        // Trailing bytes MUST be rejected.
+        let mut with_trailing = del_bytes;
+        with_trailing.push(0x00);
+        prop_assert!(from_dag_cbor::<Delegation>(&with_trailing).is_err());
+    }
+
+    #[test]
+    fn prop_dag_cbor_roundtrip_signed_capability_bundle(
+        seed in any::<u64>(),
+        del_bodies in prop::collection::vec(arb_delegation_body(), 1..4),
+        wit_bodies in prop::collection::vec(arb_witness_body(), 0..4),
+        ep_body in arb_epoch_body(),
+        rev_body in arb_revocation_body(),
+        merkle_root in proptest::option::of(arb_cid()),
+    ) {
+        let chain: Vec<SignedDelegation> = del_bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let kp = DaemonKeypair::from_u64_seed(b.issuer, seed.wrapping_add(i as u64));
+                SignedDelegation::sign(&kp, b).expect("sign delegation")
+            })
+            .collect();
+        let witnesses: Vec<SignedWitnessReceipt> = wit_bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let kp = DaemonKeypair::from_u64_seed(b.witness, seed.wrapping_add(100 + i as u64));
+                SignedWitnessReceipt::sign(&kp, b).expect("sign witness")
+            })
+            .collect();
+
+        let bundle = CapabilityBundle {
+            chain,
+            witnesses: witnesses.clone(),
+            history_merkle_root: merkle_root,
+        };
+        let bytes1 = bundle.encode_dag_cbor().expect("encode bundle");
+        let bytes2 = bundle.encode_dag_cbor().expect("encode bundle deterministically");
+        prop_assert_eq!(&bytes1, &bytes2);
+        let decoded = CapabilityBundle::decode_dag_cbor(&bytes1).expect("decode bundle");
+        prop_assert_eq!(decoded, bundle);
+
+        let ep_kp = DaemonKeypair::from_u64_seed(ep_body.author, seed.wrapping_add(200));
+        let signed_ep = SignedEpochHeader::sign(&ep_kp, ep_body, witnesses).expect("sign epoch");
+        let ep_bytes = signed_ep.encode_dag_cbor().expect("encode signed epoch");
+        let ep_decoded = SignedEpochHeader::decode_dag_cbor(&ep_bytes).expect("decode signed epoch");
+        prop_assert_eq!(ep_decoded, signed_ep);
+
+        let rev_kp = DaemonKeypair::from_u64_seed(rev_body.issuer, seed.wrapping_add(300));
+        let signed_rev = SignedRevocation::sign(&rev_kp, rev_body).expect("sign revocation");
+        let rev_bytes = signed_rev.encode_dag_cbor().expect("encode signed rev");
+        let rev_decoded = SignedRevocation::decode_dag_cbor(&rev_bytes).expect("decode signed rev");
+        prop_assert_eq!(rev_decoded, signed_rev);
+    }
+
+    #[test]
+    fn prop_single_bit_tamper_rejected_delegation(
+        seed in any::<u64>(),
+        body in arb_delegation_body(),
+        sig_byte_idx in 0usize..64,
+        cid_byte_idx in 0usize..32,
+        bit_idx in 0u8..8,
+        cbor_pos_seed in any::<usize>(),
+    ) {
+        let kp = DaemonKeypair::from_u64_seed(body.issuer, seed);
+        let vk = kp.verifying_key();
+        let signed = SignedDelegation::sign(&kp, body).expect("sign delegation");
+        prop_assert!(signed.verify(&vk).is_ok());
+
+        let mask = 1u8 << bit_idx;
+
+        // 1. Single-bit mutation in Ed25519 signature MUST fail verification.
+        let mut tampered_sig = signed.clone();
+        tampered_sig.signature[sig_byte_idx] ^= mask;
+        prop_assert!(tampered_sig.verify(&vk).is_err());
+
+        // 2. Single-bit mutation in BLAKE3 CID MUST fail verification.
+        let mut tampered_cid = signed.clone();
+        tampered_cid.cid.0[cid_byte_idx] ^= mask;
+        prop_assert!(tampered_cid.verify(&vk).is_err());
+
+        // 3. Single-bit mutation in body field MUST fail verification.
+        let mut tampered_body = signed.clone();
+        tampered_body.body.expiry ^= 1u64 << (bit_idx as u64);
+        prop_assert!(tampered_body.verify(&vk).is_err());
+
+        // 4. Single-bit mutation in raw DAG-CBOR bytes MUST fail BLAKE3 CID check.
+        let mut body_cbor = to_dag_cbor(&signed.body).expect("encode body");
+        let target_idx = cbor_pos_seed % body_cbor.len();
+        body_cbor[target_idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_DELEGATION, &body_cbor, &signed.cid));
+    }
+
+    #[test]
+    fn prop_single_bit_tamper_rejected_witness_epoch_revocation(
+        seed in any::<u64>(),
+        wit_body in arb_witness_body(),
+        ep_body in arb_epoch_body(),
+        rev_body in arb_revocation_body(),
+        sig_byte_idx in 0usize..64,
+        cid_byte_idx in 0usize..32,
+        bit_idx in 0u8..8,
+        cbor_pos_seed in any::<usize>(),
+    ) {
+        let mask = 1u8 << bit_idx;
+
+        // WitnessReceipt tamper checks
+        let wit_kp = DaemonKeypair::from_u64_seed(wit_body.witness, seed);
+        let signed_wit = SignedWitnessReceipt::sign(&wit_kp, wit_body).expect("sign witness");
+        prop_assert!(signed_wit.verify(&wit_kp.verifying_key()).is_ok());
+        let mut t_wit_sig = signed_wit;
+        t_wit_sig.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_wit_sig.verify(&wit_kp.verifying_key()).is_err());
+        let mut t_wit_cid = signed_wit;
+        t_wit_cid.cid.0[cid_byte_idx] ^= mask;
+        prop_assert!(t_wit_cid.verify(&wit_kp.verifying_key()).is_err());
+        let mut wit_cbor = to_dag_cbor(&signed_wit.body).expect("wit body cbor");
+        let w_idx = cbor_pos_seed % wit_cbor.len();
+        wit_cbor[w_idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_WITNESS, &wit_cbor, &signed_wit.cid));
+
+        // EpochHeader tamper checks
+        let ep_kp = DaemonKeypair::from_u64_seed(ep_body.author, seed.wrapping_add(1));
+        let signed_ep = SignedEpochHeader::sign(&ep_kp, ep_body, vec![signed_wit]).expect("sign epoch");
+        prop_assert!(signed_ep.verify(&ep_kp.verifying_key()).is_ok());
+        let mut t_ep_sig = signed_ep.clone();
+        t_ep_sig.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_ep_sig.verify(&ep_kp.verifying_key()).is_err());
+        let mut t_ep_cid = signed_ep.clone();
+        t_ep_cid.cid.0[cid_byte_idx] ^= mask;
+        prop_assert!(t_ep_cid.verify(&ep_kp.verifying_key()).is_err());
+        let mut ep_cbor = to_dag_cbor(&signed_ep.body).expect("ep body cbor");
+        let e_idx = cbor_pos_seed % ep_cbor.len();
+        ep_cbor[e_idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_EPOCH, &ep_cbor, &signed_ep.cid));
+
+        // Revocation tamper checks
+        let rev_kp = DaemonKeypair::from_u64_seed(rev_body.issuer, seed.wrapping_add(2));
+        let signed_rev = SignedRevocation::sign(&rev_kp, rev_body).expect("sign rev");
+        prop_assert!(signed_rev.verify(&rev_kp.verifying_key()).is_ok());
+        let mut t_rev_sig = signed_rev;
+        t_rev_sig.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_rev_sig.verify(&rev_kp.verifying_key()).is_err());
+        let mut rev_cbor = to_dag_cbor(&signed_rev.body).expect("rev body cbor");
+        let r_idx = cbor_pos_seed % rev_cbor.len();
+        rev_cbor[r_idx] ^= mask;
+        prop_assert_ne!(blake3_cid(DOMAIN_REVOCATION, &rev_cbor), signed_rev.cid);
+    }
+
+    #[test]
+    fn prop_crdt_merge_state_semilattice_laws(
+        a in arb_node_state(),
+        b in arb_node_state(),
+        c in arb_node_state(),
+    ) {
+        // Commutativity: merge(a, b) ~= merge(b, a)
+        let ab = merge_state(&a, &b);
+        let ba = merge_state(&b, &a);
+        prop_assert!(security_sets_eq(&ab, &ba));
+        prop_assert_eq!(ab.local_clock, ba.local_clock);
+
+        // Associativity: merge(merge(a, b), c) ~= merge(a, merge(b, c))
+        let ab_c = merge_state(&ab, &c);
+        let bc = merge_state(&b, &c);
+        let a_bc = merge_state(&a, &bc);
+        prop_assert!(security_sets_eq(&ab_c, &a_bc));
+        prop_assert_eq!(ab_c.local_clock, a_bc.local_clock);
+
+        // Idempotence: merge(a, a) ~= a
+        let aa = merge_state(&a, &a);
+        prop_assert!(security_sets_eq(&aa, &a));
+        prop_assert_eq!(aa.local_clock, a.local_clock);
+
+        // Monotonicity: all revocations and equivocators from a and b survive merge
+        for cid in &a.revoked_cids {
+            prop_assert!(ab.revoked_cids.contains(cid));
+        }
+        for cid in &b.revoked_cids {
+            prop_assert!(ab.revoked_cids.contains(cid));
+        }
+        for did in &a.revoked_dids {
+            prop_assert!(ab.revoked_dids.contains(did));
+        }
+        for did in &b.revoked_dids {
+            prop_assert!(ab.revoked_dids.contains(did));
+        }
+        for eq in &a.equivocators {
+            prop_assert!(ab.equivocators.contains(eq));
+        }
+        for eq in &b.equivocators {
+            prop_assert!(ab.equivocators.contains(eq));
+        }
+    }
+}

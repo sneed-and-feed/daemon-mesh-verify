@@ -186,6 +186,22 @@ pub fn epoch_payload_hash(e: &EpochHeader) -> Hash {
     })
 }
 
+/// Deterministic symbolic hash for a revocation payload mirroring `SignedPayload.revocation`.
+#[must_use]
+pub fn revocation_payload_hash(
+    target_cid: Option<Hash>,
+    target_did: Option<Did>,
+    issuer: Did,
+    timestamp: Timestamp,
+) -> Hash {
+    payload_hash(&SignedPayload::Revocation {
+        target_cid,
+        target_did,
+        issuer,
+        timestamp,
+    })
+}
+
 /// Symbolic or cryptographic signature verification oracle.
 pub trait VerifyOracle {
     fn verify(&self, signer: Did, payload_hash: Hash) -> bool;
@@ -201,6 +217,16 @@ impl ListOracle {
     #[must_use]
     pub const fn new(valid_sigs: Vec<OracleEntry>) -> Self {
         Self { valid_sigs }
+    }
+
+    pub fn insert(&mut self, signer: Did, payload_hash: Hash) {
+        let entry = OracleEntry {
+            signer,
+            payload_hash,
+        };
+        if !self.valid_sigs.contains(&entry) {
+            self.valid_sigs.push(entry);
+        }
     }
 }
 

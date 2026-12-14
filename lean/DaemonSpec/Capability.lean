@@ -5,19 +5,13 @@ import DaemonSpec.DolevYao
 # DaemonSpec.Capability — Attenuated Capability Chain Verification
 
 Verifies UCAN 1.0 delegation chains ordered root-to-leaf (`[root, ..., leaf]`):
-- Structural linkage (`parentCid`, `issuer == prev.audience`, `leaf.audience == invoker`)
-- Cycle detection (no duplicate `cid`)
-- Depth limit (`chain.length <= st.maxChainDepth`)
-- Symbolic signature verification
-- CID / Issuer revocation and equivocation checks
-- Temporal validity (`notBefore <= now <= expiry`) and monotonic time attenuation
-- Monotonic scope attenuation (`Scope.sub child.scope parent.scope`) and leaf coverage
+structural linkage, cycle/depth guards, signatures, revocations, equivocation,
+temporal validity, and monotonic scope/time attenuation.
 -/
 
 namespace DaemonSpec
 
-/-- Returns `true` iff adjacent links in a root-to-leaf chain satisfy `parentCid` and
-`issuer == parent.audience` linkage. -/
+/-- Adjacent links in a root-to-leaf chain satisfy `parentCid` and `issuer == parent.audience`. -/
 def chainLinksWellFormed : List Delegation → Bool
   | [] => false
   | [_] => true
@@ -26,8 +20,8 @@ def chainLinksWellFormed : List Delegation → Bool
       (child.issuer == parent.audience) &&
       chainLinksWellFormed (child :: rest)
 
-/-- Structural chain check: non-empty, root has `parentCid == none`, adjacent links
-match `parentCid` and `issuer == parent.audience`, and leaf `audience == invoker`. -/
+/-- Structural chain check: non-empty, root `parentCid.isNone`, adjacent links valid,
+and leaf `audience == invoker`. -/
 def chainWellFormed (chain : List Delegation) (invoker : Did) : Bool :=
   match chain with
   | [] => false
@@ -59,36 +53,33 @@ def chainHasRevokedIssuer (st : NodeState) (chain : List Delegation) (invoker : 
 def chainHasEquivocator (st : NodeState) (chain : List Delegation) (invoker : Did) : Bool :=
   st.equivocators.contains invoker || chain.any fun d => st.equivocators.contains d.issuer
 
-/-- Monotonic `notBefore` check: adjacent links must satisfy `child.notBefore >= parent.notBefore`. -/
+/-- Monotonic `notBefore`: adjacent links satisfy `parent.notBefore <= child.notBefore`. -/
 def chainNotBeforeMonotonic : List Delegation → Bool
-  | [] => true
-  | [_] => true
+  | [] | [_] => true
   | parent :: child :: rest =>
       (parent.notBefore <= child.notBefore) && chainNotBeforeMonotonic (child :: rest)
 
-/-- Returns `true` iff `now >= d.notBefore` for every link and `notBefore` is monotonically non-decreasing. -/
+/-- `now >= d.notBefore` for every link and monotonically non-decreasing `notBefore`. -/
 def chainNotBeforeValid (chain : List Delegation) (now : Timestamp) : Bool :=
   chain.all (fun d => d.notBefore <= now) && chainNotBeforeMonotonic chain
 
-/-- Monotonic `expiry` check: adjacent links must satisfy `child.expiry <= parent.expiry`. -/
+/-- Monotonic `expiry`: adjacent links satisfy `child.expiry <= parent.expiry`. -/
 def chainExpiryMonotonic : List Delegation → Bool
-  | [] => true
-  | [_] => true
+  | [] | [_] => true
   | parent :: child :: rest =>
       (child.expiry <= parent.expiry) && chainExpiryMonotonic (child :: rest)
 
-/-- Returns `true` iff `now <= d.expiry` for every link and `expiry` is monotonically non-increasing. -/
+/-- `now <= d.expiry` for every link and monotonically non-increasing `expiry`. -/
 def chainExpiryValid (chain : List Delegation) (now : Timestamp) : Bool :=
   chain.all (fun d => now <= d.expiry) && chainExpiryMonotonic chain
 
-/-- Monotonic scope attenuation check along adjacent links. -/
+/-- Monotonic scope attenuation along adjacent links. -/
 def chainScopeAttenuated : List Delegation → Bool
-  | [] => true
-  | [_] => true
+  | [] | [_] => true
   | parent :: child :: rest =>
       Scope.sub child.scope parent.scope && chainScopeAttenuated (child :: rest)
 
-/-- Returns `true` iff every delegation attenuates its parent's scope and the leaf covers `requiredScope`. -/
+/-- Every link attenuates its parent's scope and the leaf covers `requiredScope`. -/
 def chainScopeValid (chain : List Delegation) (requiredScope : Scope) : Bool :=
   chainScopeAttenuated chain &&
   match chain.getLast? with
@@ -98,119 +89,81 @@ def chainScopeValid (chain : List Delegation) (requiredScope : Scope) : Bool :=
 /-- Deterministic capability chain validator returning `none` if valid or `some DenyReason`
 following canonical precedence order (rules 1–10). -/
 def validateChain
-    (oracle : VerifyOracle)
-    (st : NodeState)
-    (chain : List Delegation)
-    (invoker : Did)
-    (requiredScope : Scope)
-    (now : Timestamp) : Option DenyReason :=
-  if !chainWellFormed chain invoker then
-    some .EmptyOrMalformedChain
-  else if hasDuplicateCids chain then
-    some .CyclicChain
-  else if chain.length > st.maxChainDepth then
-    some .ChainDepthExceeded
-  else if !chainSigsValid oracle chain then
-    some .InvalidSignature
-  else if chainHasRevokedCid st chain then
-    some .RevokedCid
-  else if chainHasRevokedIssuer st chain invoker then
-    some .RevokedIssuer
-  else if chainHasEquivocator st chain invoker then
-    some .EquivocatingActor
-  else if !chainNotBeforeValid chain now then
-    some .NotYetValid
-  else if !chainExpiryValid chain now then
-    some .ExpiredDelegation
-  else if !chainScopeValid chain requiredScope then
-    some .ScopeEscalation
-  else
-    none
+    (oracle : VerifyOracle) (st : NodeState) (chain : List Delegation)
+    (invoker : Did) (requiredScope : Scope) (now : Timestamp) : Option DenyReason :=
+  if !chainWellFormed chain invoker then some .EmptyOrMalformedChain
+  else if hasDuplicateCids chain then some .CyclicChain
+  else if chain.length > st.maxChainDepth then some .ChainDepthExceeded
+  else if !chainSigsValid oracle chain then some .InvalidSignature
+  else if chainHasRevokedCid st chain then some .RevokedCid
+  else if chainHasRevokedIssuer st chain invoker then some .RevokedIssuer
+  else if chainHasEquivocator st chain invoker then some .EquivocatingActor
+  else if !chainNotBeforeValid chain now then some .NotYetValid
+  else if !chainExpiryValid chain now then some .ExpiredDelegation
+  else if !chainScopeValid chain requiredScope then some .ScopeEscalation
+  else none
 
 /-- Boolean predicate wrapper: `true` iff `validateChain` returns `none`. -/
 def validChain
-    (oracle : VerifyOracle)
-    (st : NodeState)
-    (chain : List Delegation)
-    (invoker : Did)
-    (requiredScope : Scope)
-    (now : Timestamp) : Bool :=
+    (oracle : VerifyOracle) (st : NodeState) (chain : List Delegation)
+    (invoker : Did) (requiredScope : Scope) (now : Timestamp) : Bool :=
   (validateChain oracle st chain invoker requiredScope now).isNone
 
 /-! ### Capability Attenuation & Chain Validation Lemmas -/
 
 theorem Scope.entrySub_refl (e : ScopeEntry) : Scope.entrySub e e = true := by
-  simp [Scope.entrySub, Nat.and_self]
+  simp only [Scope.entrySub, Bool.and_eq_true, beq_iff_eq, Nat.and_self, and_self]
 
 theorem Scope.entrySub_trans {a b c : ScopeEntry}
-    (hab : Scope.entrySub a b = true)
-    (hbc : Scope.entrySub b c = true) :
+    (hab : Scope.entrySub a b = true) (hbc : Scope.entrySub b c = true) :
     Scope.entrySub a c = true := by
   simp only [Scope.entrySub, Bool.and_eq_true, beq_iff_eq] at hab hbc ⊢
   refine ⟨hab.1.trans hbc.1, ?_⟩
-  calc
-    a.resourceMask &&& c.resourceMask
-        = (a.resourceMask &&& b.resourceMask) &&& c.resourceMask := by rw [hab.2]
-    _ = a.resourceMask &&& (b.resourceMask &&& c.resourceMask) := Nat.and_assoc _ _ _
-    _ = a.resourceMask &&& b.resourceMask := by rw [hbc.2]
-    _ = a.resourceMask := hab.2
+  rw [← hab.2, Nat.and_assoc, hbc.2, hab.2]
 
-theorem Scope.sub_refl (s : Scope) : Scope.sub s s = true := by
-  simp only [Scope.sub, List.all_eq_true, List.any_eq_true]
-  intro e he
-  exact ⟨e, he, Scope.entrySub_refl e⟩
+theorem Scope.sub_refl (s : Scope) : Scope.sub s s = true :=
+  all_eq_true_iff.mpr fun e he => any_eq_true_iff.mpr ⟨e, he, Scope.entrySub_refl e⟩
 
 theorem Scope.sub_trans {s1 s2 s3 : Scope}
-    (h12 : Scope.sub s1 s2 = true)
-    (h23 : Scope.sub s2 s3 = true) :
-    Scope.sub s1 s3 = true := by
-  simp only [Scope.sub, List.all_eq_true, List.any_eq_true] at h12 h23 ⊢
-  intro e1 he1
-  obtain ⟨e2, he2, h12e⟩ := h12 e1 he1
-  obtain ⟨e3, he3, h23e⟩ := h23 e2 he2
-  exact ⟨e3, he3, Scope.entrySub_trans h12e h23e⟩
+    (h12 : Scope.sub s1 s2 = true) (h23 : Scope.sub s2 s3 = true) :
+    Scope.sub s1 s3 = true :=
+  all_eq_true_iff.mpr fun e1 he1 =>
+    let ⟨e2, he2, h12e⟩ := any_eq_true_iff.mp (all_eq_true_iff.mp h12 e1 he1)
+    let ⟨e3, he3, h23e⟩ := any_eq_true_iff.mp (all_eq_true_iff.mp h23 e2 he2)
+    any_eq_true_iff.mpr ⟨e3, he3, Scope.entrySub_trans h12e h23e⟩
 
-theorem chainScopeAttenuated_mem :
-    ∀ {root : Delegation} {rest : List Delegation},
-      chainScopeAttenuated (root :: rest) = true →
-      ∀ d ∈ root :: rest, Scope.sub d.scope root.scope = true
-  | root, [], _, d, hd => by
-      simp only [List.mem_singleton] at hd
-      rw [hd]
-      exact Scope.sub_refl root.scope
-  | root, next :: tail, hAtt, d, hd => by
-      simp only [chainScopeAttenuated, Bool.and_eq_true] at hAtt
-      rcases List.mem_cons.mp hd with rfl | hTail
-      · exact Scope.sub_refl _
-      · exact Scope.sub_trans (chainScopeAttenuated_mem hAtt.2 d hTail) hAtt.1
+/-- Generic adjacent-link preorder propagation from head `root` to every member of `root :: rest`. -/
+private theorem chainAdj_mem {α : Type} {R : α → α → Prop}
+    (hRefl : ∀ x, R x x) (hTrans : ∀ {a b c}, R a b → R b c → R a c)
+    (chk : List α → Bool)
+    (hStep : ∀ p c t, chk (p :: c :: t) = true → R c p ∧ chk (c :: t) = true) :
+    ∀ {root : α} {rest : List α}, chk (root :: rest) = true → ∀ d ∈ root :: rest, R d root
+  | _, [], _, _, .head _ => hRefl _
+  | _, _ :: _, _, _, .head _ => hRefl _
+  | _, _ :: _, hChk, d, .tail _ hTail =>
+      let ⟨hAdj, hRest⟩ := hStep _ _ _ hChk
+      hTrans (chainAdj_mem hRefl hTrans chk hStep hRest d hTail) hAdj
 
-theorem chainNotBeforeMonotonic_mem :
-    ∀ {root : Delegation} {rest : List Delegation},
-      chainNotBeforeMonotonic (root :: rest) = true →
-      ∀ d ∈ root :: rest, d.notBefore ≥ root.notBefore
-  | root, [], _, d, hd => by
-      simp only [List.mem_singleton] at hd
-      subst hd
-      exact Nat.le_refl _
-  | root, next :: tail, hMono, d, hd => by
-      simp only [chainNotBeforeMonotonic, Bool.and_eq_true, decide_eq_true_eq] at hMono
-      rcases List.mem_cons.mp hd with rfl | hTail
-      · exact Nat.le_refl _
-      · exact Nat.le_trans hMono.1 (chainNotBeforeMonotonic_mem hMono.2 d hTail)
+theorem chainScopeAttenuated_mem {root : Delegation} {rest : List Delegation}
+    (hAtt : chainScopeAttenuated (root :: rest) = true) :
+    ∀ d ∈ root :: rest, Scope.sub d.scope root.scope = true :=
+  chainAdj_mem (R := fun a b => Scope.sub a.scope b.scope = true)
+    (fun x => Scope.sub_refl x.scope) Scope.sub_trans chainScopeAttenuated
+    (fun _ _ _ h => (Bool.and_eq_true _ _).mp (by exact h)) hAtt
 
-theorem chainExpiryMonotonic_mem :
-    ∀ {root : Delegation} {rest : List Delegation},
-      chainExpiryMonotonic (root :: rest) = true →
-      ∀ d ∈ root :: rest, d.expiry ≤ root.expiry
-  | root, [], _, d, hd => by
-      simp only [List.mem_singleton] at hd
-      subst hd
-      exact Nat.le_refl _
-  | root, next :: tail, hMono, d, hd => by
-      simp only [chainExpiryMonotonic, Bool.and_eq_true, decide_eq_true_eq] at hMono
-      rcases List.mem_cons.mp hd with rfl | hTail
-      · exact Nat.le_refl _
-      · exact Nat.le_trans (chainExpiryMonotonic_mem hMono.2 d hTail) hMono.1
+theorem chainNotBeforeMonotonic_mem {root : Delegation} {rest : List Delegation}
+    (hMono : chainNotBeforeMonotonic (root :: rest) = true) :
+    ∀ d ∈ root :: rest, d.notBefore ≥ root.notBefore :=
+  chainAdj_mem (R := fun a b => a.notBefore ≥ b.notBefore)
+    (fun _ => Nat.le_refl _) (fun h1 h2 => Nat.le_trans h2 h1) chainNotBeforeMonotonic
+    (fun _ _ _ h => let ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp (by exact h); ⟨of_decide_eq_true h1, h2⟩) hMono
+
+theorem chainExpiryMonotonic_mem {root : Delegation} {rest : List Delegation}
+    (hMono : chainExpiryMonotonic (root :: rest) = true) :
+    ∀ d ∈ root :: rest, d.expiry ≤ root.expiry :=
+  chainAdj_mem (R := fun a b => a.expiry ≤ b.expiry)
+    (fun _ => Nat.le_refl _) Nat.le_trans chainExpiryMonotonic
+    (fun _ _ _ h => let ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp (by exact h); ⟨of_decide_eq_true h1, h2⟩) hMono
 
 theorem validChain_iff_validateChain_none
     (oracle : VerifyOracle) (st : NodeState) (chain : List Delegation)
@@ -218,7 +171,14 @@ theorem validChain_iff_validateChain_none
     validChain oracle st chain invoker requiredScope now = true ↔
       validateChain oracle st chain invoker requiredScope now = none := by
   unfold validChain
-  cases validateChain oracle st chain invoker requiredScope now <;> simp
+  cases validateChain oracle st chain invoker requiredScope now with
+  | none => exact ⟨fun _ => rfl, fun _ => rfl⟩
+  | some _ => exact ⟨(fun h => nomatch h), (fun h => nomatch h)⟩
+
+private theorem eq_true_of_not_neg {b : Bool} (h : ¬ (!b) = true) : b = true := by
+  cases b with
+  | false => exact absurd rfl h
+  | true => rfl
 
 theorem validateChain_none_monotonic
     {oracle : VerifyOracle} {st : NodeState} {chain : List Delegation}
@@ -228,20 +188,19 @@ theorem validateChain_none_monotonic
     chainExpiryMonotonic chain = true ∧
     chainScopeAttenuated chain = true := by
   unfold validateChain at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i _ _ _ _ _ _ _ hNb hExp hSc
-  simp only [Bool.not_eq_true', Bool.not_eq_false] at hNb hExp hSc
-  simp only [chainNotBeforeValid, chainExpiryValid, chainScopeValid, Bool.and_eq_true] at hNb hExp hSc
-  exact ⟨hNb.2, hExp.2, hSc.1⟩
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨_, h⟩ := ite_some_eq_none h
+  let ⟨hNb, h⟩ := ite_some_eq_none h
+  let ⟨hExp, h⟩ := ite_some_eq_none h
+  let ⟨hSc, _⟩ := ite_some_eq_none h
+  exact ⟨((Bool.and_eq_true _ _).mp (eq_true_of_not_neg hNb)).2,
+         ((Bool.and_eq_true _ _).mp (eq_true_of_not_neg hExp)).2,
+         ((Bool.and_eq_true _ _).mp (eq_true_of_not_neg hSc)).1⟩
 
 theorem validateChain_isSome_of_revokedCid
     {oracle : VerifyOracle} {st : NodeState} {chain : List Delegation}
@@ -249,15 +208,8 @@ theorem validateChain_isSome_of_revokedCid
     (hRev : chainHasRevokedCid st chain = true) :
     ∃ r, validateChain oracle st chain invoker requiredScope now = some r := by
   unfold validateChain
-  split
-  · exact ⟨_, rfl⟩
-  · split
-    · exact ⟨_, rfl⟩
-    · split
-      · exact ⟨_, rfl⟩
-      · split
-        · exact ⟨_, rfl⟩
-        · exact ⟨_, rfl⟩
+  exact ite_some_isSome <| ite_some_isSome <| ite_some_isSome <| ite_some_isSome <|
+    ⟨.RevokedCid, ite_true_eq hRev _ _⟩
 
 theorem validateChain_isSome_of_revokedIssuer
     {oracle : VerifyOracle} {st : NodeState} {chain : List Delegation}
@@ -265,16 +217,7 @@ theorem validateChain_isSome_of_revokedIssuer
     (hRev : chainHasRevokedIssuer st chain invoker = true) :
     ∃ r, validateChain oracle st chain invoker requiredScope now = some r := by
   unfold validateChain
-  split
-  · exact ⟨_, rfl⟩
-  · split
-    · exact ⟨_, rfl⟩
-    · split
-      · exact ⟨_, rfl⟩
-      · split
-        · exact ⟨_, rfl⟩
-        · split
-          · exact ⟨_, rfl⟩
-          · exact ⟨_, rfl⟩
+  exact ite_some_isSome <| ite_some_isSome <| ite_some_isSome <| ite_some_isSome <|
+    ite_some_isSome ⟨.RevokedIssuer, ite_true_eq hRev _ _⟩
 
 end DaemonSpec

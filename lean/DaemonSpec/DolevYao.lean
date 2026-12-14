@@ -3,67 +3,32 @@ import DaemonSpec.Types
 /-!
 # DaemonSpec.DolevYao — Explicit Symbolic Dolev-Yao Cryptography Model
 
-Models symbolic signatures without vacuous boolean validity flags:
-- `SignedPayload`: inductive sum over all signable protocol artifacts.
-- `payloadHash`: deterministic 53-bit-safe FNV-1a domain-separated hash mirrored 1:1 in Rust `sim-core`.
-- `VerifyOracle` / `verifySig`: executable verifier used by `PolicyKernel` and `ExportVectors`.
-- `AdversaryModel`: Byzantine set `B : Did → Prop` and append-only `honestLog : List (Did × Hash)`.
-- `UnforgeabilityInvariant`: honest signatures verified by `oracle` must appear in `honestLog`.
-- `CanSynthesize` / `CanSynthesizeWitnesses`: inductive closure of messages an adversary can emit.
+Models symbolic signatures without vacuous boolean validity flags, plus shared constructive
+(axiom-minimal) Nat/List/Option helpers used across the soundness suite.
 -/
 
 namespace DaemonSpec
 
 /-- Inductive sum over all signable protocol artifacts. -/
 inductive SignedPayload where
-  | delegation
-      (cid : Hash)
-      (issuer : Did)
-      (audience : Did)
-      (scope : Scope)
-      (notBefore : Timestamp)
-      (expiry : Timestamp)
-      (parentCid : Option Hash)
-  | witness
-      (witness : Did)
-      (subject : Did)
-      (epochHash : Hash)
-      (distanceCm : DistanceCm)
-      (timestamp : Timestamp)
-  | epoch
-      (author : Did)
-      (seq : SeqNo)
-      (parents : List Hash)
-      (timestamp : Timestamp)
-      (rootHash : Hash)
-  | revocation
-      (targetCid : Option Hash)
-      (targetDid : Option Did)
-      (issuer : Did)
-      (timestamp : Timestamp)
+  | delegation (cid : Hash) (issuer audience : Did) (scope : Scope)
+      (notBefore expiry : Timestamp) (parentCid : Option Hash)
+  | witness (witness subject : Did) (epochHash : Hash)
+      (distanceCm : DistanceCm) (timestamp : Timestamp)
+  | epoch (author : Did) (seq : SeqNo) (parents : List Hash)
+      (timestamp : Timestamp) (rootHash : Hash)
+  | revocation (targetCid : Option Hash) (targetDid : Option Did)
+      (issuer : Did) (timestamp : Timestamp)
   deriving Repr, DecidableEq
 
-/-- 64-bit FNV-1a offset basis. -/
 private def fnvOffsetBasis : UInt64 := 14695981039346656037
-
-/-- 64-bit FNV-1a prime. -/
 private def fnvPrime : UInt64 := 1099511628211
 
-/-- 53-bit mask so exported JSON hashes are exact across every IEEE-754 and 64-bit parser. -/
-private def hashMask53 : UInt64 := 0x001FFFFFFFFFFFFF
-
-/-- Mix a `Nat` (truncated to `UInt64`) into a running FNV-1a state, byte-by-byte little-endian. -/
-def fnvMixU64 (acc : UInt64) (v : UInt64) : UInt64 :=
-  let step (h : UInt64) (shift : UInt64) : UInt64 :=
-    ((h ^^^ ((v >>> shift) &&& 0xFF)) * fnvPrime)
-  let h0 := step acc 0
-  let h1 := step h0 8
-  let h2 := step h1 16
-  let h3 := step h2 24
-  let h4 := step h3 32
-  let h5 := step h4 40
-  let h6 := step h5 48
-  step h6 56
+/-- Mix a `UInt64` byte-by-byte little-endian into a running 64-bit FNV-1a state.
+Uses `Nat.xor` and `% 256` to avoid `BitVec`/`Quot.sound` axioms while staying bit-identical. -/
+def fnvMixU64 (acc v : UInt64) : UInt64 :=
+  [0, 8, 16, 24, 32, 40, 48, 56].foldl
+    (fun h shift => UInt64.ofNat (Nat.xor h.toNat ((v.toNat >>> shift) % 256)) * fnvPrime) acc
 
 def fnvMixNat (acc : UInt64) (n : Nat) : UInt64 :=
   fnvMixU64 acc (UInt64.ofNat n)
@@ -73,48 +38,27 @@ def fnvMixOptionNat (acc : UInt64) : Option Nat → UInt64
   | some n => fnvMixNat (fnvMixNat acc 1) n
 
 def fnvMixScope (acc : UInt64) (s : Scope) : UInt64 :=
-  let h := fnvMixNat acc s.length
-  s.foldl (fun st entry => fnvMixNat (fnvMixNat st entry.action) entry.resourceMask) h
+  s.foldl (fun st e => fnvMixNat (fnvMixNat st e.action) e.resourceMask) (fnvMixNat acc s.length)
 
 def fnvMixNatList (acc : UInt64) (xs : List Nat) : UInt64 :=
-  let h := fnvMixNat acc xs.length
-  xs.foldl fnvMixNat h
+  xs.foldl fnvMixNat (fnvMixNat acc xs.length)
 
-/-- Deterministic domain-separated symbolic hash of a `SignedPayload`.
+/-- Deterministic domain-separated 53-bit-safe FNV-1a hash of a `SignedPayload`.
 Mirrored bit-for-bit in Rust `sim-core`. -/
 def payloadHash (p : SignedPayload) : Hash :=
   let raw : UInt64 :=
     match p with
     | .delegation cid issuer audience scope notBefore expiry parentCid =>
-        let h := fnvMixNat fnvOffsetBasis 1
-        let h := fnvMixNat h cid
-        let h := fnvMixNat h issuer
-        let h := fnvMixNat h audience
-        let h := fnvMixScope h scope
-        let h := fnvMixNat h notBefore
-        let h := fnvMixNat h expiry
-        fnvMixOptionNat h parentCid
+        fnvMixOptionNat
+          (fnvMixNat (fnvMixNat (fnvMixScope (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 1) cid) issuer) audience) scope) notBefore) expiry)
+          parentCid
     | .witness witness subject epochHash distanceCm timestamp =>
-        let h := fnvMixNat fnvOffsetBasis 2
-        let h := fnvMixNat h witness
-        let h := fnvMixNat h subject
-        let h := fnvMixNat h epochHash
-        let h := fnvMixNat h distanceCm
-        fnvMixNat h timestamp
+        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 2) witness) subject) epochHash) distanceCm) timestamp
     | .epoch author seq parents timestamp rootHash =>
-        let h := fnvMixNat fnvOffsetBasis 3
-        let h := fnvMixNat h author
-        let h := fnvMixNat h seq
-        let h := fnvMixNatList h parents
-        let h := fnvMixNat h timestamp
-        fnvMixNat h rootHash
+        fnvMixNat (fnvMixNat (fnvMixNatList (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 3) author) seq) parents) timestamp) rootHash
     | .revocation targetCid targetDid issuer timestamp =>
-        let h := fnvMixNat fnvOffsetBasis 4
-        let h := fnvMixOptionNat h targetCid
-        let h := fnvMixOptionNat h targetDid
-        let h := fnvMixNat h issuer
-        fnvMixNat h timestamp
-  (raw &&& hashMask53).toNat
+        fnvMixNat (fnvMixNat (fnvMixOptionNat (fnvMixOptionNat (fnvMixNat fnvOffsetBasis 4) targetCid) targetDid) issuer) timestamp
+  raw.toNat % 0x20000000000000
 
 def delegationPayloadHash (d : Delegation) : Hash :=
   payloadHash (.delegation d.cid d.issuer d.audience d.scope d.notBefore d.expiry d.parentCid)
@@ -132,37 +76,24 @@ abbrev VerifyOracle := Did → Hash → Bool
 def verifySig (oracle : VerifyOracle) (sig : Sig) (expectedHash : Hash) : Bool :=
   sig.payloadHash == expectedHash && oracle sig.signer expectedHash
 
-/-- Symbolic Dolev-Yao adversary model parameterized by a Byzantine principal predicate `B`
-and an append-only log `honestLog` of `(signer, payloadHash)` pairs signed by honest principals. -/
+/-- Symbolic Dolev-Yao adversary model parameterized by Byzantine set `B` and append-only `honestLog`. -/
 structure AdversaryModel where
   B : Did → Prop
   honestLog : List (Did × Hash)
 
-/-- Dolev-Yao Unforgeability Invariant:
-If principal `d` is honest (`d ∉ model.B`), any signature verified by `oracle` for `(d, h)`
-must correspond to an entry `(d, h)` genuinely recorded in `model.honestLog`. -/
+/-- Dolev-Yao Unforgeability Invariant: honest signatures verified by `oracle` appear in `honestLog`. -/
 def UnforgeabilityInvariant (model : AdversaryModel) (oracle : VerifyOracle) : Prop :=
   ∀ (d : Did) (h : Hash) (sig : Sig),
-    ¬ model.B d →
-    verifySig oracle sig h = true →
-    sig.signer = d →
-    (d, h) ∈ model.honestLog
+    ¬ model.B d → verifySig oracle sig h = true → sig.signer = d → (d, h) ∈ model.honestLog
 
-/-- Inductive closure of `(sig, h)` message pairs an adversary controlling `model.B`
-can synthesize: either forged under a Byzantine key `d ∈ model.B`, or replayed from
-a previously observed honest signature in `model.honestLog`. -/
+/-- Inductive closure of `(sig, h)` message pairs an adversary controlling `model.B` can synthesize. -/
 inductive CanSynthesize (model : AdversaryModel) : Sig → Hash → Prop where
   | byzantineSign (sig : Sig) (h : Hash) :
-      model.B sig.signer →
-      sig.payloadHash = h →
-      CanSynthesize model sig h
+      model.B sig.signer → sig.payloadHash = h → CanSynthesize model sig h
   | replayHonest (sig : Sig) (h : Hash) :
-      (sig.signer, h) ∈ model.honestLog →
-      sig.payloadHash = h →
-      CanSynthesize model sig h
+      (sig.signer, h) ∈ model.honestLog → sig.payloadHash = h → CanSynthesize model sig h
 
-/-- Inductive witness-bundle synthesis closure: every witness receipt in a bundle
-can be synthesized by the adversary under `model`. -/
+/-- Inductive witness-bundle synthesis closure. -/
 inductive CanSynthesizeWitnesses (model : AdversaryModel) : List WitnessReceipt → Prop where
   | nil : CanSynthesizeWitnesses model []
   | cons (w : WitnessReceipt) (ws : List WitnessReceipt) :
@@ -170,9 +101,78 @@ inductive CanSynthesizeWitnesses (model : AdversaryModel) : List WitnessReceipt 
       CanSynthesizeWitnesses model ws →
       CanSynthesizeWitnesses model (w :: ws)
 
-/-- Oracle constructed from a finite list of valid `(signer, payloadHash)` pairs
-(used by `ExportVectors` and differential tests). -/
+/-- Oracle constructed from a finite list of valid `(signer, payloadHash)` pairs. -/
 def listOracle (validSigs : List (Did × Hash)) : VerifyOracle :=
   fun d h => validSigs.any (fun p => p.1 == d && p.2 == h)
+
+/-! ### Shared Constructive Proof Helpers (Zero `Classical.choice`, Zero `Quot.sound`) -/
+
+theorem nat_beq_refl : ∀ n : Nat, (n == n) = true
+  | 0 => rfl
+  | n + 1 => nat_beq_refl n
+
+/-- Constructive `LawfulBEq Nat` shadowing `Nat.instLawfulEqOrd` to avoid `Classical.choice`. -/
+scoped instance (priority := high) natLawfulBEq : LawfulBEq Nat where
+  eq_of_beq := Nat.eq_of_beq_eq_true
+  rfl := nat_beq_refl _
+
+theorem bne_eq_true_iff {α : Type} [BEq α] [LawfulBEq α] {a b : α} : (a != b) = true ↔ a ≠ b := by
+  constructor
+  · intro h heq; rw [heq, bne, beq_self_eq_true] at h; cases h
+  · intro hne; cases h : (a == b) with | false => simp only [bne, h, Bool.not_false] | true => exact absurd (eq_of_beq h) hne
+
+theorem all_eq_true_iff {α : Type} {p : α → Bool} : ∀ {xs : List α}, xs.all p = true ↔ ∀ x ∈ xs, p x = true
+  | [] => ⟨(fun _ _ h => nomatch h), fun _ => rfl⟩
+  | x :: xs =>
+    ⟨fun h y hy => by
+      cases hx : p x <;> simp only [List.all_cons, hx, Bool.false_and, Bool.true_and] at h
+      · cases h
+      · cases hy with | head => exact hx | tail _ hm => exact all_eq_true_iff.mp h y hm,
+     fun h => by simp only [List.all_cons, h x (.head _), all_eq_true_iff.mpr fun y hy => h y (.tail _ hy), Bool.and_self]⟩
+
+theorem any_eq_true_iff {α : Type} {p : α → Bool} : ∀ {xs : List α}, xs.any p = true ↔ ∃ x ∈ xs, p x = true
+  | [] => ⟨(fun h => nomatch h), (fun ⟨_, h, _⟩ => nomatch h)⟩
+  | x :: xs =>
+    ⟨fun h => by
+      cases hx : p x <;> simp only [List.any_cons, hx, Bool.false_or, Bool.true_or] at h
+      · let ⟨y, hy, hpy⟩ := any_eq_true_iff.mp h; exact ⟨y, .tail _ hy, hpy⟩
+      · exact ⟨x, .head _, hx⟩,
+     fun ⟨y, hy, hpy⟩ => by
+      cases hy with
+      | head => simp only [List.any_cons, hpy, Bool.true_or]
+      | tail _ hm => simp only [List.any_cons, any_eq_true_iff.mpr ⟨y, hm, hpy⟩, Bool.or_true]⟩
+
+theorem contains_eq_true_iff {α : Type} [BEq α] [LawfulBEq α] {xs : List α} {a : α} :
+    xs.contains a = true ↔ a ∈ xs := by
+  change xs.elem a = true ↔ a ∈ xs
+  induction xs with
+  | nil => exact ⟨(fun h => nomatch h), (fun h => nomatch h)⟩
+  | cons x rest ih =>
+      simp only [List.elem_cons]
+      cases h : (a == x) with
+      | true => exact ⟨fun _ => eq_of_beq h ▸ .head _, fun _ => rfl⟩
+      | false => exact ⟨fun hr => .tail _ (ih.mp hr), fun hm => by
+          cases hm with | head => rw [beq_self_eq_true] at h; cases h | tail _ hmr => exact ih.mpr hmr⟩
+
+theorem mem_map_iff {α β : Type} {f : α → β} {b : β} : ∀ {xs : List α}, b ∈ xs.map f ↔ ∃ a ∈ xs, f a = b
+  | [] => ⟨(fun h => nomatch h), (fun ⟨_, h, _⟩ => nomatch h)⟩
+  | x :: xs =>
+    ⟨fun h => by cases h with | head => exact ⟨x, .head _, rfl⟩ | tail _ hm =>
+        let ⟨a, ha, hfa⟩ := mem_map_iff.mp hm; exact ⟨a, .tail _ ha, hfa⟩,
+     fun ⟨a, ha, hfa⟩ => by cases ha with | head => exact hfa ▸ .head _ | tail _ hm => exact .tail _ (mem_map_iff.mpr ⟨a, hm, hfa⟩)⟩
+
+theorem ite_true_eq {α : Type} {c : Prop} [d : Decidable c] (hc : c) (a b : α) : (if c then a else b) = a :=
+  match d with | isTrue _ => rfl | isFalse h => absurd hc h
+
+theorem ite_false_eq {α : Type} {c : Prop} [d : Decidable c] (hc : ¬ c) (a b : α) : (if c then a else b) = b :=
+  match d with | isTrue h => absurd h hc | isFalse _ => rfl
+
+theorem ite_some_eq_none {α : Type} {c : Prop} [d : Decidable c] {a : α} {b : Option α}
+    (h : (if c then some a else b) = none) : ¬ c ∧ b = none :=
+  match d with | isTrue _ => nomatch h | isFalse hc => ⟨hc, h⟩
+
+theorem ite_some_isSome {α : Type} {c : Prop} [d : Decidable c] {a : α} {b : Option α}
+    (hb : ∃ r, b = some r) : ∃ r, (if c then some a else b) = some r :=
+  match d with | isTrue _ => ⟨a, rfl⟩ | isFalse _ => hb
 
 end DaemonSpec

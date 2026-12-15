@@ -1,13 +1,27 @@
-//! Gate 5a: Differential Verification Integration Test.
+//! Gate 5a: Differential Verification & Real Cryptographic Binding Bridge Integration Test.
 //!
-//! Loads `vectors/lean_golden_vectors.json` (conforming to `vectors/vector_schema.json`)
-//! exported by Lean 4 `DaemonSpec.ExportVectors` and asserts:
-//! - `>= 500` golden test vectors present.
-//! - **100% exact parity** on both `Decision` AND canonical `DenyReason` across BOTH
-//!   Rust `sim-core` (`admit` / `evaluate_intent`) AND Cedar `sim-policy` (`PolicyEngine`).
+//! 1. `gate_5a_lean_rust_cedar_differential_parity`:
+//!    Loads `vectors/lean_golden_vectors.json` (conforming to `vectors/vector_schema.json`)
+//!    exported by Lean 4 `DaemonSpec.ExportVectors` and asserts:
+//!    - `>= 500` golden test vectors present.
+//!    - **100% exact parity** on both `Decision` AND canonical `DenyReason` across BOTH
+//!      Rust `sim-core` (`admit` / `evaluate_intent`) AND Cedar `sim-policy` (`PolicyEngine`).
+//!
+//! 2. `gate_5a_real_ed25519_blake3_crypto_binding_bridge`:
+//!    Constructs real Ed25519-signed + BLAKE3-CID `CapabilityBundle`s (and compact
+//!    CID-referenced `CompactCborBundle`s), runs them end-to-end through
+//!    `CapabilityBundle::verify_to_symbolic` -> `sim_core::evaluate_intent` ->
+//!    `cedar-policy 4.15.0` WITHOUT skipping digest verification or re-signing tampered
+//!    payloads, asserting 100% `Decision` + `DenyReason` parity across all cases.
 
 use std::path::PathBuf;
 
+use sim_core::{
+    CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
+    DenyReason, EpochHeader, IntentRequest, KeyRegistry, NodeState, ScopeEntry, Sig,
+    SignedDelegation, SignedWitnessReceipt, Tier, WitnessReceiptBody, blake3_cid,
+    epoch_payload_hash, evaluate_intent,
+};
 use sim_eval::{
     EMBEDDED_CEDAR_POLICY, EMBEDDED_CEDAR_SCHEMA, load_vector_suite, verify_vector_suite,
 };
@@ -49,5 +63,309 @@ fn gate_5a_lean_rust_cedar_differential_parity() {
     println!(
         "Gate 5a PASS: verified {} Lean golden vectors (permit={}, deny={}, distinct_deny_reasons={}) with 100% parity across sim-core and sim-policy",
         report.total_vectors, report.permit_count, report.deny_count, report.distinct_deny_reasons
+    );
+}
+
+#[test]
+fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
+    let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
+        .expect("embedded Cedar schema and policy must validate");
+
+    // Deterministic real Ed25519 keys for root (1), delegate (2), invoker (3), and witnesses (101, 102).
+    let seed = 2026_1215u64;
+    let kp_root = DaemonKeypair::from_u64_seed(1, seed);
+    let kp_mid = DaemonKeypair::from_u64_seed(2, seed);
+    let kp_w1 = DaemonKeypair::from_u64_seed(101, seed);
+    let kp_w2 = DaemonKeypair::from_u64_seed(102, seed);
+
+    let mut registry = KeyRegistry::new();
+    registry.register_keypair(&kp_root);
+    registry.register_keypair(&kp_mid);
+    registry.register_keypair(&kp_w1);
+    registry.register_keypair(&kp_w2);
+
+    let now = 50_000u64;
+    let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"daemon-mesh/gate-5a/crypto-bridge-anchor");
+    let anchor_hash = epoch_cid.to_hash53();
+
+    let mut genesis = EpochHeader {
+        author: 1,
+        seq: 0,
+        parents: vec![],
+        witness_countersigs: vec![],
+        timestamp: now - 20,
+        root_hash: anchor_hash,
+        sig: Sig {
+            signer: 1,
+            payload_hash: 0,
+            tag: 1,
+        },
+    };
+    genesis.sig.payload_hash = epoch_payload_hash(&genesis);
+
+    let base_state = NodeState {
+        local_clock: now,
+        revoked_cids: vec![],
+        revoked_dids: vec![],
+        trusted_witnesses: vec![101, 102],
+        known_epochs: vec![genesis],
+        equivocators: vec![],
+        quorum_k: 2,
+        max_chain_depth: 5,
+        radius_cm: 300,
+        max_witness_age_sec: 30,
+    };
+
+    // Real Ed25519 + BLAKE3 depth-2 attenuated chain: 1 -> 2 -> 3
+    let d1 = SignedDelegation::sign(
+        &kp_root,
+        DelegationBody {
+            issuer: 1,
+            audience: 2,
+            scope: vec![ScopeEntry {
+                action: 7,
+                resource_mask: 0x0F,
+            }],
+            not_before: now - 100,
+            expiry: now + 600,
+            parent_cid: None,
+        },
+    )
+    .expect("sign root delegation");
+    let d2 = SignedDelegation::sign(
+        &kp_mid,
+        DelegationBody {
+            issuer: 2,
+            audience: 3,
+            scope: vec![ScopeEntry {
+                action: 7,
+                resource_mask: 0x07,
+            }],
+            not_before: now - 50,
+            expiry: now + 500,
+            parent_cid: Some(d1.cid),
+        },
+    )
+    .expect("sign leaf delegation");
+
+    let w1 = SignedWitnessReceipt::sign(
+        &kp_w1,
+        WitnessReceiptBody {
+            witness: 101,
+            subject: 3,
+            epoch_cid,
+            distance_cm: 115,
+            timestamp: now - 3,
+        },
+    )
+    .expect("sign witness 1");
+    let w2 = SignedWitnessReceipt::sign(
+        &kp_w2,
+        WitnessReceiptBody {
+            witness: 102,
+            subject: 3,
+            epoch_cid,
+            distance_cm: 135,
+            timestamp: now - 2,
+        },
+    )
+    .expect("sign witness 2");
+
+    let valid_bundle = CapabilityBundle {
+        chain: vec![d1.clone(), d2.clone()],
+        witnesses: vec![w1, w2],
+        history_merkle_root: Some(epoch_cid),
+    };
+
+    // Verify wire round-trips (both self-contained DAG-CBOR and < 480 B CompactCborBundle).
+    let dag_cbor_bytes = valid_bundle.encode_dag_cbor().expect("encode DAG-CBOR");
+    let decoded_full = CapabilityBundle::decode_dag_cbor(&dag_cbor_bytes).expect("decode DAG-CBOR");
+    assert_eq!(decoded_full, valid_bundle);
+
+    let compact = CompactCborBundle::from_bundle_with_registry(&valid_bundle, &registry)
+        .expect("build CompactCborBundle");
+    let compact_bytes = compact.encode_compact_cbor().expect("encode CompactCbor");
+    assert!(
+        compact_bytes.len() < 480,
+        "CompactCborBundle exceeded 480 B: {} B",
+        compact_bytes.len()
+    );
+    let expanded_compact = CompactCborBundle::decode_compact_cbor(&compact_bytes)
+        .expect("decode CompactCbor")
+        .verify_with_registry(&registry)
+        .expect("verify CompactCbor");
+    assert_eq!(expanded_compact, valid_bundle);
+
+    // Helper running a real CapabilityBundle through verify_to_symbolic -> sim-core -> Cedar 4.15.0
+    // WITHOUT skipping digest verification or re-signing tampered payloads.
+    let assert_bridge_parity =
+        |label: &str,
+         bundle: &CapabilityBundle,
+         state: &NodeState,
+         eval_now: u64,
+         expected_decision: DecisionKind,
+         expected_reason: Option<DenyReason>| {
+            let (sym_chain, sym_witnesses, oracle) = bundle.verify_to_symbolic(&registry);
+            let req = IntentRequest {
+                request_id: 9001,
+                invoker: 3,
+                tier: Tier::High,
+                required_scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x03,
+                }],
+                now: eval_now,
+                chain: sym_chain,
+                witnesses: sym_witnesses,
+                causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
+                biometric_recent: true,
+                policy_forbid_flag: false,
+            };
+
+            let core_receipt = evaluate_intent(&oracle, state, &req);
+            let cedar_receipt = engine
+                .evaluate_intent(&oracle, state, &req, 0x03)
+                .expect("Cedar evaluation must succeed")
+                .receipt;
+
+            assert_eq!(
+                core_receipt.decision, expected_decision,
+                "[{label}] sim-core decision mismatch"
+            );
+            assert_eq!(
+                core_receipt.deny_reason, expected_reason,
+                "[{label}] sim-core deny_reason mismatch"
+            );
+            assert_eq!(
+                cedar_receipt.decision, expected_decision,
+                "[{label}] Cedar decision mismatch"
+            );
+            assert_eq!(
+                cedar_receipt.deny_reason, expected_reason,
+                "[{label}] Cedar deny_reason mismatch"
+            );
+            assert_eq!(
+                core_receipt, cedar_receipt,
+                "[{label}] PolicyReceipt parity mismatch between sim-core and Cedar 4.15.0"
+            );
+        };
+
+    // Case 1: Valid Ed25519 + BLAKE3 depth-2 bundle + 2-of-2 proximity witnesses -> Permit
+    assert_bridge_parity(
+        "valid-ed25519-blake3-bundle",
+        &decoded_full,
+        &base_state,
+        now,
+        DecisionKind::Permit,
+        None,
+    );
+
+    // Case 2: Tampered Ed25519 signature on leaf delegation (1 bit flipped, NOT re-signed)
+    let mut tampered_del_sig = valid_bundle.clone();
+    tampered_del_sig.chain[1].signature[17] ^= 0x04;
+    assert!(tampered_del_sig.verify_all(&registry).is_err());
+    assert_bridge_parity(
+        "tampered-delegation-ed25519-sig",
+        &tampered_del_sig,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidSignature),
+    );
+
+    // Case 3: Tampered Ed25519 signature on witness receipt (1 bit flipped, NOT re-signed)
+    let mut tampered_wit_sig = valid_bundle.clone();
+    tampered_wit_sig.witnesses[0].signature[3] ^= 0x80;
+    assert!(tampered_wit_sig.verify_all(&registry).is_err());
+    assert_bridge_parity(
+        "tampered-witness-ed25519-sig",
+        &tampered_wit_sig,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidSignature),
+    );
+
+    // Case 4: Tampered delegation payload (mutated expiry WITHOUT recomputing BLAKE3 CID or signature)
+    let mut tampered_payload = valid_bundle.clone();
+    tampered_payload.chain[1].body.expiry += 10_000;
+    assert!(tampered_payload.verify_all(&registry).is_err());
+    assert_bridge_parity(
+        "tampered-delegation-payload-blake3-cid",
+        &tampered_payload,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidSignature),
+    );
+
+    // Case 5: Tampered BLAKE3 CID byte (1 bit flipped in delegation CID)
+    let mut tampered_cid = valid_bundle.clone();
+    tampered_cid.chain[0].cid.0[0] ^= 0x01;
+    // Also update child parent_cid to isolate CID verification rather than structural link check
+    tampered_cid.chain[1].body.parent_cid = Some(tampered_cid.chain[0].cid);
+    assert!(tampered_cid.verify_all(&registry).is_err());
+    assert_bridge_parity(
+        "tampered-delegation-blake3-cid-bit",
+        &tampered_cid,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidSignature),
+    );
+
+    // Case 6: Tampered witness payload (forged closer distance_cm without valid witness signature)
+    let mut tampered_wit_payload = valid_bundle.clone();
+    tampered_wit_payload.witnesses[1].body.distance_cm = 10;
+    assert!(tampered_wit_payload.verify_all(&registry).is_err());
+    assert_bridge_parity(
+        "tampered-witness-payload-blake3-cid",
+        &tampered_wit_payload,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidSignature),
+    );
+
+    // Case 7: Revoked BLAKE3 CID in local CRDT state
+    let mut revoked_state = base_state.clone();
+    revoked_state.revoked_cids.push(d1.cid.to_hash53());
+    assert_bridge_parity(
+        "revoked-blake3-cid",
+        &valid_bundle,
+        &revoked_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::RevokedCid),
+    );
+
+    // Case 8: Expired delegation (real signed bundle evaluated after leaf expiry)
+    assert_bridge_parity(
+        "expired-delegation",
+        &valid_bundle,
+        &base_state,
+        now + 550,
+        DecisionKind::Deny,
+        Some(DenyReason::ExpiredDelegation),
+    );
+
+    // Case 9: Insufficient witness quorum (only 1 valid signed witness when quorum_k = 2)
+    let single_wit_bundle = CapabilityBundle {
+        chain: vec![d1, d2],
+        witnesses: vec![w1],
+        history_merkle_root: Some(epoch_cid),
+    };
+    assert_bridge_parity(
+        "insufficient-witness-quorum",
+        &single_wit_bundle,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InsufficientWitnessQuorum),
+    );
+
+    println!(
+        "Gate 5a Crypto Bridge PASS: 9/9 real Ed25519 + BLAKE3 + CompactCborBundle ({} B) scenarios achieved 100% Decision & DenyReason parity across sim-core and cedar-policy 4.15.0",
+        compact_bytes.len()
     );
 }

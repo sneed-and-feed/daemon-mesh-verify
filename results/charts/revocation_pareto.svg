@@ -312,8 +312,8 @@ log10(Capability TTL in seconds) [30s, 5m, 1h, 24h]
 <circle cx="340" cy="489" r="4" opacity="1" fill="#D62728" stroke="none" stroke-width="1"/>
 <circle cx="570" cy="196" r="4" opacity="1" fill="#D62728" stroke="none" stroke-width="1"/>
 <circle cx="864" cy="108" r="4" opacity="1" fill="#D62728" stroke="none" stroke-width="1"/>
-<rect x="95" y="50" width="290" height="90" opacity="0.85" fill="#FFFFFF" stroke="none"/>
-<rect x="95" y="50" width="290" height="90" opacity="1" fill="none" stroke="#000000"/>
+<rect x="95" y="50" width="296" height="90" opacity="0.85" fill="#FFFFFF" stroke="none"/>
+<rect x="95" y="50" width="296" height="90" opacity="1" fill="none" stroke="#000000"/>
 <text x="135" y="60" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="9.67741935483871" opacity="1" fill="#000000">
 CandidateLocalMesh Exposure (Dense)
 </text>
@@ -324,7 +324,7 @@ CandidateLocalMesh Exposure (Sparse)
 CandidateLocalMesh CRDT Half-Life (Dense)
 </text>
 <text x="135" y="105" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="9.67741935483871" opacity="1" fill="#000000">
-SpiffeMtls Exposure (No CRDT Gossip)
+SpiffeMtls / SpiffeMtlsCedar (No CRDT Gossip)
 </text>
 <text x="135" y="120" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="9.67741935483871" opacity="1" fill="#000000">
 LocalFabricFido Exposure (Direct Admin Only)

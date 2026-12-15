@@ -157,10 +157,11 @@ echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings), #![forbid(unsafe_co
 gate_header "Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check"
 if MIRI_VER="$(cargo +nightly miri --version 2>/dev/null)"; then
     echo "Detected Miri: ${MIRI_VER}"
-    # Strict Miri isolation remains enabled by default (proves zero UB and zero OS/wall-clock/RNG calls).
-    (cd "${CRATES_DIR}" && cargo +nightly miri test -p sim-core --lib)
-    (cd "${CRATES_DIR}" && cargo +nightly miri test -p sim-channel --lib)
-    echo "[PASS] Gate 4b: Miri strict-isolation passed for sim-core --lib and sim-channel --lib."
+    # Strict Miri isolation + 16 entropy seeds (-Zmiri-many-seeds=0..16) verifies zero UB,
+    # zero host filesystem/clock syscalls, and byte-identical serialization across seeds.
+    (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-core --lib)
+    (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-channel --lib)
+    echo "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib and sim-channel --lib."
 elif [ "${CI_REQUIRE_MIRI:-0}" = "1" ]; then
     echo "Gate 4b FAILED: CI_REQUIRE_MIRI=1 but cargo +nightly miri is not available." >&2
     exit 1
@@ -179,9 +180,10 @@ echo "[PASS] Gate 5a: 100% Decision & DenyReason parity verified across all Lean
 # Gate 5b: Cedar SMT Policy Audit via cedar-policy-symcc (Auto-Enabled)
 # ---------------------------------------------------------------------------
 gate_header "Gate 5b: Cedar SMT Policy Audit (cedar-policy-symcc)"
-if command -v cvc5 >/dev/null 2>&1; then
-    echo "Detected cvc5 at $(command -v cvc5)"
-    (cd "${CRATES_DIR}" && SIM_POLICY_REQUIRE_CVC5=1 cargo test -p sim-policy --features symcc --test symcc_invariants -- --nocapture)
+CVC5_BIN="${CVC5:-$(command -v cvc5 2>/dev/null || true)}"
+if [ -n "${CVC5_BIN}" ] && [ -x "${CVC5_BIN}" ]; then
+    echo "Detected cvc5 at ${CVC5_BIN} ($("${CVC5_BIN}" --version | head -n 1))"
+    (cd "${CRATES_DIR}" && CVC5="${CVC5_BIN}" SIM_POLICY_REQUIRE_CVC5=1 cargo test -p sim-policy --features symcc --test symcc_invariants -- --nocapture)
     echo "[PASS] Gate 5b: Cedar SymCC SMT policy invariants verified via cvc5."
 else
     echo "[SKIP] Gate 5b: SKIP (cvc5 not found on PATH); verifying symcc feature compilation only."

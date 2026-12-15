@@ -1,4 +1,4 @@
-//! `sim-eval` — Deterministic protocol evaluation harness comparing four protocol
+//! `sim-eval` — Deterministic protocol evaluation harness comparing five protocol
 //! stacks across six distributed fault-injection scenarios, with multi-seed 95% CI
 //! telemetry export, structured JSONL incident traces, pure-Rust SVG chart
 //! generation, Criterion microbenchmarks, and Lean-Rust-Cedar differential parity.
@@ -17,7 +17,7 @@ use sim_channel::{RangingProfile, Vec3};
 use sim_core::{DecisionKind, DenyReason, Did, Hash, PolicyReceipt, Tier, WitnessReceipt};
 
 pub use adapters::{
-    CandidateLocalMesh, CloudOAuthA2A, LocalFabricFido, SpiffeMtls, create_adapter,
+    CandidateLocalMesh, CloudOAuthA2A, LocalFabricFido, SpiffeMtls, SpiffeMtlsCedar, create_adapter,
 };
 pub use differential::{
     DifferentialError, DifferentialReport, build_policy_summary, build_synthetic_fixture_suite,
@@ -32,23 +32,26 @@ pub use scenarios::{
 pub use wire::{
     CompactDelegation, CompactInvocationBundle, CompactWitnessReceipt, EMBEDDED_CEDAR_POLICY,
     EMBEDDED_CEDAR_SCHEMA, EndToEndAdmissionFixture, LatencyDistribution, WireBudgetSample,
-    WireError, build_admission_fixture, decode_cbor_bundle, encode_cbor_bundle,
-    execute_end_to_end_admission, measure_wire_budget, simulate_calibrated_latency,
+    WireError, build_admission_fixture, decode_cbor_bundle, decode_compact_cbor_bundle,
+    encode_cbor_bundle, encode_compact_cbor_bundle, execute_end_to_end_admission,
+    measure_wire_budget, simulate_calibrated_latency,
 };
 
-/// Four protocol stacks evaluated across identical seeded 30-day event streams.
+/// Five protocol stacks evaluated across identical seeded 30-day event streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolStack {
     CloudOAuthA2A,
     SpiffeMtls,
+    SpiffeMtlsCedar,
     LocalFabricFido,
     CandidateLocalMesh,
 }
 
 impl ProtocolStack {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::CloudOAuthA2A,
         Self::SpiffeMtls,
+        Self::SpiffeMtlsCedar,
         Self::LocalFabricFido,
         Self::CandidateLocalMesh,
     ];
@@ -58,6 +61,7 @@ impl ProtocolStack {
         match self {
             Self::CloudOAuthA2A => "CloudOAuthA2A",
             Self::SpiffeMtls => "SpiffeMtls",
+            Self::SpiffeMtlsCedar => "SpiffeMtlsCedar",
             Self::LocalFabricFido => "LocalFabricFido",
             Self::CandidateLocalMesh => "CandidateLocalMesh",
         }
@@ -126,10 +130,11 @@ pub struct EvalOutcome {
     pub receipt: Option<PolicyReceipt>,
 }
 
-/// Common deterministic evaluation interface implemented by all 4 protocol stacks.
+/// Common deterministic evaluation interface implemented by all 5 protocol stacks.
 pub trait ProtocolAdapter {
     fn stack(&self) -> ProtocolStack;
     fn reset(&mut self, seed: u64);
+    fn on_background_refresh(&mut self, _time_ns: u64, _actor: Did) {}
     fn on_gossip_sync(&mut self, time_ns: u64, peer_a: Did, peer_b: Did);
     fn on_device_revoked(&mut self, time_ns: u64, did: Did, cid: Option<Hash>);
     fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome;
@@ -170,13 +175,19 @@ mod tests {
     }
 
     #[test]
-    fn compact_cbor_depth2_plus_two_witnesses_meets_1200_byte_budget() {
+    fn compact_cbor_depth2_plus_two_witnesses_meets_wire_budgets() {
         let sample = measure_wire_budget(2, 2, 42).expect("wire budget must encode");
         assert!(
+            sample.compact_cbor_bytes < 480,
+            "CID-referenced CompactCborBundle depth-2 + 2 witnesses must stay under 480 bytes (<= 2 BLE 5.4 DLE PDUs), got {}",
+            sample.compact_cbor_bytes
+        );
+        assert!(
             sample.cbor_payload_bytes < 1_200,
-            "compact DAG-CBOR depth-2 + 2 witnesses must stay under 1,200 bytes, got {}",
+            "self-contained DAG-CBOR depth-2 + 2 witnesses must stay under 1,200 bytes, got {}",
             sample.cbor_payload_bytes
         );
+        assert!(sample.cbor_payload_bytes > sample.compact_cbor_bytes);
         assert!(sample.jsonrpc_envelope_bytes > sample.cbor_payload_bytes);
     }
 
@@ -197,7 +208,7 @@ mod tests {
     #[test]
     fn candidate_local_mesh_enforces_zero_accept_and_out_of_bounds_guards() {
         let report = run_full_evaluation(42, 1);
-        assert_eq!(report.fault_matrix.len(), 24);
+        assert_eq!(report.fault_matrix.len(), 30);
 
         // Zero-Accept Invariant on SyntheticHistoryCompression (Theorem 6).
         let synth_candidate = report
@@ -211,6 +222,28 @@ mod tests {
         assert!((synth_candidate.far.mean - 0.0).abs() < 1e-12);
         assert!((synth_candidate.containment_pct.mean - 100.0).abs() < 1e-12);
 
+        // Honest ablation: SpiffeMtlsCedar enforces 100% OutOfBoundsIntent via Cedar + ParamSchema,
+        // while still failing SyntheticHistoryCompression and RangingErrorSweep without DAG/UWB.
+        let oob_spiffe_cedar = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::OutOfBoundsIntent
+                    && r.stack == ProtocolStack::SpiffeMtlsCedar
+            })
+            .expect("OutOfBoundsIntent SpiffeMtlsCedar row");
+        assert!((oob_spiffe_cedar.containment_pct.mean - 100.0).abs() < 1e-12);
+
+        let synth_spiffe_cedar = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::SyntheticHistoryCompression
+                    && r.stack == ProtocolStack::SpiffeMtlsCedar
+            })
+            .expect("SyntheticHistoryCompression SpiffeMtlsCedar row");
+        assert!((synth_spiffe_cedar.far.mean - 1.0).abs() < 1e-12);
+
         // 100% policy guard enforcement on OutOfBoundsIntent.
         let oob_candidate = report
             .fault_matrix
@@ -222,7 +255,8 @@ mod tests {
             .expect("OutOfBoundsIntent candidate row");
         assert!((oob_candidate.containment_pct.mean - 100.0).abs() < 1e-12);
 
-        // Offline availability superiority during 24h WAN partition.
+        // Offline availability superiority during 24h WAN partition, with realistic early-outage
+        // differentiation between CloudOAuthA2A (5m TTL) and SpiffeMtls (1h SVID TTL).
         let wan_candidate = report
             .fault_matrix
             .iter()
@@ -231,6 +265,13 @@ mod tests {
                     && r.stack == ProtocolStack::CandidateLocalMesh
             })
             .expect("WanOutage24h candidate row");
+        let wan_spiffe = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::WanOutage24h && r.stack == ProtocolStack::SpiffeMtls
+            })
+            .expect("WanOutage24h spiffe row");
         let wan_cloud = report
             .fault_matrix
             .iter()
@@ -239,7 +280,9 @@ mod tests {
             })
             .expect("WanOutage24h cloud row");
         assert!(wan_candidate.availability_pct.mean > 99.0);
-        assert!(wan_candidate.availability_pct.mean > wan_cloud.availability_pct.mean + 50.0);
+        assert!(wan_spiffe.availability_pct.mean > wan_cloud.availability_pct.mean);
+        assert!(wan_spiffe.availability_pct.mean > 1.0);
+        assert!(wan_candidate.availability_pct.mean > wan_spiffe.availability_pct.mean + 90.0);
     }
 
     #[test]

@@ -57,25 +57,26 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $elanBin
           & (Join-Path $elanBin "lean.exe") --version
 
-      - name: Install cvc5 SMT solver for Gate 5b (Ubuntu)
+      - name: Install cvc5 1.3.1 SMT solver for Gate 5b (Ubuntu)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cvc5 || {
-            CVC5_VER="1.2.1"
-            curl -sSfL "https://github.com/cvc5/cvc5/releases/download/cvc5-${CVC5_VER}/cvc5-Linux-x86_64-static.zip" -o /tmp/cvc5.zip
-            unzip -q /tmp/cvc5.zip -d /tmp/cvc5-extract
-            sudo install -m 0755 /tmp/cvc5-extract/cvc5-*/bin/cvc5 /usr/local/bin/cvc5
-          }
-          cvc5 --version
+          CVC5_VER="1.3.1"
+          curl -sSfL "https://github.com/cvc5/cvc5/releases/download/cvc5-${CVC5_VER}/cvc5-Linux-x86_64-static.zip" -o /tmp/cvc5.zip
+          unzip -q /tmp/cvc5.zip -d /tmp/cvc5-extract
+          sudo install -m 0755 /tmp/cvc5-extract/cvc5-*/bin/cvc5 /usr/local/bin/cvc5
+          rm -rf /tmp/cvc5.zip /tmp/cvc5-extract
+          /usr/local/bin/cvc5 --version
+          echo "CVC5=/usr/local/bin/cvc5" >> "${GITHUB_ENV}"
 
       - name: Install cvc5 SMT solver for Gate 5b (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           brew install --cask cvc5/cvc5/cvc5
-          cvc5 --version
+          CVC5_BIN="$(command -v cvc5)"
+          "${CVC5_BIN}" --version
+          echo "CVC5=${CVC5_BIN}" >> "${GITHUB_ENV}"
 
       - name: Run full CI parity gate (Unix)
         if: runner.os != 'Windows'
@@ -103,8 +104,10 @@ jobs:
         with:
           components: miri, rust-src
 
-      - name: Run Miri on sim-core and sim-channel (default strict isolation)
+      - name: Run Miri on sim-core and sim-channel (strict isolation + 16 entropy seeds)
         working-directory: crates
+        env:
+          MIRIFLAGS: "-Zmiri-many-seeds=0..16"
         run: |
           cargo +nightly miri --version
           cargo +nightly miri setup

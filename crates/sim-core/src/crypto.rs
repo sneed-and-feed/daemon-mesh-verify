@@ -4,9 +4,10 @@
 //! All randomness uses caller-supplied seeded RNGs (`ChaCha8Rng`); no wall clocks
 //! or OS ambient entropy are consulted during simulation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use ciborium::Value as CborValue;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{CryptoRng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -29,6 +30,8 @@ pub const DOMAIN_DELEGATION: &[u8] = b"daemon-mesh/v1/delegation";
 pub const DOMAIN_WITNESS: &[u8] = b"daemon-mesh/v1/witness";
 pub const DOMAIN_EPOCH: &[u8] = b"daemon-mesh/v1/epoch";
 pub const DOMAIN_REVOCATION: &[u8] = b"daemon-mesh/v1/revocation";
+pub const DOMAIN_AGENT_CARD: &[u8] = b"daemon-mesh/v1/agent-card";
+pub const DOMAIN_WITNESS_SET: &[u8] = b"daemon-mesh/v1/witness-set";
 
 /// Errors returned by cryptographic operations, CID verification, or key decoding.
 #[derive(Debug, Error)]
@@ -311,6 +314,29 @@ impl KeyRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// Compute the canonical 32-byte BLAKE3 CID referencing a pre-exchanged issuer
+    /// `AgentCard` key binding `(did, verifying_key)` in this registry.
+    pub fn issuer_card_cid(&self, did: Did) -> Result<Cid, CryptoError> {
+        let vk = self.get(did).ok_or(CryptoError::UnknownSigner(did))?;
+        let mut buf = [0u8; 40];
+        buf[..8].copy_from_slice(&did.to_le_bytes());
+        buf[8..].copy_from_slice(vk.as_bytes());
+        Ok(blake3_cid(DOMAIN_AGENT_CARD, &buf))
+    }
+
+    /// Compute the canonical 32-byte BLAKE3 CID referencing a deduplicated, sorted set
+    /// of pre-exchanged witness `AgentCard` key bindings in this registry.
+    pub fn witness_set_cid(&self, witness_dids: &[Did]) -> Result<Cid, CryptoError> {
+        let unique: BTreeSet<Did> = witness_dids.iter().copied().collect();
+        let mut buf = Vec::with_capacity(unique.len() * 40);
+        for did in unique {
+            let vk = self.get(did).ok_or(CryptoError::UnknownSigner(did))?;
+            buf.extend_from_slice(&did.to_le_bytes());
+            buf.extend_from_slice(vk.as_bytes());
+        }
+        Ok(blake3_cid(DOMAIN_WITNESS_SET, &buf))
     }
 }
 
@@ -753,5 +779,527 @@ impl CapabilityBundle {
         }
 
         (sym_chain, sym_witnesses, ListOracle::new(valid_sigs))
+    }
+}
+
+/// Compact integer-keyed CBOR delegation entry referencing pre-exchanged `AgentCard`
+/// keys rather than repeating 32-byte public keys and verbose ASCII field names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactCborDelegation {
+    pub issuer: Did,
+    pub audience: Did,
+    pub scope: Scope,
+    pub not_before: Timestamp,
+    pub expiry: Timestamp,
+    pub signature: [u8; 64],
+    /// Optional explicit parent CID override:
+    /// - `None`: implied by chain order (`None` for root, `Some(prev.cid)` for subsequent links)
+    /// - `Some(opt_cid)`: explicit override (encoded as CBOR `null` or 32-byte CID)
+    pub explicit_parent_cid: Option<Option<Cid>>,
+}
+
+/// Compact integer-keyed CBOR proximity witness receipt entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactCborWitness {
+    pub witness: Did,
+    pub distance_cm: DistanceCm,
+    pub timestamp: Timestamp,
+    pub signature: [u8; 64],
+    /// Optional explicit subject (omitted when equal to leaf delegation audience).
+    pub explicit_subject: Option<Did>,
+    /// Optional explicit epoch CID (omitted when equal to bundle `history_merkle_root`).
+    pub explicit_epoch_cid: Option<Cid>,
+}
+
+/// Compact CID-referenced binary RFC 8949 DAG-CBOR wire profile for BLE 5.4 DLE /
+/// IEEE 802.15.4z constrained links (`< 480 B` for depth-2 + 2 witnesses, `<= 2` BLE PDUs).
+///
+/// Uses integer CBOR map keys (`0..=6`) and 32-byte BLAKE3 CID references (`issuer_card_cid`,
+/// `witness_set_cid`) against pre-exchanged `AgentCard`s while preserving full Ed25519
+/// signature and BLAKE3 CID verification with zero cryptographic weakening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactCborBundle {
+    pub history_merkle_root: Option<Cid>,
+    pub issuer_card_cid: Option<Cid>,
+    pub witness_set_cid: Option<Cid>,
+    pub chain: Vec<CompactCborDelegation>,
+    pub witnesses: Vec<CompactCborWitness>,
+}
+
+fn cbor_u64(v: u64) -> CborValue {
+    CborValue::Integer(ciborium::value::Integer::from(v))
+}
+
+fn parse_cbor_u64(v: &CborValue, ctx: &str) -> Result<u64, WireError> {
+    match v {
+        CborValue::Integer(i) => u64::try_from(*i)
+            .map_err(|_| WireError::Decode(format!("negative or out-of-range u64 in {ctx}"))),
+        _ => Err(WireError::Decode(format!("expected u64 integer in {ctx}"))),
+    }
+}
+
+fn parse_cbor_bytes32(v: &CborValue, ctx: &str) -> Result<[u8; 32], WireError> {
+    match v {
+        CborValue::Bytes(b) => b
+            .as_slice()
+            .try_into()
+            .map_err(|_| WireError::Decode(format!("expected 32 bytes in {ctx}, got {}", b.len()))),
+        _ => Err(WireError::Decode(format!("expected byte string in {ctx}"))),
+    }
+}
+
+fn parse_cbor_bytes64(v: &CborValue, ctx: &str) -> Result<[u8; 64], WireError> {
+    match v {
+        CborValue::Bytes(b) => b
+            .as_slice()
+            .try_into()
+            .map_err(|_| WireError::Decode(format!("expected 64 bytes in {ctx}, got {}", b.len()))),
+        _ => Err(WireError::Decode(format!("expected byte string in {ctx}"))),
+    }
+}
+
+impl CompactCborBundle {
+    /// Convert a self-contained `CapabilityBundle` into the compact integer-keyed CBOR profile
+    /// with optional 32-byte `AgentCard` CID references.
+    #[must_use]
+    pub fn from_capability_bundle(
+        bundle: &CapabilityBundle,
+        issuer_card_cid: Option<Cid>,
+        witness_set_cid: Option<Cid>,
+    ) -> Self {
+        let mut chain = Vec::with_capacity(bundle.chain.len());
+        let mut prev_cid: Option<Cid> = None;
+        for d in &bundle.chain {
+            let explicit_parent_cid = if d.body.parent_cid == prev_cid {
+                None
+            } else {
+                Some(d.body.parent_cid)
+            };
+            chain.push(CompactCborDelegation {
+                issuer: d.body.issuer,
+                audience: d.body.audience,
+                scope: d.body.scope.clone(),
+                not_before: d.body.not_before,
+                expiry: d.body.expiry,
+                signature: d.signature,
+                explicit_parent_cid,
+            });
+            prev_cid = Some(d.cid);
+        }
+
+        let default_subject = bundle.chain.last().map(|d| d.body.audience);
+        let mut witnesses = Vec::with_capacity(bundle.witnesses.len());
+        for w in &bundle.witnesses {
+            let explicit_subject = if Some(w.body.subject) == default_subject {
+                None
+            } else {
+                Some(w.body.subject)
+            };
+            let explicit_epoch_cid = if Some(w.body.epoch_cid) == bundle.history_merkle_root {
+                None
+            } else {
+                Some(w.body.epoch_cid)
+            };
+            witnesses.push(CompactCborWitness {
+                witness: w.body.witness,
+                distance_cm: w.body.distance_cm,
+                timestamp: w.body.timestamp,
+                signature: w.signature,
+                explicit_subject,
+                explicit_epoch_cid,
+            });
+        }
+
+        Self {
+            history_merkle_root: bundle.history_merkle_root,
+            issuer_card_cid,
+            witness_set_cid,
+            chain,
+            witnesses,
+        }
+    }
+
+    /// Convert a `CapabilityBundle` into `CompactCborBundle`, computing canonical 32-byte
+    /// `issuer_card_cid` and `witness_set_cid` references from `registry`.
+    pub fn from_bundle_with_registry(
+        bundle: &CapabilityBundle,
+        registry: &KeyRegistry,
+    ) -> Result<Self, CryptoError> {
+        let issuer_card_cid = if let Some(root) = bundle.chain.first() {
+            Some(registry.issuer_card_cid(root.body.issuer)?)
+        } else {
+            None
+        };
+        let witness_set_cid = if !bundle.witnesses.is_empty() {
+            let w_dids: Vec<Did> = bundle.witnesses.iter().map(|w| w.body.witness).collect();
+            Some(registry.witness_set_cid(&w_dids)?)
+        } else {
+            None
+        };
+        Ok(Self::from_capability_bundle(
+            bundle,
+            issuer_card_cid,
+            witness_set_cid,
+        ))
+    }
+
+    fn to_cbor_value(&self) -> CborValue {
+        let mut top = Vec::with_capacity(5);
+        if let Some(root) = self.history_merkle_root {
+            top.push((cbor_u64(0), CborValue::Bytes(root.0.to_vec())));
+        }
+        if let Some(ic) = self.issuer_card_cid {
+            top.push((cbor_u64(1), CborValue::Bytes(ic.0.to_vec())));
+        }
+        if let Some(wc) = self.witness_set_cid {
+            top.push((cbor_u64(2), CborValue::Bytes(wc.0.to_vec())));
+        }
+
+        let chain_arr: Vec<CborValue> = self
+            .chain
+            .iter()
+            .map(|d| {
+                let scope_arr: Vec<CborValue> = d
+                    .scope
+                    .iter()
+                    .map(|se| {
+                        CborValue::Array(vec![cbor_u64(se.action), cbor_u64(se.resource_mask)])
+                    })
+                    .collect();
+                let mut m = Vec::with_capacity(7);
+                m.push((cbor_u64(0), cbor_u64(d.issuer)));
+                m.push((cbor_u64(1), cbor_u64(d.audience)));
+                m.push((cbor_u64(2), CborValue::Array(scope_arr)));
+                m.push((cbor_u64(3), cbor_u64(d.not_before)));
+                m.push((cbor_u64(4), cbor_u64(d.expiry)));
+                m.push((cbor_u64(5), CborValue::Bytes(d.signature.to_vec())));
+                if let Some(opt_pc) = d.explicit_parent_cid {
+                    let v = match opt_pc {
+                        Some(pc) => CborValue::Bytes(pc.0.to_vec()),
+                        None => CborValue::Null,
+                    };
+                    m.push((cbor_u64(6), v));
+                }
+                CborValue::Map(m)
+            })
+            .collect();
+        top.push((cbor_u64(3), CborValue::Array(chain_arr)));
+
+        let wit_arr: Vec<CborValue> = self
+            .witnesses
+            .iter()
+            .map(|w| {
+                let mut m = Vec::with_capacity(6);
+                m.push((cbor_u64(0), cbor_u64(w.witness)));
+                m.push((cbor_u64(1), cbor_u64(w.distance_cm)));
+                m.push((cbor_u64(2), cbor_u64(w.timestamp)));
+                m.push((cbor_u64(3), CborValue::Bytes(w.signature.to_vec())));
+                if let Some(subj) = w.explicit_subject {
+                    m.push((cbor_u64(4), cbor_u64(subj)));
+                }
+                if let Some(ec) = w.explicit_epoch_cid {
+                    m.push((cbor_u64(5), CborValue::Bytes(ec.0.to_vec())));
+                }
+                CborValue::Map(m)
+            })
+            .collect();
+        top.push((cbor_u64(4), CborValue::Array(wit_arr)));
+
+        CborValue::Map(top)
+    }
+
+    /// Encode this compact bundle into canonical RFC 8949 DAG-CBOR bytes with integer keys.
+    pub fn encode_compact_cbor(&self) -> Result<Vec<u8>, WireError> {
+        to_dag_cbor(&self.to_cbor_value())
+    }
+
+    /// Decode a `CompactCborBundle` from canonical integer-keyed RFC 8949 DAG-CBOR bytes.
+    pub fn decode_compact_cbor(bytes: &[u8]) -> Result<Self, WireError> {
+        let val: CborValue = from_dag_cbor(bytes)?;
+        let CborValue::Map(entries) = val else {
+            return Err(WireError::Decode(
+                "CompactCborBundle must be a CBOR map".to_owned(),
+            ));
+        };
+
+        let mut history_merkle_root = None;
+        let mut issuer_card_cid = None;
+        let mut witness_set_cid = None;
+        let mut chain_val = None;
+        let mut witnesses_val = None;
+        let mut seen_top = BTreeSet::new();
+
+        for (k, v) in entries {
+            let key = parse_cbor_u64(&k, "CompactCborBundle key")?;
+            if !seen_top.insert(key) {
+                return Err(WireError::DuplicateMapKey);
+            }
+            match key {
+                0 => {
+                    history_merkle_root = Some(Cid(parse_cbor_bytes32(&v, "history_merkle_root")?))
+                }
+                1 => issuer_card_cid = Some(Cid(parse_cbor_bytes32(&v, "issuer_card_cid")?)),
+                2 => witness_set_cid = Some(Cid(parse_cbor_bytes32(&v, "witness_set_cid")?)),
+                3 => chain_val = Some(v),
+                4 => witnesses_val = Some(v),
+                other => {
+                    return Err(WireError::Decode(format!(
+                        "unknown CompactCborBundle key {other}"
+                    )));
+                }
+            }
+        }
+
+        let CborValue::Array(chain_items) =
+            chain_val.ok_or_else(|| WireError::Decode("missing chain array (key 3)".to_owned()))?
+        else {
+            return Err(WireError::Decode(
+                "chain (key 3) must be a CBOR array".to_owned(),
+            ));
+        };
+
+        let mut chain = Vec::with_capacity(chain_items.len());
+        for item in chain_items {
+            let CborValue::Map(m) = item else {
+                return Err(WireError::Decode(
+                    "CompactCborDelegation must be a CBOR map".to_owned(),
+                ));
+            };
+            let mut issuer = None;
+            let mut audience = None;
+            let mut scope = None;
+            let mut not_before = None;
+            let mut expiry = None;
+            let mut signature = None;
+            let mut explicit_parent_cid = None;
+            let mut seen = BTreeSet::new();
+            for (k, v) in m {
+                let key = parse_cbor_u64(&k, "CompactCborDelegation key")?;
+                if !seen.insert(key) {
+                    return Err(WireError::DuplicateMapKey);
+                }
+                match key {
+                    0 => issuer = Some(parse_cbor_u64(&v, "delegation.issuer")?),
+                    1 => audience = Some(parse_cbor_u64(&v, "delegation.audience")?),
+                    2 => {
+                        let CborValue::Array(pairs) = v else {
+                            return Err(WireError::Decode(
+                                "delegation.scope must be an array".to_owned(),
+                            ));
+                        };
+                        let mut s = Vec::with_capacity(pairs.len());
+                        for p in pairs {
+                            let CborValue::Array(pair) = p else {
+                                return Err(WireError::Decode(
+                                    "scope entry must be a 2-element array".to_owned(),
+                                ));
+                            };
+                            if pair.len() != 2 {
+                                return Err(WireError::Decode(
+                                    "scope entry must have length 2".to_owned(),
+                                ));
+                            }
+                            s.push(crate::types::ScopeEntry {
+                                action: parse_cbor_u64(&pair[0], "scope.action")?,
+                                resource_mask: parse_cbor_u64(&pair[1], "scope.resource_mask")?,
+                            });
+                        }
+                        scope = Some(s);
+                    }
+                    3 => not_before = Some(parse_cbor_u64(&v, "delegation.not_before")?),
+                    4 => expiry = Some(parse_cbor_u64(&v, "delegation.expiry")?),
+                    5 => signature = Some(parse_cbor_bytes64(&v, "delegation.signature")?),
+                    6 => {
+                        explicit_parent_cid = Some(match v {
+                            CborValue::Null => None,
+                            other => {
+                                Some(Cid(parse_cbor_bytes32(&other, "delegation.parent_cid")?))
+                            }
+                        });
+                    }
+                    other => {
+                        return Err(WireError::Decode(format!(
+                            "unknown CompactCborDelegation key {other}"
+                        )));
+                    }
+                }
+            }
+            chain.push(CompactCborDelegation {
+                issuer: issuer
+                    .ok_or_else(|| WireError::Decode("missing delegation.issuer".to_owned()))?,
+                audience: audience
+                    .ok_or_else(|| WireError::Decode("missing delegation.audience".to_owned()))?,
+                scope: scope
+                    .ok_or_else(|| WireError::Decode("missing delegation.scope".to_owned()))?,
+                not_before: not_before
+                    .ok_or_else(|| WireError::Decode("missing delegation.not_before".to_owned()))?,
+                expiry: expiry
+                    .ok_or_else(|| WireError::Decode("missing delegation.expiry".to_owned()))?,
+                signature: signature
+                    .ok_or_else(|| WireError::Decode("missing delegation.signature".to_owned()))?,
+                explicit_parent_cid,
+            });
+        }
+
+        let CborValue::Array(wit_items) = witnesses_val
+            .ok_or_else(|| WireError::Decode("missing witnesses array (key 4)".to_owned()))?
+        else {
+            return Err(WireError::Decode(
+                "witnesses (key 4) must be a CBOR array".to_owned(),
+            ));
+        };
+
+        let mut witnesses = Vec::with_capacity(wit_items.len());
+        for item in wit_items {
+            let CborValue::Map(m) = item else {
+                return Err(WireError::Decode(
+                    "CompactCborWitness must be a CBOR map".to_owned(),
+                ));
+            };
+            let mut witness = None;
+            let mut distance_cm = None;
+            let mut timestamp = None;
+            let mut signature = None;
+            let mut explicit_subject = None;
+            let mut explicit_epoch_cid = None;
+            let mut seen = BTreeSet::new();
+            for (k, v) in m {
+                let key = parse_cbor_u64(&k, "CompactCborWitness key")?;
+                if !seen.insert(key) {
+                    return Err(WireError::DuplicateMapKey);
+                }
+                match key {
+                    0 => witness = Some(parse_cbor_u64(&v, "witness.witness")?),
+                    1 => distance_cm = Some(parse_cbor_u64(&v, "witness.distance_cm")?),
+                    2 => timestamp = Some(parse_cbor_u64(&v, "witness.timestamp")?),
+                    3 => signature = Some(parse_cbor_bytes64(&v, "witness.signature")?),
+                    4 => explicit_subject = Some(parse_cbor_u64(&v, "witness.subject")?),
+                    5 => {
+                        explicit_epoch_cid = Some(Cid(parse_cbor_bytes32(&v, "witness.epoch_cid")?))
+                    }
+                    other => {
+                        return Err(WireError::Decode(format!(
+                            "unknown CompactCborWitness key {other}"
+                        )));
+                    }
+                }
+            }
+            witnesses.push(CompactCborWitness {
+                witness: witness
+                    .ok_or_else(|| WireError::Decode("missing witness.witness".to_owned()))?,
+                distance_cm: distance_cm
+                    .ok_or_else(|| WireError::Decode("missing witness.distance_cm".to_owned()))?,
+                timestamp: timestamp
+                    .ok_or_else(|| WireError::Decode("missing witness.timestamp".to_owned()))?,
+                signature: signature
+                    .ok_or_else(|| WireError::Decode("missing witness.signature".to_owned()))?,
+                explicit_subject,
+                explicit_epoch_cid,
+            });
+        }
+
+        Ok(Self {
+            history_merkle_root,
+            issuer_card_cid,
+            witness_set_cid,
+            chain,
+            witnesses,
+        })
+    }
+
+    /// Reconstruct the full `CapabilityBundle`, recomputing canonical BLAKE3 CIDs
+    /// and expanding omitted parent/subject/epoch references deterministically.
+    pub fn to_capability_bundle(&self) -> Result<CapabilityBundle, WireError> {
+        let mut chain = Vec::with_capacity(self.chain.len());
+        let mut prev_cid: Option<Cid> = None;
+        for d in &self.chain {
+            let parent_cid = d.explicit_parent_cid.unwrap_or(prev_cid);
+            let body = DelegationBody {
+                issuer: d.issuer,
+                audience: d.audience,
+                scope: d.scope.clone(),
+                not_before: d.not_before,
+                expiry: d.expiry,
+                parent_cid,
+            };
+            let body_cbor = to_dag_cbor(&body)?;
+            let cid = blake3_cid(DOMAIN_DELEGATION, &body_cbor);
+            prev_cid = Some(cid);
+            chain.push(SignedDelegation {
+                cid,
+                body,
+                signature: d.signature,
+            });
+        }
+
+        let default_subject = chain.last().map(|d| d.body.audience);
+        let mut witnesses = Vec::with_capacity(self.witnesses.len());
+        for w in &self.witnesses {
+            let subject = w.explicit_subject.or(default_subject).ok_or_else(|| {
+                WireError::Decode("witness missing subject with empty chain".to_owned())
+            })?;
+            let epoch_cid = w
+                .explicit_epoch_cid
+                .or(self.history_merkle_root)
+                .ok_or_else(|| {
+                    WireError::Decode(
+                        "witness missing epoch_cid with no history_merkle_root".to_owned(),
+                    )
+                })?;
+            let body = WitnessReceiptBody {
+                witness: w.witness,
+                subject,
+                epoch_cid,
+                distance_cm: w.distance_cm,
+                timestamp: w.timestamp,
+            };
+            let body_cbor = to_dag_cbor(&body)?;
+            let cid = blake3_cid(DOMAIN_WITNESS, &body_cbor);
+            witnesses.push(SignedWitnessReceipt {
+                cid,
+                body,
+                signature: w.signature,
+            });
+        }
+
+        Ok(CapabilityBundle {
+            chain,
+            witnesses,
+            history_merkle_root: self.history_merkle_root,
+        })
+    }
+
+    /// Verify pre-exchanged `AgentCard` CID references against `registry`, reconstruct the
+    /// full `CapabilityBundle`, and verify every Ed25519 signature and BLAKE3 CID.
+    pub fn verify_with_registry(
+        &self,
+        registry: &KeyRegistry,
+    ) -> Result<CapabilityBundle, CryptoError> {
+        if let Some(expected_issuer_cid) = self.issuer_card_cid
+            && let Some(root) = self.chain.first()
+        {
+            let computed = registry.issuer_card_cid(root.issuer)?;
+            if computed != expected_issuer_cid {
+                return Err(CryptoError::CidMismatch {
+                    expected: expected_issuer_cid,
+                    computed,
+                });
+            }
+        }
+        if let Some(expected_wit_set_cid) = self.witness_set_cid
+            && !self.witnesses.is_empty()
+        {
+            let w_dids: Vec<Did> = self.witnesses.iter().map(|w| w.witness).collect();
+            let computed = registry.witness_set_cid(&w_dids)?;
+            if computed != expected_wit_set_cid {
+                return Err(CryptoError::CidMismatch {
+                    expected: expected_wit_set_cid,
+                    computed,
+                });
+            }
+        }
+        let bundle = self.to_capability_bundle()?;
+        bundle.verify_all(registry)?;
+        Ok(bundle)
     }
 }

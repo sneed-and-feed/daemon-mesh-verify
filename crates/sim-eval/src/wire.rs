@@ -12,10 +12,11 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    A2aError, AgentCard, CapabilityBundle, CryptoError, DOMAIN_EPOCH, DaemonKeypair, DecisionKind,
-    DelegationBody, Did, EpochHeader, Hash, IntentRequest, JsonRpcIntentFrame, KeyRegistry,
-    MethodCapability, NodeState, NumericBound, ParamSchema, ScopeEntry, Sig, SignedDelegation,
-    SignedWitnessReceipt, Tier, Timestamp, WitnessReceiptBody, blake3_cid, epoch_payload_hash,
+    A2aError, AgentCard, CapabilityBundle, CompactCborBundle, CryptoError, DOMAIN_EPOCH,
+    DaemonKeypair, DecisionKind, DelegationBody, Did, EpochHeader, Hash, IntentRequest,
+    JsonRpcIntentFrame, KeyRegistry, MethodCapability, NodeState, NumericBound, ParamSchema,
+    ScopeEntry, Sig, SignedDelegation, SignedWitnessReceipt, Tier, Timestamp, WitnessReceiptBody,
+    blake3_cid, epoch_payload_hash,
 };
 use sim_policy::{CedarPolicyReceipt, PolicyEngine};
 use thiserror::Error;
@@ -59,11 +60,22 @@ pub fn decode_cbor_bundle(bytes: &[u8]) -> Result<CompactInvocationBundle, WireE
     Ok(CompactInvocationBundle::decode_dag_cbor(bytes)?)
 }
 
+/// Encode a CID-referenced `CompactCborBundle` (integer CBOR keys + 32-byte `AgentCard` CID refs).
+pub fn encode_compact_cbor_bundle(bundle: &CompactCborBundle) -> Result<Vec<u8>, WireError> {
+    Ok(bundle.encode_compact_cbor()?)
+}
+
+/// Decode a CID-referenced `CompactCborBundle` from canonical integer-keyed DAG-CBOR bytes.
+pub fn decode_compact_cbor_bundle(bytes: &[u8]) -> Result<CompactCborBundle, WireError> {
+    Ok(CompactCborBundle::decode_compact_cbor(bytes)?)
+}
+
 /// Measured deterministic wire byte budgets for a given delegation depth and witness count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireBudgetSample {
     pub delegation_depth: usize,
     pub witness_count: usize,
+    pub compact_cbor_bytes: usize,
     pub cbor_payload_bytes: usize,
     pub jsonrpc_envelope_bytes: usize,
 }
@@ -75,6 +87,7 @@ pub struct WireBudgetSample {
 pub struct EndToEndAdmissionFixture {
     pub delegation_depth: usize,
     pub witness_count: usize,
+    pub compact_cbor_bundle_bytes: Vec<u8>,
     pub cbor_bundle_bytes: Vec<u8>,
     pub jsonrpc_frame_bytes: Vec<u8>,
     pub agent_card: AgentCard,
@@ -200,6 +213,8 @@ pub fn build_admission_fixture(
         history_merkle_root: Some(epoch_cid),
     };
     let cbor_bundle_bytes = encode_cbor_bundle(&bundle)?;
+    let compact_bundle = CompactCborBundle::from_bundle_with_registry(&bundle, &key_registry)?;
+    let compact_cbor_bundle_bytes = encode_compact_cbor_bundle(&compact_bundle)?;
 
     // Build validated A2A v1.0 AgentCard + strict ParamSchema for the target daemon.
     let method_name = "daemon.invokeHighTier";
@@ -268,6 +283,7 @@ pub fn build_admission_fixture(
     Ok(EndToEndAdmissionFixture {
         delegation_depth: depth,
         witness_count,
+        compact_cbor_bundle_bytes,
         cbor_bundle_bytes,
         jsonrpc_frame_bytes,
         agent_card,
@@ -291,6 +307,7 @@ pub fn measure_wire_budget(
     Ok(WireBudgetSample {
         delegation_depth: fixture.delegation_depth,
         witness_count: fixture.witness_count,
+        compact_cbor_bytes: fixture.compact_cbor_bundle_bytes.len(),
         cbor_payload_bytes: fixture.cbor_bundle_bytes.len(),
         jsonrpc_envelope_bytes: fixture.jsonrpc_frame_bytes.len(),
     })

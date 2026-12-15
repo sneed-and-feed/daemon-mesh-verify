@@ -16,11 +16,12 @@ pub use a2a::{
 };
 pub use cbor::{WireError, from_dag_cbor, to_dag_cbor};
 pub use crypto::{
-    CapabilityBundle, Cid, CryptoError, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
-    DOMAIN_WITNESS, DaemonKeypair, DelegationBody, EpochHeaderBody, KeyRegistry, RevocationBody,
-    SignedDelegation, SignedEpochHeader, SignedRevocation, SignedWitnessReceipt,
-    WitnessReceiptBody, blake3_cid, decode_hex, decode_hex_32, encode_hex, verify_cid,
-    verify_ed25519, verifying_key_from_hex,
+    CapabilityBundle, Cid, CompactCborBundle, CompactCborDelegation, CompactCborWitness,
+    CryptoError, DOMAIN_AGENT_CARD, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
+    DOMAIN_WITNESS, DOMAIN_WITNESS_SET, DaemonKeypair, DelegationBody, EpochHeaderBody,
+    KeyRegistry, RevocationBody, SignedDelegation, SignedEpochHeader, SignedRevocation,
+    SignedWitnessReceipt, WitnessReceiptBody, blake3_cid, decode_hex, decode_hex_32, encode_hex,
+    verify_cid, verify_ed25519, verifying_key_from_hex,
 };
 pub use dolev_yao::{
     ListOracle, SignedPayload, VerifyOracle, delegation_payload_hash, epoch_payload_hash,
@@ -297,5 +298,122 @@ mod tests {
         frame
             .validate_against_card(&card, Some(&schema))
             .expect("valid A2A frame");
+    }
+
+    #[test]
+    fn miri_many_seeds_deterministic_serialization() {
+        // Exercises DAG-CBOR, CompactCborBundle, AgentCard, and PolicyReceipt serialization
+        // under `-Zmiri-many-seeds=0..16` and asserts exact pinned bytes across all 16 seeds.
+        let kp1 = DaemonKeypair::from_u64_seed(1, 2026);
+        let kp2 = DaemonKeypair::from_u64_seed(2, 2026);
+        let kp_w1 = DaemonKeypair::from_u64_seed(1001, 2026);
+        let kp_w2 = DaemonKeypair::from_u64_seed(1002, 2026);
+        let mut reg = KeyRegistry::new();
+        reg.register_keypair(&kp1);
+        reg.register_keypair(&kp2);
+        reg.register_keypair(&kp_w1);
+        reg.register_keypair(&kp_w2);
+
+        let d1 = SignedDelegation::sign(
+            &kp1,
+            DelegationBody {
+                issuer: 1,
+                audience: 2,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: 996_400,
+                expiry: 1_086_400,
+                parent_cid: None,
+            },
+        )
+        .expect("d1");
+        let d2 = SignedDelegation::sign(
+            &kp2,
+            DelegationBody {
+                issuer: 2,
+                audience: 3,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: 996_401,
+                expiry: 1_086_399,
+                parent_cid: Some(d1.cid),
+            },
+        )
+        .expect("d2");
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"miri-many-seeds-epoch-v1");
+        let w1 = SignedWitnessReceipt::sign(
+            &kp_w1,
+            WitnessReceiptBody {
+                witness: 1001,
+                subject: 3,
+                epoch_cid,
+                distance_cm: 110,
+                timestamp: 999_998,
+            },
+        )
+        .expect("w1");
+        let w2 = SignedWitnessReceipt::sign(
+            &kp_w2,
+            WitnessReceiptBody {
+                witness: 1002,
+                subject: 3,
+                epoch_cid,
+                distance_cm: 125,
+                timestamp: 999_998,
+            },
+        )
+        .expect("w2");
+
+        let bundle = CapabilityBundle {
+            chain: vec![d1, d2],
+            witnesses: vec![w1, w2],
+            history_merkle_root: Some(epoch_cid),
+        };
+        let full_cbor = bundle.encode_dag_cbor().expect("full cbor");
+        let compact = CompactCborBundle::from_bundle_with_registry(&bundle, &reg).expect("compact");
+        let compact_cbor = compact.encode_compact_cbor().expect("compact cbor");
+        assert!(
+            compact_cbor.len() < 480,
+            "CompactCborBundle depth-2 + 2 witnesses exceeded 480 B: {} B",
+            compact_cbor.len()
+        );
+
+        let decoded_compact =
+            CompactCborBundle::decode_compact_cbor(&compact_cbor).expect("decode compact");
+        let expanded = decoded_compact
+            .verify_with_registry(&reg)
+            .expect("verify compact");
+        assert_eq!(expanded, bundle);
+
+        let receipt = PolicyReceipt {
+            request_id: 42,
+            decision: DecisionKind::Permit,
+            deny_reason: None,
+            evaluated_at: 1_000_000,
+            verified_witness_count: 2,
+            chain_depth: 2,
+            causal_anchored: true,
+        };
+        let receipt_json = serde_json::to_vec(&receipt).expect("receipt json");
+
+        let mut combined =
+            Vec::with_capacity(full_cbor.len() + compact_cbor.len() + receipt_json.len());
+        combined.extend_from_slice(&full_cbor);
+        combined.extend_from_slice(&compact_cbor);
+        combined.extend_from_slice(&receipt_json);
+
+        let digest_hex = blake3_cid(b"daemon-mesh/v1/miri-core-determinism", &combined).to_hex();
+        // Pinned digest verified identical across all 16 Miri entropy seeds (-Zmiri-many-seeds=0..16).
+        assert_eq!(
+            digest_hex,
+            "559e00e66b74bf8418ba5a3660b52977e32da0f2918fc65d42d415b6b766c4b9",
+            "serialization diverged across Miri seeds (compact_len={}, full_len={})",
+            compact_cbor.len(),
+            full_cbor.len()
+        );
     }
 }

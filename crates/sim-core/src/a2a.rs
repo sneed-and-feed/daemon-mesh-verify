@@ -9,7 +9,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::cbor::{WireError, from_dag_cbor, to_dag_cbor};
-use crate::crypto::{CryptoError, DaemonKeypair, SignedDelegation, verifying_key_from_hex};
+use crate::crypto::Cid;
+use crate::crypto::{
+    CryptoError, DOMAIN_AGENT_CARD, DaemonKeypair, SignedDelegation, verifying_key_from_hex,
+};
 use crate::types::{Delegation, Did, Hash, PolicyReceipt, Tier, WitnessReceipt};
 
 /// Canonical A2A protocol version advertised on `AgentCard`.
@@ -170,6 +173,11 @@ impl AgentCard {
         };
         card.validate()?;
         Ok(card)
+    }
+
+    /// Compute the deterministic 32-byte BLAKE3 Content Identifier (CID) of this `AgentCard`.
+    pub fn card_cid(&self) -> Result<Cid, WireError> {
+        Cid::of_dag_cbor(DOMAIN_AGENT_CARD, self)
     }
 
     /// Parse the advertised Ed25519 verifying key.

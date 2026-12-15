@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -326,33 +325,42 @@ impl PolicyEngine {
         let action_uid =
             EntityUid::from_str(action_str).map_err(|e| PolicyError::Evaluation(e.to_string()))?;
 
-        let mut principal_attrs = HashMap::with_capacity(3);
-        principal_attrs.insert(
-            "did".to_owned(),
-            RestrictedExpression::new_long(clamp_i64(summary.invoker)),
-        );
-        principal_attrs.insert(
-            "revoked".to_owned(),
-            RestrictedExpression::new_bool(principal_revoked),
-        );
-        principal_attrs.insert(
-            "equivocating".to_owned(),
-            RestrictedExpression::new_bool(principal_equivocating),
-        );
-        let principal_entity = Entity::new(principal_uid.clone(), principal_attrs, HashSet::new())
-            .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+        // Narrow FFI boundary: `cedar_policy::Entity::new` requires `HashMap` / `HashSet`.
+        #[allow(clippy::disallowed_types)]
+        let (principal_entity, resource_entity) = {
+            use std::collections::{HashMap, HashSet};
 
-        let mut resource_attrs = HashMap::with_capacity(2);
-        resource_attrs.insert(
-            "resourceId".to_owned(),
-            RestrictedExpression::new_long(clamp_i64(summary.target_resource_id)),
-        );
-        resource_attrs.insert(
-            "requiredTier".to_owned(),
-            RestrictedExpression::new_string(summary.tier.as_str().to_owned()),
-        );
-        let resource_entity = Entity::new(resource_uid.clone(), resource_attrs, HashSet::new())
-            .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+            let mut principal_attrs = HashMap::with_capacity(3);
+            principal_attrs.insert(
+                "did".to_owned(),
+                RestrictedExpression::new_long(clamp_i64(summary.invoker)),
+            );
+            principal_attrs.insert(
+                "revoked".to_owned(),
+                RestrictedExpression::new_bool(principal_revoked),
+            );
+            principal_attrs.insert(
+                "equivocating".to_owned(),
+                RestrictedExpression::new_bool(principal_equivocating),
+            );
+            let principal_entity =
+                Entity::new(principal_uid.clone(), principal_attrs, HashSet::new())
+                    .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+
+            let mut resource_attrs = HashMap::with_capacity(2);
+            resource_attrs.insert(
+                "resourceId".to_owned(),
+                RestrictedExpression::new_long(clamp_i64(summary.target_resource_id)),
+            );
+            resource_attrs.insert(
+                "requiredTier".to_owned(),
+                RestrictedExpression::new_string(summary.tier.as_str().to_owned()),
+            );
+            let resource_entity = Entity::new(resource_uid.clone(), resource_attrs, HashSet::new())
+                .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+
+            (principal_entity, resource_entity)
+        };
 
         let entities =
             Entities::from_entities([principal_entity, resource_entity], Some(&self.schema))

@@ -94,7 +94,11 @@ fn render_ranging_roc_svg(report: &FullEvalReport) -> Result<String, PlotError> 
             let mut pts: Vec<(f64, f64)> = report
                 .ranging_roc
                 .iter()
-                .filter(|r| r.profile == profile && (r.nlos_attenuation_db - 12.0).abs() < 1e-6)
+                .filter(|r| {
+                    !r.is_stratified_sweep
+                        && r.profile == profile
+                        && (r.nlos_attenuation_db - 12.0).abs() < 1e-6
+                })
                 .map(|r| {
                     let y = r.analytical_far.max(1e-9).log10().clamp(-9.0, 0.0);
                     (r.analytical_frr.clamp(0.0, 1.0), y)
@@ -183,7 +187,7 @@ fn render_revocation_pareto_svg(report: &FullEvalReport) -> Result<String, PlotE
                 ProtocolStack::SpiffeMtls,
                 EncounterDensity::Dense,
                 false,
-                "SpiffeMtls Exposure (No CRDT Gossip)",
+                "SpiffeMtls / SpiffeMtlsCedar (No CRDT Gossip)",
                 RGBColor(255, 127, 14),
             ),
             (

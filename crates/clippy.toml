@@ -1,0 +1,8 @@
+# Enforce deterministic ordered collections across the entire Rust workspace.
+# `HashMap` and `HashSet` use randomized SipHash seeding, which can introduce
+# non-deterministic iteration/serialization order. Use `BTreeMap` / `BTreeSet`
+# everywhere except at Cedar's `Entity::new` FFI boundary in `sim-policy/src/lib.rs`.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "HashMap uses randomized SipHash order; use BTreeMap for deterministic simulation and serialization." },
+    { path = "std::collections::HashSet", reason = "HashSet uses randomized SipHash order; use BTreeSet for deterministic simulation and serialization." },
+]

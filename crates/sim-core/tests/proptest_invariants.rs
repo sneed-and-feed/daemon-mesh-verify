@@ -5,11 +5,11 @@
 
 use proptest::prelude::*;
 use sim_core::{
-    CapabilityBundle, Cid, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION, DOMAIN_WITNESS,
-    DaemonKeypair, Delegation, DelegationBody, EpochHeader, EpochHeaderBody, NodeState,
-    RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedEpochHeader, SignedRevocation,
-    SignedWitnessReceipt, WitnessReceipt, WitnessReceiptBody, blake3_cid, from_dag_cbor,
-    merge_state, security_sets_eq, to_dag_cbor, verify_cid,
+    CapabilityBundle, Cid, CompactCborBundle, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
+    DOMAIN_WITNESS, DaemonKeypair, Delegation, DelegationBody, EpochHeader, EpochHeaderBody,
+    KeyRegistry, NodeState, RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedEpochHeader,
+    SignedRevocation, SignedWitnessReceipt, WitnessReceipt, WitnessReceiptBody, blake3_cid,
+    from_dag_cbor, merge_state, security_sets_eq, to_dag_cbor, verify_cid,
 };
 
 fn arb_cid() -> impl Strategy<Value = Cid> {
@@ -417,5 +417,139 @@ proptest! {
         for eq in &b.equivocators {
             prop_assert!(ab.equivocators.contains(eq));
         }
+    }
+
+    #[test]
+    fn prop_compact_cbor_bundle_roundtrip_and_single_bit_tamper_rejected(
+        seed in any::<u64>(),
+        scope_mask_root in 1u64..=0xFF,
+        not_before in 100u64..50_000,
+        ttl in 60u64..100_000,
+        dist1 in 50u64..280,
+        dist2 in 50u64..280,
+        bit_idx in 0u8..8,
+        sig_byte_idx in 0usize..64,
+        cid_byte_idx in 0usize..32,
+        wire_pos_seed in any::<usize>(),
+    ) {
+        let mut registry = KeyRegistry::new();
+        let kp1 = DaemonKeypair::from_u64_seed(1, seed);
+        let kp2 = DaemonKeypair::from_u64_seed(2, seed);
+        let kp_w1 = DaemonKeypair::from_u64_seed(1001, seed);
+        let kp_w2 = DaemonKeypair::from_u64_seed(1002, seed);
+        registry.register_keypair(&kp1);
+        registry.register_keypair(&kp2);
+        registry.register_keypair(&kp_w1);
+        registry.register_keypair(&kp_w2);
+
+        let d1 = SignedDelegation::sign(
+            &kp1,
+            DelegationBody {
+                issuer: 1,
+                audience: 2,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: scope_mask_root,
+                }],
+                not_before,
+                expiry: not_before + ttl,
+                parent_cid: None,
+            },
+        )
+        .expect("sign d1");
+        let d2 = SignedDelegation::sign(
+            &kp2,
+            DelegationBody {
+                issuer: 2,
+                audience: 3,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: scope_mask_root & 0x0F,
+                }],
+                not_before: not_before + 1,
+                expiry: not_before + ttl - 1,
+                parent_cid: Some(d1.cid),
+            },
+        )
+        .expect("sign d2");
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, &seed.to_le_bytes());
+        let w1 = SignedWitnessReceipt::sign(
+            &kp_w1,
+            WitnessReceiptBody {
+                witness: 1001,
+                subject: 3,
+                epoch_cid,
+                distance_cm: dist1,
+                timestamp: not_before + 10,
+            },
+        )
+        .expect("sign w1");
+        let w2 = SignedWitnessReceipt::sign(
+            &kp_w2,
+            WitnessReceiptBody {
+                witness: 1002,
+                subject: 3,
+                epoch_cid,
+                distance_cm: dist2,
+                timestamp: not_before + 11,
+            },
+        )
+        .expect("sign w2");
+
+        let full = CapabilityBundle {
+            chain: vec![d1, d2],
+            witnesses: vec![w1, w2],
+            history_merkle_root: Some(epoch_cid),
+        };
+        let compact = CompactCborBundle::from_bundle_with_registry(&full, &registry)
+            .expect("build compact bundle");
+        let bytes1 = compact.encode_compact_cbor().expect("encode compact");
+        let bytes2 = compact.encode_compact_cbor().expect("deterministic encode");
+        prop_assert_eq!(&bytes1, &bytes2);
+        prop_assert!(
+            bytes1.len() < 480,
+            "CompactCborBundle depth-2 + 2 witnesses must stay < 480 B, got {} B",
+            bytes1.len()
+        );
+
+        let decoded = CompactCborBundle::decode_compact_cbor(&bytes1).expect("decode compact");
+        prop_assert_eq!(&decoded, &compact);
+        let reconstructed = decoded
+            .verify_with_registry(&registry)
+            .expect("verify compact bundle");
+        prop_assert_eq!(reconstructed, full);
+
+        // Trailing bytes rejected.
+        let mut with_trailing = bytes1.clone();
+        with_trailing.push(0x00);
+        prop_assert!(CompactCborBundle::decode_compact_cbor(&with_trailing).is_err());
+
+        let mask = 1u8 << bit_idx;
+
+        // 1. Single-bit tamper in delegation signature fails verification.
+        let mut t_sig = compact.clone();
+        t_sig.chain[0].signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_sig.verify_with_registry(&registry).is_err());
+
+        // 2. Single-bit tamper in issuer_card_cid fails verification.
+        let mut t_icid = compact.clone();
+        t_icid.issuer_card_cid.as_mut().expect("issuer_card_cid").0[cid_byte_idx] ^= mask;
+        prop_assert!(t_icid.verify_with_registry(&registry).is_err());
+
+        // 3. Single-bit tamper in witness_set_cid fails verification.
+        let mut t_wcid = compact.clone();
+        t_wcid.witness_set_cid.as_mut().expect("witness_set_cid").0[cid_byte_idx] ^= mask;
+        prop_assert!(t_wcid.verify_with_registry(&registry).is_err());
+
+        // 4. Single-bit tamper in any raw wire byte fails either decode or cryptographic verify.
+        let mut tampered_wire = bytes1;
+        let idx = wire_pos_seed % tampered_wire.len();
+        tampered_wire[idx] ^= mask;
+        let wire_accepted = CompactCborBundle::decode_compact_cbor(&tampered_wire)
+            .ok()
+            .and_then(|b| b.verify_with_registry(&registry).ok())
+            .is_some();
+        prop_assert!(!wire_accepted);
     }
 }

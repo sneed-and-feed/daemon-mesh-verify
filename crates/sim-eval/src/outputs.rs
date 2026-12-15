@@ -207,6 +207,8 @@ fn write_ranging_roc(
         "git_sha",
         "lean_toolchain",
         "profile",
+        "sweep_kind",
+        "single_link_p_far",
         "nlos_attenuation_db",
         "leading_edge_threshold_db",
         "far_mean",
@@ -219,11 +221,18 @@ fn write_ranging_roc(
 
     for row in &report.ranging_roc {
         let label = row.profile.label();
+        let sweep_kind = if row.is_stratified_sweep {
+            "stratified_pfar_sweep"
+        } else {
+            "nlos_threshold_roc"
+        };
         wtr.write_record([
             meta.seed_spec.as_str(),
             meta.git_sha.as_str(),
             meta.lean_toolchain.as_str(),
             label.as_str(),
+            sweep_kind,
+            &fmt6(row.single_link_p_far),
             &fmt6(row.nlos_attenuation_db),
             &fmt6(row.leading_edge_threshold_db),
             &fmt6(row.far.mean),
@@ -258,6 +267,7 @@ fn write_latency_and_bytes(
         "p95_us_ci95",
         "p99_us_mean",
         "p99_us_ci95",
+        "compact_cbor_bytes",
         "cbor_payload_bytes",
         "jsonrpc_envelope_bytes",
     ])?;
@@ -275,6 +285,7 @@ fn write_latency_and_bytes(
             &fmt6(row.p95_us.ci95),
             &fmt6(row.p99_us.mean),
             &fmt6(row.p99_us.ci95),
+            &row.compact_cbor_bytes.to_string(),
             &row.cbor_payload_bytes.to_string(),
             &row.jsonrpc_envelope_bytes.to_string(),
         ])?;

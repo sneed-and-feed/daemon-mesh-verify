@@ -302,4 +302,75 @@ mod tests {
                 .contains(&PEER_RELAY_B)
         );
     }
+
+    #[test]
+    fn miri_many_seeds_deterministic_channel_serialization() {
+        // Exercises EventScheduler, MobilityModel, and GossipNetwork serialization under
+        // `-Zmiri-many-seeds=0..16`, asserting a pinned BLAKE3 digest across all 16 entropy seeds.
+        use sim_core::{DOMAIN_EPOCH, blake3_cid, to_dag_cbor};
+        use standard_dids::*;
+
+        let mut sched = EventScheduler::new();
+        let part = PartitionSchedule::single_outage_24h(1);
+        part.enqueue_transitions(&mut sched);
+        for step in 0..2u64 {
+            sched.schedule(step * 15 * NS_PER_MIN, EventKind::MobilityTick);
+        }
+
+        let mut mobility = MobilityModel::standard_topology(EncounterDensity::Dense);
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let witnesses = vec![WITNESS_HOME, WITNESS_OFFICE, WITNESS_MOBILE_BADGE];
+        let mut net = GossipNetwork::new(GossipConfig {
+            gossip_radius_m: 10.0,
+            sync_interval_ns: NS_PER_SEC,
+            wan_connected: false,
+        });
+        for did in mobility.all_dids() {
+            net.insert_node(did, make_base_state(witnesses.clone()));
+        }
+        net.inject_revocation_at(PHONE, Some(WEARABLE), Some(0xABCD), 0);
+
+        let mut events = Vec::new();
+        let mut all_pairs = Vec::new();
+        let mut exchanged_counts = Vec::new();
+        while let Some(ev) = sched.pop_next() {
+            events.push(ev.clone());
+            if ev.kind == EventKind::MobilityTick {
+                let pairs = mobility.step(ev.time_ns, 10.0, &mut rng);
+                for &(a, b) in &pairs {
+                    if let Some(outcome) = net.exchange_pair(ev.time_ns, a, b) {
+                        exchanged_counts.push((
+                            outcome.peer_a,
+                            outcome.peer_b,
+                            outcome.state_changed,
+                        ));
+                    }
+                }
+                all_pairs.push(pairs);
+            }
+        }
+        let final_revocations: Vec<(u64, Vec<u64>, Vec<u64>)> = net
+            .nodes()
+            .iter()
+            .map(|(&did, n)| {
+                (
+                    did,
+                    n.state.revoked_dids.clone(),
+                    n.state.revoked_cids.clone(),
+                )
+            })
+            .collect();
+
+        let serialized_stream =
+            to_dag_cbor(&(events, all_pairs, exchanged_counts, final_revocations))
+                .expect("encode deterministic channel transcript");
+        let digest_hex = blake3_cid(DOMAIN_EPOCH, &serialized_stream).to_hex();
+        // Pinned digest verified identical across all 16 Miri entropy seeds (-Zmiri-many-seeds=0..16).
+        assert_eq!(
+            digest_hex,
+            "2cda1632e862617ded1ad6f938ad789cea940f64becd96e4985c84ffc1c8ce28",
+            "sim-channel serialization diverged across Miri seeds (len={})",
+            serialized_stream.len()
+        );
+    }
 }

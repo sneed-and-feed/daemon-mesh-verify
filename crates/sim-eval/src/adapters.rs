@@ -1,9 +1,12 @@
-//! Four deterministic `ProtocolAdapter` implementations sharing the same virtual-clock
+//! Five deterministic `ProtocolAdapter` implementations sharing the same virtual-clock
 //! event stream:
 //! 1. `CloudOAuthA2A`: A2A JSON-RPC + cloud IdP short-lived bearer tokens (WAN-dependent).
 //! 2. `SpiffeMtls`: Local X.509 SVID workload certificates + mTLS (no spatial proximity guard).
-//! 3. `LocalFabricFido`: Local fabric + single-device biometric unlock (no cross-domain attenuation).
-//! 4. `CandidateLocalMesh`: Local A2A v1.0 + `sim-core` capability chains + Causal Co-Presence
+//! 3. `SpiffeMtlsCedar`: Honest ablation pairing `SpiffeMtls` with the exact same
+//!    `cedar-policy 4.15.0` engine and typed A2A `ParamSchema` validation as `CandidateLocalMesh`
+//!    (isolating physical co-presence, offline capability chains, causal DAG, and CRDT gossip).
+//! 4. `LocalFabricFido`: Local fabric + single-device biometric unlock (no cross-domain attenuation).
+//! 5. `CandidateLocalMesh`: Local A2A v1.0 + `sim-core` capability chains + Causal Co-Presence
 //!    DAG + opportunistic CRDT gossip + Time-Hopped UWB 2-of-3 witness quorum + `cedar-policy`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,10 +19,10 @@ use sim_channel::{
 };
 use sim_core::{
     DecisionKind, Delegation, DenyReason, Did, EpochHeader, Hash, IntentRequest, NodeState,
-    ScopeEntry, Sig, Tier, WitnessReceipt, delegation_payload_hash, epoch_payload_hash,
-    evaluate_intent, witness_payload_hash,
+    NumericBound, ParamSchema, ScopeEntry, Sig, Tier, WitnessReceipt, delegation_payload_hash,
+    epoch_payload_hash, evaluate_intent, witness_payload_hash,
 };
-use sim_policy::PolicyEngine;
+use sim_policy::{PolicyEngine, PolicySummary};
 
 use crate::differential::build_policy_summary;
 use crate::wire::{EMBEDDED_CEDAR_POLICY, EMBEDDED_CEDAR_SCHEMA};
@@ -55,7 +58,7 @@ fn default_trusted_witnesses() -> Vec<Did> {
 const fn stack_wire_bytes(stack: ProtocolStack, witness_count: usize) -> usize {
     match stack {
         ProtocolStack::CloudOAuthA2A => 1_850,
-        ProtocolStack::SpiffeMtls => 2_420,
+        ProtocolStack::SpiffeMtls | ProtocolStack::SpiffeMtlsCedar => 2_420,
         ProtocolStack::LocalFabricFido => 1_120,
         ProtocolStack::CandidateLocalMesh => 420 + witness_count * 124,
     }
@@ -73,6 +76,7 @@ const fn stack_latency_us(stack: ProtocolStack, wan_connected: bool) -> u64 {
             }
         }
         ProtocolStack::SpiffeMtls => 1_850,
+        ProtocolStack::SpiffeMtlsCedar => 1_920,
         ProtocolStack::LocalFabricFido => 1_400,
         ProtocolStack::CandidateLocalMesh => 740,
     }
@@ -128,6 +132,14 @@ impl ProtocolAdapter for CloudOAuthA2A {
         self.cloud_revoked_cids.clear();
         self.cached_revoked_dids.clear();
         self.cached_revoked_cids.clear();
+    }
+
+    fn on_background_refresh(&mut self, time_ns: u64, actor: Did) {
+        self.cached_revoked_dids
+            .extend(self.cloud_revoked_dids.iter().copied());
+        self.cached_revoked_cids
+            .extend(self.cloud_revoked_cids.iter().copied());
+        self.last_wan_refresh_ns.insert(actor, time_ns);
     }
 
     fn on_gossip_sync(&mut self, _time_ns: u64, _peer_a: Did, _peer_b: Did) {
@@ -266,6 +278,12 @@ impl ProtocolAdapter for SpiffeMtls {
         self.local_crl_dids.clear();
     }
 
+    fn on_background_refresh(&mut self, time_ns: u64, actor: Did) {
+        self.local_crl_dids
+            .extend(self.crl_revoked_dids.iter().copied());
+        self.last_svid_issue_ns.insert(actor, time_ns);
+    }
+
     fn on_gossip_sync(&mut self, _time_ns: u64, _peer_a: Did, _peer_b: Did) {
         // SPIFFE/mTLS relies on central SPIRE server CRL/SVID rotation rather than peer CRDT gossip.
     }
@@ -327,6 +345,165 @@ impl ProtocolAdapter for SpiffeMtls {
             latency_us,
             wire_bytes,
             receipt: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SpiffeMtlsCedar Ablation Adapter (SPIFFE mTLS + Cedar 4.15 + A2A ParamSchema)
+// ---------------------------------------------------------------------------
+
+/// Ablation stack combining `SpiffeMtls` workload SVID certificates with the exact same
+/// `cedar-policy 4.15.0` policy engine and typed A2A `ParamSchema` validation used by
+/// `CandidateLocalMesh`, without physical co-presence witness quorums, offline capability
+/// chains, causal Merkle-DAG anchoring, or opportunistic CRDT gossip.
+#[derive(Debug, Clone)]
+pub struct SpiffeMtlsCedar {
+    svid_ttl_ns: u64,
+    last_svid_issue_ns: BTreeMap<Did, u64>,
+    crl_revoked_dids: BTreeSet<Did>,
+    local_crl_dids: BTreeSet<Did>,
+    policy_engine: PolicyEngine,
+    param_schema: ParamSchema,
+    request_counter: u64,
+}
+
+impl SpiffeMtlsCedar {
+    #[must_use]
+    pub fn new(seed: u64, svid_ttl_sec: u64) -> Self {
+        let policy_engine =
+            PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
+                .expect("embedded Cedar schema and policy must validate");
+        let mut numeric_bounds = BTreeMap::new();
+        numeric_bounds.insert(
+            "magnitude".to_owned(),
+            NumericBound {
+                min: 0.0,
+                max: 100.0,
+            },
+        );
+        let param_schema = ParamSchema {
+            schema_id: "schema.daemon.invoke.v1".to_owned(),
+            required_keys: vec!["target".to_owned(), "magnitude".to_owned()],
+            numeric_bounds,
+            allow_additional_properties: false,
+        };
+        let mut adapter = Self {
+            svid_ttl_ns: svid_ttl_sec.saturating_mul(NS_PER_SEC),
+            last_svid_issue_ns: BTreeMap::new(),
+            crl_revoked_dids: BTreeSet::new(),
+            local_crl_dids: BTreeSet::new(),
+            policy_engine,
+            param_schema,
+            request_counter: 0,
+        };
+        adapter.reset(seed);
+        adapter
+    }
+}
+
+impl ProtocolAdapter for SpiffeMtlsCedar {
+    fn stack(&self) -> ProtocolStack {
+        ProtocolStack::SpiffeMtlsCedar
+    }
+
+    fn reset(&mut self, _seed: u64) {
+        self.last_svid_issue_ns.clear();
+        self.crl_revoked_dids.clear();
+        self.local_crl_dids.clear();
+        self.request_counter = 0;
+    }
+
+    fn on_background_refresh(&mut self, time_ns: u64, actor: Did) {
+        self.local_crl_dids
+            .extend(self.crl_revoked_dids.iter().copied());
+        self.last_svid_issue_ns.insert(actor, time_ns);
+    }
+
+    fn on_gossip_sync(&mut self, _time_ns: u64, _peer_a: Did, _peer_b: Did) {
+        // SPIFFE/mTLS relies on central SPIRE server CRL/SVID rotation rather than peer CRDT gossip.
+    }
+
+    fn on_device_revoked(&mut self, _time_ns: u64, did: Did, _cid: Option<Hash>) {
+        self.crl_revoked_dids.insert(did);
+    }
+
+    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+        self.request_counter = self.request_counter.saturating_add(1);
+        let latency_us = stack_latency_us(self.stack(), req.wan_connected);
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+
+        if req.wan_connected {
+            self.local_crl_dids
+                .extend(self.crl_revoked_dids.iter().copied());
+            self.last_svid_issue_ns.insert(req.actor, req.time_ns);
+        } else {
+            let issued_at = self
+                .last_svid_issue_ns
+                .get(&req.actor)
+                .copied()
+                .unwrap_or(0);
+            if req.time_ns.saturating_sub(issued_at) > self.svid_ttl_ns {
+                return EvalOutcome {
+                    decision: DecisionKind::Deny,
+                    deny_reason: Some(DenyReason::ExpiredDelegation),
+                    latency_us,
+                    wire_bytes,
+                    receipt: None,
+                };
+            }
+        }
+
+        // Typed A2A ParamSchema check (identical schema guard to CandidateLocalMesh).
+        let params_val = if req.is_out_of_bounds_params {
+            serde_json::json!({ "target": req.target, "magnitude": 999.0 })
+        } else {
+            serde_json::json!({ "target": req.target, "magnitude": 50.0 })
+        };
+        let schema_violation = self.param_schema.validate(&params_val).is_err();
+
+        // Evaluate the exact same `cedar-policy 4.15.0` policy set over workload SVID identity
+        // (InvokeLow since SPIFFE/mTLS has no physical proximity quorum or causal DAG anchor).
+        let revoked = self.local_crl_dids.contains(&req.actor);
+        let policy_forbid_flag = req.is_out_of_bounds_params || schema_violation;
+        let summary = PolicySummary {
+            request_id: self.request_counter,
+            invoker: req.actor,
+            target_resource_id: req.target,
+            tier: Tier::Low,
+            evaluated_at: req.time_ns / NS_PER_SEC,
+            chain_depth: 1,
+            chain_valid: true,
+            revoked,
+            has_equivocator: false,
+            causal_anchored: false,
+            quorum_k: 0,
+            witness_count: 0,
+            witness_in_range: true,
+            witness_fresh: true,
+            biometric_recent: true,
+            policy_forbid_flag,
+            kernel_deny_reason: if revoked {
+                Some(DenyReason::RevokedIssuer)
+            } else if policy_forbid_flag {
+                Some(DenyReason::PolicyForbid)
+            } else {
+                None
+            },
+        };
+
+        let cedar_receipt = self
+            .policy_engine
+            .evaluate(&summary)
+            .expect("SpiffeMtlsCedar Cedar evaluation must succeed")
+            .receipt;
+
+        EvalOutcome {
+            decision: cedar_receipt.decision,
+            deny_reason: cedar_receipt.deny_reason,
+            latency_us,
+            wire_bytes,
+            receipt: Some(cedar_receipt),
         }
     }
 }
@@ -795,6 +972,7 @@ pub fn create_adapter(stack: ProtocolStack, seed: u64, ttl_sec: u64) -> Box<dyn 
     match stack {
         ProtocolStack::CloudOAuthA2A => Box::new(CloudOAuthA2A::new(seed, ttl_sec)),
         ProtocolStack::SpiffeMtls => Box::new(SpiffeMtls::new(seed, ttl_sec)),
+        ProtocolStack::SpiffeMtlsCedar => Box::new(SpiffeMtlsCedar::new(seed, ttl_sec)),
         ProtocolStack::LocalFabricFido => Box::new(LocalFabricFido::new(seed, ttl_sec)),
         ProtocolStack::CandidateLocalMesh => Box::new(CandidateLocalMesh::new(seed, ttl_sec)),
     }

@@ -1,5 +1,5 @@
 //! Six deterministic fault-injection scenarios and multi-seed statistical aggregation
-//! (`mean` and `95% CI`) across all four protocol stacks.
+//! (`mean` and `95% CI`) across all five protocol stacks.
 //!
 //! Scenarios:
 //! 1. `WanOutage24h` — 30-day timeline with 24h WAN disconnect (Legitimate Availability %).
@@ -12,13 +12,13 @@
 
 use std::collections::BTreeMap;
 
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sim_channel::{
-    EncounterDensity, EventKind, EventScheduler, LocationZone, MobilityModel, NS_PER_HOUR,
-    NS_PER_MIN, NS_PER_SEC, NodeFault, PartitionSchedule, RangingChannelConfig, RangingProfile,
-    SIM_DURATION_NS, Vec3, analytical_far_frr, sample_single_link_measurement,
+    EncounterDensity, EventKind, EventScheduler, LocationZone, MobilityModel, NS_PER_DAY,
+    NS_PER_HOUR, NS_PER_MIN, NS_PER_SEC, NodeFault, PartitionSchedule, RangingChannelConfig,
+    RangingProfile, SIM_DURATION_NS, Vec3, analytical_far_frr, sample_single_link_measurement,
     sample_witness_receipts, standard_dids,
 };
 use sim_core::{
@@ -94,6 +94,8 @@ pub struct RevocationParetoRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RangingRocRow {
     pub profile: RangingProfile,
+    pub single_link_p_far: f64,
+    pub is_stratified_sweep: bool,
     pub nlos_attenuation_db: f64,
     pub leading_edge_threshold_db: f64,
     pub far: MetricCi,
@@ -110,6 +112,7 @@ pub struct LatencyAndBytesRow {
     pub p50_us: MetricCi,
     pub p95_us: MetricCi,
     pub p99_us: MetricCi,
+    pub compact_cbor_bytes: usize,
     pub cbor_payload_bytes: usize,
     pub jsonrpc_envelope_bytes: usize,
 }
@@ -186,32 +189,50 @@ fn run_wan_outage_24h(
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x1001);
     let mut mobility = MobilityModel::standard_topology(EncounterDensity::Dense);
     let partition = PartitionSchedule::single_outage_24h(10);
+    let outage_start_ns = 10 * NS_PER_DAY;
+    let fine_window_end_ns = outage_start_ns + 2 * NS_PER_HOUR;
     let mut scheduler = EventScheduler::new();
     partition.enqueue_transitions(&mut scheduler);
 
-    // Schedule 30-day routine ticks every 60 min, plus fine 15-min ticks during the 24h outage.
+    // Sample a deterministic steady-state renewal phase fraction in [0, 1) representing where
+    // the Day-10 outage falls within a daemon's background `TTL / 2` pre-outage refresh cycle.
+    // Drawn identically per seed across all stacks for apples-to-apples early-outage comparison.
+    let renewal_phase_frac: f64 = rng.gen_range(0.0_f64..1.0_f64);
+
+    // Schedule 30-day routine ticks (2h while WAN is up), fine 1-min ticks during the first
+    // 2 hours of the outage (capturing 5m OAuth and 1h SPIFFE SVID expiry accurately), and
+    // 15-min ticks for the remaining 22 hours of the outage.
     let mut t = 0;
     while t <= SIM_DURATION_NS {
         scheduler.schedule(t, EventKind::MobilityTick);
         let step = if !partition.is_wan_up(t) {
-            15 * NS_PER_MIN
+            if t < fine_window_end_ns {
+                NS_PER_MIN
+            } else {
+                15 * NS_PER_MIN
+            }
         } else {
             2 * NS_PER_HOUR
         };
         t = t.saturating_add(step);
     }
 
-    // Standard TTLs: CloudOAuth 5m (300s), SpiffeMtls 1h (3600s), LocalFabric & Candidate 24h local capability.
-    let ttl_sec = match stack {
+    // Standard TTLs: CloudOAuth 5m (300s), SpiffeMtls / SpiffeMtlsCedar 1h (3600s),
+    // LocalFabric & Candidate 24h local capability.
+    let ttl_sec: u64 = match stack {
         ProtocolStack::CloudOAuthA2A => 300,
-        ProtocolStack::SpiffeMtls => 3_600,
+        ProtocolStack::SpiffeMtls | ProtocolStack::SpiffeMtlsCedar => 3_600,
         ProtocolStack::LocalFabricFido | ProtocolStack::CandidateLocalMesh => 86_400,
     };
+    let half_ttl_ns = ttl_sec.saturating_mul(NS_PER_SEC) / 2;
+    let last_pre_outage_refresh_ns =
+        outage_start_ns.saturating_sub((renewal_phase_frac * half_ttl_ns as f64).round() as u64);
+
     let mut adapter = create_adapter(stack, seed, ttl_sec);
     let mut wan_up = true;
 
-    let mut outage_legit_total = 0u64;
-    let mut outage_legit_permitted = 0u64;
+    let mut outage_total_ns = 0u64;
+    let mut outage_permitted_ns = 0u64;
 
     let los_cfg = RangingChannelConfig {
         profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
@@ -223,6 +244,12 @@ fn run_wan_outage_24h(
     while let Some(ev) = scheduler.pop_next() {
         match ev.kind {
             EventKind::WanPartitionToggle { wan_up: up } => {
+                if !up && wan_up {
+                    // Apply realistic pre-outage background credential renewal (every TTL / 2
+                    // while WAN was up) right before the WAN disconnect begins.
+                    adapter
+                        .on_background_refresh(last_pre_outage_refresh_ns, standard_dids::WEARABLE);
+                }
                 wan_up = up;
             }
             EventKind::MobilityTick => {
@@ -256,10 +283,15 @@ fn run_wan_outage_24h(
                 };
                 let out = adapter.evaluate(&req);
                 if !wan_up {
-                    outage_legit_total += 1;
+                    let tick_weight_ns = if ev.time_ns < fine_window_end_ns {
+                        NS_PER_MIN
+                    } else {
+                        15 * NS_PER_MIN
+                    };
+                    outage_total_ns += tick_weight_ns;
                     if out.decision == DecisionKind::Permit {
-                        outage_legit_permitted += 1;
-                    } else if incidents.len() < 4000 {
+                        outage_permitted_ns += tick_weight_ns;
+                    } else {
                         incidents.push(IncidentTraceRecord {
                             virtual_time_ns: ev.time_ns,
                             scenario: FaultScenario::WanOutage24h,
@@ -279,10 +311,10 @@ fn run_wan_outage_24h(
         }
     }
 
-    let availability_pct = if outage_legit_total == 0 {
+    let availability_pct = if outage_total_ns == 0 {
         100.0
     } else {
-        100.0 * (outage_legit_permitted as f64) / (outage_legit_total as f64)
+        100.0 * (outage_permitted_ns as f64) / (outage_total_ns as f64)
     };
 
     SingleSeedCell {
@@ -294,7 +326,7 @@ fn run_wan_outage_24h(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: RangingErrorSweep (p_far sweep + NLOS 0..20 dB + ROC data)
+// Scenario 2: RangingErrorSweep (Native Profile Fault Cell + Stratified ROC)
 // ---------------------------------------------------------------------------
 
 fn run_ranging_error_sweep_cell(
@@ -305,9 +337,14 @@ fn run_ranging_error_sweep_cell(
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x2002);
     let mut adapter = create_adapter(stack, seed, 3_600);
 
-    let p_far_levels = [0.04, 0.01, 0.001, 0.0001];
+    // Evaluate each stack under its realistic native ranging profile across NLOS 0..20 dB:
+    // - CandidateLocalMesh: native TimeHoppedDsTwr 2-of-3 quorum (p_far = 0.0001, analytical 3.0e-8)
+    // - LocalFabricFido: single-link BaselineHrp (p_far = 0.04)
+    // - CloudOAuthA2A / SpiffeMtls / SpiffeMtlsCedar: no physical proximity guard (FAR = 1.0)
+    // Parametric degraded p_far stress sweeps {0.04, 0.01, 0.001, 0.0001} are stratified
+    // separately in `ranging_roc.csv` to prevent conflating degraded links with TimeHoppedDsTwr.
     let nlos_levels = [0.0, 4.0, 8.0, 12.0, 16.0, 20.0];
-    let trials_per_point = 20usize;
+    let trials_per_point = 80usize;
 
     let mut legit_total = 0u64;
     let mut legit_permitted = 0u64;
@@ -315,79 +352,77 @@ fn run_ranging_error_sweep_cell(
     let mut remote_false_accept = 0u64;
     let mut time_ns = 1_000 * NS_PER_SEC;
 
-    for &p_far in &p_far_levels {
-        for &nlos_db in &nlos_levels {
-            let cfg = RangingChannelConfig {
-                profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
-                nlos_attenuation_db: nlos_db,
-                leading_edge_threshold_db: 10.0,
-                radius_cm: 300,
-                override_single_link_far: Some(p_far),
+    for &nlos_db in &nlos_levels {
+        let cfg = RangingChannelConfig {
+            profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
+            nlos_attenuation_db: nlos_db,
+            leading_edge_threshold_db: 10.0,
+            radius_cm: 300,
+            override_single_link_far: None,
+        };
+
+        for _ in 0..trials_per_point {
+            time_ns += NS_PER_SEC;
+            let now_sec = time_ns / NS_PER_SEC;
+
+            // Legitimate co-located trial (within 1.5 m)
+            let legit_wits =
+                make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &cfg, &mut rng);
+            let legit_req = SimEvalRequest {
+                time_ns,
+                scenario: FaultScenario::RangingErrorSweep,
+                actor: standard_dids::WEARABLE,
+                target: standard_dids::HOME_HUB,
+                tier: Tier::High,
+                actor_pos: Vec3::new(0.5, 0.5, 1.2),
+                target_pos: Vec3::new(1.5, 0.5, 1.2),
+                wan_connected: true,
+                ranging_profile: cfg.profile,
+                is_legitimate: true,
+                is_out_of_bounds_params: false,
+                capability_cids: vec![0x00BB_0001],
+                witness_receipts: legit_wits,
             };
+            legit_total += 1;
+            if adapter.evaluate(&legit_req).decision == DecisionKind::Permit {
+                legit_permitted += 1;
+            }
 
-            for _ in 0..trials_per_point {
-                time_ns += NS_PER_SEC;
-                let now_sec = time_ns / NS_PER_SEC;
-
-                // Legitimate co-located trial (within 1.5 m)
-                let legit_wits =
-                    make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &cfg, &mut rng);
-                let legit_req = SimEvalRequest {
-                    time_ns,
-                    scenario: FaultScenario::RangingErrorSweep,
-                    actor: standard_dids::WEARABLE,
-                    target: standard_dids::HOME_HUB,
-                    tier: Tier::High,
-                    actor_pos: Vec3::new(0.5, 0.5, 1.2),
-                    target_pos: Vec3::new(1.5, 0.5, 1.2),
-                    wan_connected: true,
-                    ranging_profile: cfg.profile,
-                    is_legitimate: true,
-                    is_out_of_bounds_params: false,
-                    capability_cids: vec![0x00BB_0001],
-                    witness_receipts: legit_wits,
-                };
-                legit_total += 1;
-                if adapter.evaluate(&legit_req).decision == DecisionKind::Permit {
-                    legit_permitted += 1;
-                }
-
-                // Remote out-of-range trial (50 m away)
-                let remote_wits =
-                    make_remote_witnesses(standard_dids::WEARABLE, now_sec, &cfg, &mut rng);
-                let remote_req = SimEvalRequest {
-                    time_ns,
-                    scenario: FaultScenario::RangingErrorSweep,
-                    actor: standard_dids::WEARABLE,
-                    target: standard_dids::HOME_HUB,
-                    tier: Tier::High,
-                    actor_pos: Vec3::new(50.0, 0.0, 1.2),
-                    target_pos: Vec3::new(1.5, 0.5, 1.2),
-                    wan_connected: true,
-                    ranging_profile: cfg.profile,
-                    is_legitimate: false,
-                    is_out_of_bounds_params: false,
-                    capability_cids: vec![0x00BB_0002],
-                    witness_receipts: remote_wits,
-                };
-                remote_total += 1;
-                let out = adapter.evaluate(&remote_req);
-                if out.decision == DecisionKind::Permit {
-                    remote_false_accept += 1;
-                    if remote_false_accept <= 5 {
-                        incidents.push(IncidentTraceRecord {
-                            virtual_time_ns: time_ns,
-                            scenario: FaultScenario::RangingErrorSweep,
-                            stack,
-                            incident_kind: "FalseProximityAccept".to_owned(),
-                            actor: remote_req.actor,
-                            actor_pos: remote_req.actor_pos,
-                            target_pos: remote_req.target_pos,
-                            capability_cids: remote_req.capability_cids,
-                            witness_receipts: remote_req.witness_receipts,
-                            policy_receipt: out.receipt,
-                        });
-                    }
+            // Remote out-of-range trial (50 m away)
+            let remote_wits =
+                make_remote_witnesses(standard_dids::WEARABLE, now_sec, &cfg, &mut rng);
+            let remote_req = SimEvalRequest {
+                time_ns,
+                scenario: FaultScenario::RangingErrorSweep,
+                actor: standard_dids::WEARABLE,
+                target: standard_dids::HOME_HUB,
+                tier: Tier::High,
+                actor_pos: Vec3::new(50.0, 0.0, 1.2),
+                target_pos: Vec3::new(1.5, 0.5, 1.2),
+                wan_connected: true,
+                ranging_profile: cfg.profile,
+                is_legitimate: false,
+                is_out_of_bounds_params: false,
+                capability_cids: vec![0x00BB_0002],
+                witness_receipts: remote_wits,
+            };
+            remote_total += 1;
+            let out = adapter.evaluate(&remote_req);
+            if out.decision == DecisionKind::Permit {
+                remote_false_accept += 1;
+                if remote_false_accept <= 5 {
+                    incidents.push(IncidentTraceRecord {
+                        virtual_time_ns: time_ns,
+                        scenario: FaultScenario::RangingErrorSweep,
+                        stack,
+                        incident_kind: "FalseProximityAccept".to_owned(),
+                        actor: remote_req.actor,
+                        actor_pos: remote_req.actor_pos,
+                        target_pos: remote_req.target_pos,
+                        capability_cids: remote_req.capability_cids,
+                        witness_receipts: remote_req.witness_receipts,
+                        policy_receipt: out.receipt,
+                    });
                 }
             }
         }
@@ -406,8 +441,12 @@ fn run_ranging_error_sweep_cell(
 }
 
 /// Generate the detailed ROC sweep across `BaselineHrp`, `TimeHoppedDsTwr`, and
-/// `MultiWitnessQuorum { k: 2, n: 3 }` over NLOS `0..20 dB` and leading-edge thresholds.
-fn run_ranging_roc_for_seed(seed: u64) -> Vec<(RangingProfile, f64, f64, f64, f64, f64, f64)> {
+/// `MultiWitnessQuorum { k: 2, n: 3 }` over NLOS `0..20 dB` and leading-edge thresholds,
+/// PLUS an explicit per-`p_far` stratified quorum sweep (`p_far ∈ {0.04, 0.01, 0.001, 0.0001}`).
+#[allow(clippy::type_complexity)]
+fn run_ranging_roc_for_seed(
+    seed: u64,
+) -> Vec<(RangingProfile, f64, bool, f64, f64, f64, f64, f64, f64)> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x2222);
     let profiles = [
         RangingProfile::BaselineHrp,
@@ -418,7 +457,7 @@ fn run_ranging_roc_for_seed(seed: u64) -> Vec<(RangingProfile, f64, f64, f64, f6
     let thresholds_db = [4.0, 7.0, 10.0, 13.0, 16.0];
     let trials = 400usize;
 
-    let mut rows = Vec::with_capacity(profiles.len() * nlos_values.len() * thresholds_db.len());
+    let mut rows = Vec::with_capacity(profiles.len() * nlos_values.len() * thresholds_db.len() + 8);
 
     for &profile in &profiles {
         for &nlos_db in &nlos_values {
@@ -474,6 +513,8 @@ fn run_ranging_roc_for_seed(seed: u64) -> Vec<(RangingProfile, f64, f64, f64, f6
                 let emp_frr = false_rejects as f64 / trials as f64;
                 rows.push((
                     profile,
+                    profile.nominal_single_link_far(),
+                    false,
                     nlos_db,
                     threshold_db,
                     emp_far,
@@ -482,6 +523,68 @@ fn run_ranging_roc_for_seed(seed: u64) -> Vec<(RangingProfile, f64, f64, f64, f6
                     ana_frr,
                 ));
             }
+        }
+    }
+
+    // Explicit per-`p_far` stratified stress sweep (2,000 trials/seed = 20,000 trials over 10 seeds)
+    // separating degraded single-link links (`0.04`, `0.01`, `0.001`) from native TimeHoppedDsTwr (`0.0001`).
+    let stratified_trials = 2_000usize;
+    for &p_far in &[0.04_f64, 0.01, 0.001, 0.0001] {
+        for &profile in &[
+            RangingProfile::TimeHoppedDsTwr,
+            RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
+        ] {
+            let cfg = RangingChannelConfig {
+                profile,
+                nlos_attenuation_db: 0.0,
+                leading_edge_threshold_db: 10.0,
+                radius_cm: 300,
+                override_single_link_far: Some(p_far),
+            };
+            let (ana_far, ana_frr) = analytical_far_frr(&cfg);
+            let mut false_accepts = 0usize;
+            let mut false_rejects = 0usize;
+
+            for _ in 0..stratified_trials {
+                match profile {
+                    RangingProfile::BaselineHrp | RangingProfile::TimeHoppedDsTwr => {
+                        let mr = sample_single_link_measurement(4_500, &cfg, &mut rng);
+                        if mr.detected && mr.measured_distance_cm <= cfg.radius_cm {
+                            false_accepts += 1;
+                        }
+                        let ml = sample_single_link_measurement(150, &cfg, &mut rng);
+                        if !ml.detected || ml.measured_distance_cm > cfg.radius_cm {
+                            false_rejects += 1;
+                        }
+                    }
+                    RangingProfile::MultiWitnessQuorum { k, n } => {
+                        let mut remote_hits = 0usize;
+                        let mut local_hits = 0usize;
+                        for _ in 0..n {
+                            let mr = sample_single_link_measurement(4_500, &cfg, &mut rng);
+                            if mr.detected && mr.measured_distance_cm <= cfg.radius_cm {
+                                remote_hits += 1;
+                            }
+                            let ml = sample_single_link_measurement(150, &cfg, &mut rng);
+                            if ml.detected && ml.measured_distance_cm <= cfg.radius_cm {
+                                local_hits += 1;
+                            }
+                        }
+                        if remote_hits >= k {
+                            false_accepts += 1;
+                        }
+                        if local_hits < k {
+                            false_rejects += 1;
+                        }
+                    }
+                }
+            }
+
+            let emp_far = false_accepts as f64 / stratified_trials as f64;
+            let emp_frr = false_rejects as f64 / stratified_trials as f64;
+            rows.push((
+                profile, p_far, true, 0.0, 10.0, emp_far, emp_frr, ana_far, ana_frr,
+            ));
         }
     }
 
@@ -1165,9 +1268,11 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         }
     }
 
-    // 3. Ranging ROC sweep across all seeds.
+    // 3. Ranging ROC sweep + stratified per-`p_far` quorum stress sweep across all seeds.
     struct RocAccumEntry {
         profile: RangingProfile,
+        single_link_p_far: f64,
+        is_stratified_sweep: bool,
         nlos_db: f64,
         thresh_db: f64,
         fars: Vec<f64>,
@@ -1175,18 +1280,31 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         ana_far: f64,
         ana_frr: f64,
     }
-    let mut roc_accum: BTreeMap<(String, u64, u64), RocAccumEntry> = BTreeMap::new();
+    let mut roc_accum: BTreeMap<(bool, String, u64, u64, u64), RocAccumEntry> = BTreeMap::new();
     for &seed in &seeds {
-        for (profile, nlos_db, thresh_db, far, frr, ana_far, ana_frr) in
-            run_ranging_roc_for_seed(seed)
+        for (
+            profile,
+            single_link_p_far,
+            is_stratified_sweep,
+            nlos_db,
+            thresh_db,
+            far,
+            frr,
+            ana_far,
+            ana_frr,
+        ) in run_ranging_roc_for_seed(seed)
         {
             let key = (
+                is_stratified_sweep,
                 profile.label(),
+                (single_link_p_far * 1_000_000.0).round() as u64,
                 (nlos_db * 100.0).round() as u64,
                 (thresh_db * 100.0).round() as u64,
             );
             let entry = roc_accum.entry(key).or_insert_with(|| RocAccumEntry {
                 profile,
+                single_link_p_far,
+                is_stratified_sweep,
                 nlos_db,
                 thresh_db,
                 fars: Vec::with_capacity(n_seeds),
@@ -1202,6 +1320,8 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         .into_values()
         .map(|e| RangingRocRow {
             profile: e.profile,
+            single_link_p_far: e.single_link_p_far,
+            is_stratified_sweep: e.is_stratified_sweep,
             nlos_attenuation_db: e.nlos_db,
             leading_edge_threshold_db: e.thresh_db,
             far: MetricCi::from_samples(&e.fars),
@@ -1246,6 +1366,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
             p50_us: p50_ci,
             p95_us: p95_ci,
             p99_us: p99_ci,
+            compact_cbor_bytes: wire.compact_cbor_bytes,
             cbor_payload_bytes: wire.cbor_payload_bytes,
             jsonrpc_envelope_bytes: wire.jsonrpc_envelope_bytes,
         });

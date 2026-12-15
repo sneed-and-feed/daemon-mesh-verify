@@ -192,10 +192,17 @@ try {
 }
 
 if ($miriAvailable) {
-    # Strict Miri isolation remains enabled by default (proves zero UB and zero OS/wall-clock/RNG calls).
-    Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-core", "--lib")
-    Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-channel", "--lib")
-    Write-Host "[PASS] Gate 4b: Miri strict-isolation passed for sim-core --lib and sim-channel --lib." -ForegroundColor Green
+    # Strict Miri isolation + 16 entropy seeds (-Zmiri-many-seeds=0..16) verifies zero UB,
+    # zero host filesystem/clock syscalls, and byte-identical serialization across seeds.
+    $prevMiriFlags = $env:MIRIFLAGS
+    $env:MIRIFLAGS = "-Zmiri-many-seeds=0..16"
+    try {
+        Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-core", "--lib")
+        Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-channel", "--lib")
+    } finally {
+        $env:MIRIFLAGS = $prevMiriFlags
+    }
+    Write-Host "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib and sim-channel --lib." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_MIRI -eq "1") {
     throw "Gate 4b FAILED: CI_REQUIRE_MIRI=1 but cargo +nightly miri is not available."
 } else {
@@ -213,14 +220,25 @@ Write-Host "[PASS] Gate 5a: 100% Decision & DenyReason parity verified across al
 # Gate 5b: Cedar SMT Policy Audit via cedar-policy-symcc (Auto-Enabled)
 # ---------------------------------------------------------------------------
 Write-GateHeader "Gate 5b: Cedar SMT Policy Audit (cedar-policy-symcc)"
-$cvc5Cmd = Get-Command "cvc5" -ErrorAction SilentlyContinue
-if ($cvc5Cmd) {
-    Write-Host "Detected cvc5 at $($cvc5Cmd.Source)"
+$resolvedCvc5 = $null
+if ($env:CVC5 -and (Test-Path $env:CVC5)) {
+    $resolvedCvc5 = $env:CVC5
+} else {
+    $cvc5Cmd = Get-Command "cvc5" -ErrorAction SilentlyContinue
+    if ($cvc5Cmd) {
+        $resolvedCvc5 = $cvc5Cmd.Source
+    }
+}
+if ($resolvedCvc5) {
+    Write-Host "Detected cvc5 at $resolvedCvc5"
+    $prevCvc5 = $env:CVC5
     $prevRequire = $env:SIM_POLICY_REQUIRE_CVC5
+    $env:CVC5 = $resolvedCvc5
     $env:SIM_POLICY_REQUIRE_CVC5 = "1"
     try {
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-policy", "--features", "symcc", "--test", "symcc_invariants", "--", "--nocapture")
     } finally {
+        $env:CVC5 = $prevCvc5
         $env:SIM_POLICY_REQUIRE_CVC5 = $prevRequire
     }
     Write-Host "[PASS] Gate 5b: Cedar SymCC SMT policy invariants verified via cvc5." -ForegroundColor Green

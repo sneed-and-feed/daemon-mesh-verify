@@ -50,8 +50,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" -OutFile "elan-init.ps1"
-          powershell -ExecutionPolicy Bypass -File .\elan-init.ps1 -y --default-toolchain "$env:LEAN_TOOLCHAIN"
+          Invoke-WebRequest -Uri "https://elan.lean-lang.org/elan-init.ps1" -OutFile "elan-init.ps1"
+          powershell -ExecutionPolicy Bypass -File .\elan-init.ps1 -NoPrompt 1 -DefaultToolchain "$env:LEAN_TOOLCHAIN"
           Remove-Item .\elan-init.ps1 -Force
           $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
           Add-Content -Path $env:GITHUB_PATH -Value $elanBin
@@ -74,7 +74,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          brew install cvc5/cvc5/cvc5
+          brew install --cask cvc5/cvc5/cvc5
           cvc5 --version
 
       - name: Run full CI parity gate (Unix)
@@ -98,14 +98,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust nightly with Miri component
+      - name: Install Rust nightly with Miri and rust-src components
         uses: dtolnay/rust-toolchain@nightly
         with:
-          components: miri
+          components: miri, rust-src
 
       - name: Run Miri on sim-core and sim-channel (default strict isolation)
         working-directory: crates
         run: |
           cargo +nightly miri --version
+          cargo +nightly miri setup
           cargo +nightly miri test -p sim-core --lib
           cargo +nightly miri test -p sim-channel --lib

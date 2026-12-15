@@ -22,6 +22,14 @@ LEAN_DIR="${REPO_ROOT}/lean"
 CRATES_DIR="${REPO_ROOT}/crates"
 VECTORS_FILE="${REPO_ROOT}/vectors/lean_golden_vectors.json"
 
+LEAN_BUILD_LOG=""
+TMP_VEC_DIR=""
+TMP_REPLAY_ROOT=""
+cleanup() {
+    rm -rf "${LEAN_BUILD_LOG:-}" "${TMP_VEC_DIR:-}" "${TMP_REPLAY_ROOT:-}"
+}
+trap cleanup EXIT
+
 gate_header() {
     echo ""
     echo "========================================================================"
@@ -49,13 +57,13 @@ if grep -qi "mathlib" "${LEAN_DIR}/lakefile.toml"; then
     exit 1
 fi
 LEAN_BUILD_LOG="$(mktemp)"
-trap 'rm -f "${LEAN_BUILD_LOG}"' EXIT
 (cd "${LEAN_DIR}" && lake build) 2>&1 | tee "${LEAN_BUILD_LOG}"
 if grep -Eq "^warning:|:[0-9]+:[0-9]+:[[:space:]]*warning:" "${LEAN_BUILD_LOG}"; then
     echo "Gate 1 FAILED: Lean 4 build emitted warnings." >&2
     exit 1
 fi
 rm -f "${LEAN_BUILD_LOG}"
+LEAN_BUILD_LOG=""
 echo "[PASS] Gate 1: Lean 4 build succeeded with zero warnings and zero Mathlib."
 
 # ---------------------------------------------------------------------------
@@ -63,13 +71,13 @@ echo "[PASS] Gate 1: Lean 4 build succeeded with zero warnings and zero Mathlib.
 # ---------------------------------------------------------------------------
 gate_header "Gate 2: Lean Axiom & Hygiene Audit"
 FORBIDDEN_LEAN_PATTERNS=(
-    '\bsorry\b'
-    '\bnative_decide\b'
-    '\bunsafe\b'
-    '\bimplemented_by\b'
+    '(^|[^[:alnum:]_])sorry([^[:alnum:]_]|$)'
+    '(^|[^[:alnum:]_])native_decide([^[:alnum:]_]|$)'
+    '(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)'
+    '(^|[^[:alnum:]_])implemented_by([^[:alnum:]_]|$)'
     '^[[:space:]]*axiom[[:space:]]'
     '^[[:space:]]*(by[[:space:]]+)?admit[[:space:]]*($|--)'
-    ';[[:space:]]*admit\b'
+    ';[[:space:]]*admit([^[:alnum:]_]|$)'
 )
 for pat in "${FORBIDDEN_LEAN_PATTERNS[@]}"; do
     if grep -En "${pat}" "${LEAN_DIR}"/DaemonSpec/*.lean; then
@@ -110,13 +118,17 @@ if [ "${H1}" != "${H_TRACKED}" ]; then
     exit 1
 fi
 
-VECTOR_COUNT="$(grep -Eo '"vectorCount"[[:space:]]*:[[:space:]]*[0-9]+' "${VEC_RUN1}" | head -n 1 | grep -Eo '[0-9]+')"
+if ! grep -Eqm 1 '"schemaVersion"[[:space:]]*:[[:space:]]*"1\.0\.0"' "${VEC_RUN1}"; then
+    echo "Gate 3 FAILED: unexpected or missing schemaVersion '1.0.0' in exported golden vectors." >&2
+    exit 1
+fi
+VECTOR_COUNT="$(grep -Eom 1 '"vectorCount"[[:space:]]*:[[:space:]]*[0-9]+' "${VEC_RUN1}" | grep -Eo '[0-9]+')"
 if [ -z "${VECTOR_COUNT}" ] || [ "${VECTOR_COUNT}" -lt 500 ]; then
-    rm -rf "${TMP_VEC_DIR}"
     echo "Gate 3 FAILED: expected >=500 golden vectors, found '${VECTOR_COUNT}'." >&2
     exit 1
 fi
 rm -rf "${TMP_VEC_DIR}"
+TMP_VEC_DIR=""
 echo "[PASS] Gate 3: ${VECTOR_COUNT} golden vectors verified byte-identical (SHA256=${H1})."
 
 # ---------------------------------------------------------------------------
@@ -214,6 +226,7 @@ for art in \
     printf "  [MATCH] %-28s SHA256=%s\n" "${art}" "${SHA_A}"
 done
 rm -rf "${TMP_REPLAY_ROOT}"
+TMP_REPLAY_ROOT=""
 echo "[PASS] Gate 6: All 8 CSV/JSONL/SVG replay artifacts are 100% byte-identical."
 
 # ---------------------------------------------------------------------------

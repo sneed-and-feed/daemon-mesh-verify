@@ -729,6 +729,7 @@ async fn test_gossip_crdt_revocation_propagates_and_blocks_warm_bundle() {
                     .state_snapshot()
                     .revoked_cids
                     .contains(&target_hash53)
+                    && responder.gossip().metrics().applied_revocations >= 1
                 {
                     break;
                 }
@@ -869,6 +870,7 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
                     .state_snapshot()
                     .equivocators
                     .contains(&WITNESS_1_DID)
+                    && responder.gossip().metrics().applied_faults >= 1
                 {
                     break;
                 }
@@ -1026,6 +1028,7 @@ async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_ke
                     && car
                         .registry_key(PRESENTER_DID)
                         .is_some_and(|vk| vk.to_bytes() == new_kp.public_key_bytes())
+                    && car.gossip().metrics().applied_rotations >= 1
                 {
                     break;
                 }
@@ -1188,14 +1191,16 @@ async fn test_conflicting_key_rotation_triggers_equivocation_quarantine() {
         .expect("sign rot_b");
 
         // Broadcast rot_a first and wait for convergence on car.
+        let mut version_rx = car.gossip().subscribe_state_version();
         old_glasses
             .broadcast_key_rotation(rot_a)
             .await
             .expect("broadcast rot_a");
-        let mut version_rx = car.gossip().subscribe_state_version();
         timeout(Duration::from_secs(2), async {
             loop {
-                if car.rotation_seq(PRESENTER_DID) == 1 {
+                if car.rotation_seq(PRESENTER_DID) == 1
+                    && car.gossip().metrics().applied_rotations >= 1
+                {
                     break;
                 }
                 if version_rx.changed().await.is_err() {
@@ -1207,6 +1212,9 @@ async fn test_conflicting_key_rotation_triggers_equivocation_quarantine() {
         .expect("rot_a did not converge within 2s");
         assert!(!car.state_snapshot().equivocators.contains(&PRESENTER_DID));
 
+        // Mark latest version seen before broadcasting conflicting rot_b.
+        let _ = version_rx.borrow_and_update();
+
         // Broadcast conflicting rot_b for the same (PRESENTER_DID, seq=1) -> equivocation quarantine!
         old_glasses
             .broadcast_key_rotation(rot_b)
@@ -1214,7 +1222,9 @@ async fn test_conflicting_key_rotation_triggers_equivocation_quarantine() {
             .expect("broadcast rot_b");
         timeout(Duration::from_secs(2), async {
             loop {
-                if car.state_snapshot().equivocators.contains(&PRESENTER_DID) {
+                if car.state_snapshot().equivocators.contains(&PRESENTER_DID)
+                    && car.gossip().metrics().rotation_equivocations >= 1
+                {
                     break;
                 }
                 if version_rx.changed().await.is_err() {

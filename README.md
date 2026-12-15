@@ -104,6 +104,7 @@ See **[`RESULTS.md`](RESULTS.md)** for the complete 24-row fault matrix, NLOS at
 
 ```text
 daemon-mesh-verify/
+├── LICENSE                          # CC0 1.0 Universal (CC0-1.0)
 ├── README.md                        # Project overview, verification summary, and quickstart
 ├── RESULTS.md                       # Full 10-seed benchmark report, Golfing Delta, and SVG charts
 ├── HANDOFF.md                       # Protocol specification, theorem requirements, and CI contract
@@ -240,4 +241,4 @@ All specifications, proofs, simulator models, policies, and telemetry strictly u
 
 ## License
 
-Rust workspace crates are licensed under **Apache-2.0** (see [`crates/Cargo.toml`](crates/Cargo.toml)).
+Dedicated to the public domain under **CC0 1.0 Universal (`CC0-1.0`)** (see [`LICENSE`](LICENSE) and [`crates/Cargo.toml`](crates/Cargo.toml)).

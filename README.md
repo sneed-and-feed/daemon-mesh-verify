@@ -196,14 +196,16 @@ Both scripts execute identical Gates 0–9: frozen verified-core immutability ch
 - **Bounded binary framing (`DAEMON_AUTH_ALPN = b"/sneed-daemon/auth-cbor/1"`, `MAX_FRAME_BYTES = 2048`):**
   - `0x01` Warm `CompactCborBundle` (**458 B** on wire, 452 B payload; `<= 480 B` target)
   - `0x02` Cold self-contained `CapabilityBundle` (**950 B** on wire, 944 B payload; `<= 1,000 B` target)
-  - `0x03` `NeedCidResponse` + `0x05` `HydrateAndRetry` for 1-RTT cache-miss recovery on the same bidirectional QUIC stream
+  - `0x03` `NeedCidResponse` + `0x05` blobs-only `HydrateBlobs` (**214 B** on wire, carrying ONLY missing CID blobs while the responder retains the initial `0x01` frame in memory — saving ~458 B and eliminating mid-hydration bundle swaps by construction)
   - `0x04` `PolicyReceiptFrame` carrying `CedarPolicyReceipt`, `DecisionKind`, and canonical `DenyReason`
-- **Zero-poisoning `CidCache` (`BTreeMap`, `MAX_CACHE_ENTRIES = 256`):** Incoming hydration blobs must match `blake3::hash(raw_blob) == requested_cid` prior to CBOR decode and are committed strictly after `sim-core` verification AND Cedar `Permit`.
-- **Signed CRDT gossip (`iroh-gossip`):** Deterministic root-derived `TopicId` (`blake3(b"daemon-mesh-revocations/v1" || root_did_bytes)`) propagating Ed25519-signed `RevocationNotice` and `FaultEvidenceNotice` deltas directly into `sim-core::merge_revocations` / `merge_equivocators`.
+- **Zero-poisoning `CidCache` (`BTreeMap`, `MAX_CACHE_ENTRIES = 256`):** Incoming hydration blobs must match `blake3::hash(raw_blob) == requested_cid` prior to CBOR decode, are committed strictly after `sim-core` verification AND Cedar `Permit`, and are automatically evicted when any referenced key rotates.
+- **Authenticated offline key rotation (`rotation.rs` + `iroh-gossip`):** `KeyRotationRecord` (`b"daemon-mesh/key-rotation/v1"`) supports monotonic retiring-key rotation (`seq == current_seq + 1`), trusted root recovery (`seq > current_seq`), strict rejection of unknown/revoked/quarantined DIDs, automatic `CidCache` eviction of retired keys, and deterministic equivocation quarantine into `NodeState.equivocators` (matching Lean Theorem 4) upon conflicting validly signed rotations for the same `(did, seq)`.
+- **Live multi-node QUIC witness protocol (`DAEMON_WITNESS_ALPN = b"/sneed-daemon/witness-cbor/1"`):** Every `DaemonNode` registers `WitnessHandler` alongside `DAEMON_AUTH_ALPN` and `iroh_gossip::ALPN`, enforcing channel binding (`403` close on mismatch) and signing `SignedWitnessReceipt`s with each witness's own private Ed25519 key while isolating ONLY the physical distance measurement behind `RangingSensor` (`StaticRangingSensor` in loopback; zero hardware RF drivers). `QuicWitnessProvider` collects `>= k` live receipts concurrently over QUIC.
+- **Signed CRDT gossip (`iroh-gossip`):** Deterministic root-derived `TopicId` (`blake3(b"daemon-mesh-revocations/v1" || root_did_bytes)`) propagating Ed25519-signed `RevocationNotice`, `FaultEvidenceNotice`, and `KeyRotation` deltas directly into `sim-core::merge_revocations` / `merge_equivocators` and the synchronized key registry.
 
 ```bash
 cd crates
-# Loopback E2E suite (6 tests: cold/warm cache, 1-RTT hydration, tamper guard, channel binding, gossip revocation & equivocation)
+# Loopback E2E suite (9 tests: cold/warm cache, 1-RTT blobs-only hydration, tamper guard, channel binding, gossip revocation & equivocation, offline key rotation & equivocation quarantine, live 4-node QUIC witness collection)
 cargo test -p mesh-iroh --test loopback_e2e -- --nocapture
 
 # Live LAN mDNS zero-IP discovery test (passes ONLY 32-byte EndpointId; set SIM_REQUIRE_MDNS=1 on LAN hosts)

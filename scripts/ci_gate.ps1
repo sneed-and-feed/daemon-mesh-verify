@@ -433,7 +433,7 @@ foreach ($mf in $meshFiles) {
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "loopback_e2e", "--", "--nocapture")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "lan_mdns", "--", "--nocapture")
-Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (6/6), and lan_mdns passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (9/9), and lan_mdns passed." -ForegroundColor Green
 
 Write-Host ""
 Write-Host "ALL GATES (0-9) PASSED." -ForegroundColor Green

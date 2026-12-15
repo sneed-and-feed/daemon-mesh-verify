@@ -5,9 +5,9 @@
 //!   mismatch fails closed, emits a rejection receipt, and closes with `403` +
 //!   `b"channel-binding-mismatch"`.
 //! - Bounded reads (`MAX_FRAME_BYTES = 2048` enforced before CBOR decode).
-//! - True 1-RTT cache-miss hydration (`0x01` -> `0x03 NeedCidResponse` -> `0x05 HydrateAndRetry`
-//!   on the SAME bidirectional QUIC stream) with `blake3::hash(raw_blob) == requested_cid`
-//!   verification and zero cache poisoning on any crypto or Cedar failure.
+//! - True 1-RTT blobs-only cache-miss hydration (`0x01` -> `0x03 NeedCidResponse` -> `0x05 HydrateBlobs`
+//!   on the SAME bidirectional QUIC stream, holding the original `0x01` frame in memory) with
+//!   `blake3::hash(raw_blob) == requested_cid` verification and zero cache poisoning on any failure.
 //! - Synchronous execution of unmodified `sim-core` + `sim-policy` under short locks.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::cache::{CachedArtifact, CidCache, build_warm_cache_artifacts};
+use crate::rotation::KeyRotationLedger;
 use crate::wire::{
     InvokeMeta, NeedCidResponse, PolicyReceiptFrame, WireFrame, read_frame, write_frame,
 };
@@ -37,11 +38,12 @@ pub const CHANNEL_BINDING_CLOSE_CODE: u32 = 403;
 /// Application close reason bytes for channel-binding mismatch.
 pub const CHANNEL_BINDING_CLOSE_REASON: &[u8] = b"channel-binding-mismatch";
 
-/// Shared node state accessed by `DaemonAuthHandler` and `GossipHandle`.
+/// Shared node state accessed by `DaemonAuthHandler`, `WitnessHandler`, and `GossipHandle`.
 #[derive(Debug, Clone)]
 pub struct SharedDaemonContext {
     pub state: Arc<RwLock<NodeState>>,
     pub registry: Arc<RwLock<KeyRegistry>>,
+    pub rotation_ledger: Arc<RwLock<KeyRotationLedger>>,
     pub cache: Arc<RwLock<CidCache>>,
     pub policy_engine: Arc<PolicyEngine>,
     pub clock: Arc<dyn Clock>,
@@ -380,11 +382,11 @@ impl ProtocolHandler for DaemonAuthHandler {
                 };
 
                 let mut newly_hydrated: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-                let mut active_meta = meta;
-                let mut active_compact = compact;
 
                 if !missing_cids.is_empty() {
-                    // 1-RTT cache-miss recovery on the SAME bidirectional QUIC stream.
+                    // 1-RTT blobs-only cache-miss recovery on the SAME bidirectional QUIC stream.
+                    // The server retains the original `0x01` `compact` + `meta` in memory,
+                    // eliminating duplicate ~458 B wire transmission and mid-hydration swaps.
                     let need_frame = WireFrame::NeedCidResponse(NeedCidResponse {
                         missing_cids: missing_cids.clone(),
                     });
@@ -396,10 +398,10 @@ impl ProtocolHandler for DaemonAuthHandler {
                     let follow_up = match read_frame(&mut recv).await {
                         Ok((frame, _)) => frame,
                         Err(err) => {
-                            // Fail closed on stream close / oversize / malformed retry.
+                            // Fail closed on stream close / oversize / malformed hydration frame.
                             debug!(error = %err, "peer failed to hydrate missing CIDs");
                             let receipt = Self::deny_receipt(
-                                active_meta.request_id,
+                                meta.request_id,
                                 now,
                                 DenyReason::EmptyOrMalformedChain,
                                 format!("hydration-read-failed: {err}"),
@@ -413,25 +415,35 @@ impl ProtocolHandler for DaemonAuthHandler {
                     };
 
                     match follow_up {
-                        WireFrame::HydrateAndRetry(hydrate) => {
-                            // Verify EVERY requested CID is present and matches
-                            // `blake3::hash(raw_blob) == requested_cid` BEFORE CBOR decode!
+                        WireFrame::HydrateBlobs(hydrate) => {
+                            // Enforce exact requested blob count and BLAKE3 digest match
+                            // (`blake3::hash(raw_blob) == requested_cid`) BEFORE CBOR decode!
                             let mut digest_err: Option<String> = None;
-                            for req_cid in &missing_cids {
-                                match hydrate.blobs.get(req_cid) {
-                                    Some(raw_blob) => {
-                                        if !CidCache::verify_digest(req_cid, raw_blob) {
+                            if hydrate.blobs.len() < missing_cids.len() {
+                                digest_err = Some("hydration-missing-requested-cid".to_owned());
+                            } else if hydrate.blobs.len() > missing_cids.len() {
+                                digest_err = Some("hydration-unexpected-extra-blob".to_owned());
+                            } else {
+                                let mut supplied_by_digest: BTreeMap<[u8; 32], Vec<u8>> =
+                                    BTreeMap::new();
+                                for raw_blob in hydrate.blobs {
+                                    let computed = *blake3::hash(&raw_blob).as_bytes();
+                                    supplied_by_digest.insert(computed, raw_blob);
+                                }
+                                for req_cid in &missing_cids {
+                                    match supplied_by_digest.remove(req_cid) {
+                                        Some(raw_blob) => {
+                                            debug_assert!(CidCache::verify_digest(
+                                                req_cid, &raw_blob
+                                            ));
+                                            cached_blobs.insert(*req_cid, raw_blob.clone());
+                                            newly_hydrated.push((*req_cid, raw_blob));
+                                        }
+                                        None => {
                                             digest_err =
                                                 Some("hydration-blake3-digest-mismatch".to_owned());
                                             break;
                                         }
-                                        cached_blobs.insert(*req_cid, raw_blob.clone());
-                                        newly_hydrated.push((*req_cid, raw_blob.clone()));
-                                    }
-                                    None => {
-                                        digest_err =
-                                            Some("hydration-missing-requested-cid".to_owned());
-                                        break;
                                     }
                                 }
                             }
@@ -439,7 +451,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                             if let Some(reason_msg) = digest_err {
                                 // Fail closed with ZERO cache writes!
                                 let receipt = Self::deny_receipt(
-                                    hydrate.meta.request_id,
+                                    meta.request_id,
                                     now,
                                     DenyReason::InvalidSignature,
                                     reason_msg,
@@ -450,50 +462,10 @@ impl ProtocolHandler for DaemonAuthHandler {
                                 let _ = timeout(Duration::from_secs(2), conn.closed()).await;
                                 return Ok(());
                             }
-
-                            if hydrate.compact_bundle_bytes != compact_bundle_bytes
-                                || hydrate.meta != active_meta
-                            {
-                                // Fail closed on mid-hydration bundle or metadata swap with ZERO cache writes!
-                                let receipt = Self::deny_receipt(
-                                    active_meta.request_id,
-                                    now,
-                                    DenyReason::InvalidSignature,
-                                    "hydration-bundle-mismatch",
-                                );
-                                let _ = write_frame(&mut send, &WireFrame::PolicyReceipt(receipt))
-                                    .await;
-                                let _ = send.finish();
-                                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                                return Ok(());
-                            }
-
-                            match CompactCborBundle::decode_compact_cbor(
-                                &hydrate.compact_bundle_bytes,
-                            ) {
-                                Ok(retry_compact) => {
-                                    active_meta = hydrate.meta;
-                                    active_compact = retry_compact;
-                                }
-                                Err(err) => {
-                                    let receipt = Self::deny_receipt(
-                                        hydrate.meta.request_id,
-                                        now,
-                                        DenyReason::EmptyOrMalformedChain,
-                                        format!("hydrate-compact-decode-error: {err}"),
-                                    );
-                                    let _ =
-                                        write_frame(&mut send, &WireFrame::PolicyReceipt(receipt))
-                                            .await;
-                                    let _ = send.finish();
-                                    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                                    return Ok(());
-                                }
-                            }
                         }
                         _ => {
                             let receipt = Self::deny_receipt(
-                                active_meta.request_id,
+                                meta.request_id,
                                 now,
                                 DenyReason::EmptyOrMalformedChain,
                                 "unexpected-frame-during-hydration",
@@ -523,7 +495,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                 if let Some(err_msg) = decode_failed {
                     (
                         Self::deny_receipt(
-                            active_meta.request_id,
+                            meta.request_id,
                             now,
                             DenyReason::InvalidSignature,
                             err_msg,
@@ -531,14 +503,10 @@ impl ProtocolHandler for DaemonAuthHandler {
                         false,
                     )
                 } else {
-                    match active_compact.to_capability_bundle() {
+                    match compact.to_capability_bundle() {
                         Ok(bundle) => {
-                            let (receipt, mismatch, permitted_epoch) = self.evaluate_bundle_sync(
-                                remote_id,
-                                &active_meta,
-                                &bundle,
-                                &artifacts,
-                            );
+                            let (receipt, mismatch, permitted_epoch) =
+                                self.evaluate_bundle_sync(remote_id, &meta, &bundle, &artifacts);
                             // Insert hydrated blobs into CidCache STRICTLY on Cedar Permit!
                             if receipt.decision == DecisionKind::Permit {
                                 self.commit_permit_effects(permitted_epoch, newly_hydrated);
@@ -547,7 +515,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                         }
                         Err(err) => (
                             Self::deny_receipt(
-                                active_meta.request_id,
+                                meta.request_id,
                                 now,
                                 DenyReason::EmptyOrMalformedChain,
                                 format!("compact-expand-error: {err}"),

@@ -14,9 +14,13 @@ use iroh::endpoint::ConnectionError;
 use mesh_iroh::cache::build_warm_cache_artifacts;
 use mesh_iroh::gossip::SignedFaultEvidence;
 use mesh_iroh::handler::{CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON};
+use mesh_iroh::rotation::{KeyRotationRecord, RotationError};
 use mesh_iroh::transport::TransportMode;
 use mesh_iroh::wire::InvokeMeta;
-use mesh_iroh::witness::{LoopbackWitnessProvider, VirtualClock, WitnessProvider};
+use mesh_iroh::witness::{
+    LoopbackWitnessProvider, QuicWitnessProvider, RangingSensor, StaticRangingSensor, VirtualClock,
+    WitnessChallenge, WitnessProvider, WitnessResponse,
+};
 use mesh_iroh::{DaemonNode, DaemonNodeConfig};
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind,
@@ -59,6 +63,8 @@ struct TestFixture {
     seed_responder: [u8; 32],
     seed_monitor: [u8; 32],
     seed_impostor: [u8; 32],
+    seed_w1: [u8; 32],
+    seed_w2: [u8; 32],
     registry: KeyRegistry,
     epoch_cid: Cid,
     genesis_epoch: EpochHeader,
@@ -200,6 +206,8 @@ impl TestFixture {
             seed_responder,
             seed_monitor,
             seed_impostor,
+            seed_w1,
+            seed_w2,
             registry,
             epoch_cid,
             genesis_epoch,
@@ -230,6 +238,18 @@ impl TestFixture {
         lookup: MemoryLookup,
         bootstrap: Vec<iroh::EndpointId>,
     ) -> DaemonNode {
+        self.spawn_loopback_node_with_sensor(did, seed, lookup, bootstrap, None)
+            .await
+    }
+
+    async fn spawn_loopback_node_with_sensor(
+        &self,
+        did: Did,
+        seed: [u8; 32],
+        lookup: MemoryLookup,
+        bootstrap: Vec<iroh::EndpointId>,
+        ranging_sensor: Option<Arc<dyn RangingSensor>>,
+    ) -> DaemonNode {
         DaemonNode::spawn(DaemonNodeConfig {
             did,
             secret_seed: seed,
@@ -239,8 +259,10 @@ impl TestFixture {
             transport_hook: None,
             clock: Arc::new(VirtualClock::new(NOW_TS)),
             root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
+            root_did: Some(ROOT_DID),
             gossip_bootstrap: bootstrap,
             policy_engine: None,
+            ranging_sensor,
         })
         .await
         .expect("spawn loopback DaemonNode")
@@ -355,7 +377,7 @@ async fn test_cache_miss_triggers_1rtt_need_cid_hydration() {
 
         assert_eq!(responder.cid_cache_len(), 0);
 
-        // Direct Warm invocation against empty cache triggers 1-RTT 0x03 -> 0x05 on SAME bi-stream.
+        // Direct Warm invocation against empty cache triggers 1-RTT 0x03 -> 0x05 blobs-only on SAME bi-stream.
         let out = presenter
             .invoke_warm(
                 responder.endpoint_id(),
@@ -365,7 +387,24 @@ async fn test_cache_miss_triggers_1rtt_need_cid_hydration() {
             )
             .await
             .expect("warm invoke with 1-RTT hydration");
+        let hydrate_bytes = out
+            .hydration_wire_bytes
+            .expect("expected 0x05 HydrateBlobs frame on cache miss");
+        println!(
+            "[loopback_e2e] warm_0x01_bytes={} B, hydrate_0x05_blobs_only_bytes={} B (saved ~{} B vs duplicate warm bundle)",
+            out.initial_wire_bytes, hydrate_bytes, out.initial_wire_bytes
+        );
         assert!(out.initial_wire_bytes <= 480);
+        // Blobs-only 0x05 omits the duplicate ~458 B warm bundle and InvokeMeta.
+        assert!(
+            hydrate_bytes < out.initial_wire_bytes,
+            "blobs-only 0x05 frame ({hydrate_bytes} B) must omit the ~{} B duplicate warm bundle",
+            out.initial_wire_bytes
+        );
+        assert!(
+            hydrate_bytes <= 250,
+            "blobs-only 0x05 frame unexpectedly large: {hydrate_bytes} B"
+        );
         assert_eq!(
             out.hydrated_cids.len(),
             2,
@@ -386,6 +425,7 @@ async fn test_cache_miss_triggers_1rtt_need_cid_hydration() {
             .await
             .expect("warm cache hit");
         assert!(hit.hydrated_cids.is_empty());
+        assert_eq!(hit.hydration_wire_bytes, None);
         assert_eq!(hit.receipt.decision, DecisionKind::Permit);
 
         presenter.shutdown().await.expect("shutdown presenter");
@@ -418,13 +458,13 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
                 TestFixture::meta(20),
                 &fx.compact,
                 |missing| {
-                    let mut out = BTreeMap::new();
+                    let mut out = Vec::with_capacity(missing.len());
                     for (idx, cid) in missing.iter().enumerate() {
                         let mut raw = fx.local_blobs.get(cid).expect("blob").clone();
                         if idx == 0 {
                             raw[0] ^= 0xFF;
                         }
-                        out.insert(*cid, raw);
+                        out.push(raw);
                     }
                     out
                 },
@@ -432,6 +472,10 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             .await
             .expect("tampered hydration invoke");
 
+        let tampered_hydrate_bytes = tampered_out
+            .hydration_wire_bytes
+            .expect("expected 0x05 HydrateBlobs frame");
+        assert!(tampered_hydrate_bytes < tampered_out.initial_wire_bytes);
         assert_eq!(tampered_out.hydrated_cids.len(), 2);
         assert_eq!(tampered_out.receipt.decision, DecisionKind::Deny);
         assert_eq!(
@@ -508,8 +552,10 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             transport_hook: None,
             clock: Arc::new(VirtualClock::new(NOW_TS)),
             root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
+            root_did: Some(ROOT_DID),
             gossip_bootstrap: vec![],
             policy_engine: None,
+            ranging_sensor: None,
         })
         .await
         .expect("spawn rogue node");
@@ -889,6 +935,529 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
         monitor.shutdown().await.expect("shutdown monitor");
         presenter.shutdown().await.expect("shutdown presenter");
         responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_key() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(7);
+        let lookup = MemoryLookup::new();
+
+        // Live loopback nodes: car (responder) and old_glasses (presenter with initial key).
+        let car = fx
+            .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(car.endpoint_addr());
+
+        let old_glasses = fx
+            .spawn_loopback_node(
+                PRESENTER_DID,
+                fx.seed_presenter,
+                lookup.clone(),
+                vec![car.endpoint_id()],
+            )
+            .await;
+        lookup.add_endpoint_info(old_glasses.endpoint_addr());
+
+        wait_for_neighbor_up(&car).await;
+        wait_for_neighbor_up(&old_glasses).await;
+
+        // Baseline: old_glasses unlocks car with cold -> warm Permit.
+        let baseline_cold = old_glasses
+            .invoke_cold(car.endpoint_id(), TestFixture::meta(70), &fx.bundle)
+            .await
+            .expect("baseline cold");
+        assert_eq!(baseline_cold.receipt.decision, DecisionKind::Permit);
+        assert_eq!(car.cid_cache_len(), 2);
+
+        // Glasses rotates to a brand-new Ed25519 keypair/node for PRESENTER_DID.
+        let new_seed = deterministic_seed(PRESENTER_DID, 77);
+        let new_kp = DaemonKeypair::from_seed(PRESENTER_DID, new_seed);
+        assert_ne!(
+            new_kp.public_key_bytes(),
+            fx.kp_presenter.public_key_bytes()
+        );
+
+        let new_glasses = fx
+            .spawn_loopback_node(PRESENTER_DID, new_seed, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(new_glasses.endpoint_addr());
+
+        // Before rotation, new_glasses MUST fail channel binding on car (403).
+        let pre_rot_new = new_glasses
+            .invoke_cold(car.endpoint_id(), TestFixture::meta(71), &fx.bundle)
+            .await
+            .expect("pre-rotation new_glasses invoke");
+        assert_eq!(pre_rot_new.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            pre_rot_new.receipt.deny_reason,
+            Some(DenyReason::InvalidSignature)
+        );
+        match pre_rot_new.connection_close {
+            Some(ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(close.error_code, CHANNEL_BINDING_CLOSE_CODE.into());
+                assert_eq!(close.reason.as_ref(), CHANNEL_BINDING_CLOSE_REASON);
+            }
+            other => panic!("expected pre-rotation 403 close, got {other:?}"),
+        }
+
+        // Gossip signed KeyRotationRecord (signed by retiring key) from old_glasses -> car.
+        let rotation = KeyRotationRecord::sign_by_retiring(
+            &fx.kp_presenter,
+            1,
+            new_kp.public_key_bytes(),
+            NOW_TS,
+        )
+        .expect("sign key rotation");
+
+        let t0 = Instant::now();
+        old_glasses
+            .broadcast_key_rotation(rotation)
+            .await
+            .expect("broadcast key rotation");
+
+        let mut version_rx = car.gossip().subscribe_state_version();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if car.rotation_seq(PRESENTER_DID) == 1
+                    && car
+                        .registry_key(PRESENTER_DID)
+                        .is_some_and(|vk| vk.to_bytes() == new_kp.public_key_bytes())
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("key rotation did not converge over gossip within 2s");
+        let convergence = t0.elapsed();
+        println!(
+            "[loopback_e2e] gossip_key_rotation_convergence_ms={:.2}",
+            convergence.as_secs_f64() * 1000.0
+        );
+        assert!(convergence < Duration::from_secs(2));
+        assert!(car.gossip().metrics().applied_rotations >= 1);
+
+        // Post-rotation: old_glasses MUST immediately fail channel binding (403)!
+        let retired_out = old_glasses
+            .invoke_warm(
+                car.endpoint_id(),
+                TestFixture::meta(72),
+                &fx.compact,
+                &fx.local_blobs,
+            )
+            .await
+            .expect("post-rotation old_glasses invoke");
+        assert_eq!(retired_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            retired_out.receipt.deny_reason,
+            Some(DenyReason::InvalidSignature)
+        );
+        assert!(
+            retired_out
+                .receipt
+                .cedar_receipt
+                .diagnostics
+                .iter()
+                .any(|d| d == "channel-binding-mismatch")
+        );
+        match retired_out.connection_close {
+            Some(ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(close.error_code, CHANNEL_BINDING_CLOSE_CODE.into());
+                assert_eq!(close.reason.as_ref(), CHANNEL_BINDING_CLOSE_REASON);
+            }
+            other => panic!("expected retired key 403 close, got {other:?}"),
+        }
+
+        // Post-rotation: new_glasses (EndpointId == new_pubkey) unlocks car with cold -> warm 458 B Permit!
+        let new_cold = new_glasses
+            .invoke_cold(car.endpoint_id(), TestFixture::meta(73), &fx.bundle)
+            .await
+            .expect("new_glasses cold invoke");
+        assert_eq!(new_cold.receipt.decision, DecisionKind::Permit);
+        assert_eq!(new_cold.receipt.deny_reason, None);
+
+        let new_warm = new_glasses
+            .invoke_warm(
+                car.endpoint_id(),
+                TestFixture::meta(74),
+                &fx.compact,
+                &fx.local_blobs,
+            )
+            .await
+            .expect("new_glasses warm invoke");
+        assert!(
+            new_warm.initial_wire_bytes <= 480,
+            "warm frame exceeded 480 B: {} B",
+            new_warm.initial_wire_bytes
+        );
+        assert_eq!(new_warm.receipt.decision, DecisionKind::Permit);
+        assert_eq!(new_warm.receipt.deny_reason, None);
+        assert!(new_warm.hydrated_cids.is_empty());
+
+        // Also verify cache eviction when a cached issuer key rotates (ROOT_DID in IssuerCard).
+        let new_root_seed = deterministic_seed(ROOT_DID, 79);
+        let new_root_kp = DaemonKeypair::from_seed(ROOT_DID, new_root_seed);
+        let root_rot = KeyRotationRecord::sign_by_retiring(
+            &fx.kp_root,
+            1,
+            new_root_kp.public_key_bytes(),
+            NOW_TS + 1,
+        )
+        .expect("sign root rotation");
+        let root_outcome = car
+            .apply_key_rotation(&root_rot)
+            .expect("apply root key rotation");
+        assert_eq!(
+            root_outcome,
+            mesh_iroh::rotation::RotationOutcome::Applied {
+                did: ROOT_DID,
+                seq: 1,
+                evicted_cache_entries: 1,
+            }
+        );
+        assert_eq!(
+            car.cid_cache_len(),
+            1,
+            "rotating ROOT_DID must evict IssuerCard referencing old root pubkey"
+        );
+
+        new_glasses.shutdown().await.expect("shutdown new_glasses");
+        old_glasses.shutdown().await.expect("shutdown old_glasses");
+        car.shutdown().await.expect("shutdown car");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_conflicting_key_rotation_triggers_equivocation_quarantine() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(8);
+        let lookup = MemoryLookup::new();
+
+        let car = fx
+            .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(car.endpoint_addr());
+
+        let old_glasses = fx
+            .spawn_loopback_node(
+                PRESENTER_DID,
+                fx.seed_presenter,
+                lookup.clone(),
+                vec![car.endpoint_id()],
+            )
+            .await;
+        lookup.add_endpoint_info(old_glasses.endpoint_addr());
+
+        wait_for_neighbor_up(&car).await;
+        wait_for_neighbor_up(&old_glasses).await;
+
+        let seed_new_1 = deterministic_seed(PRESENTER_DID, 81);
+        let seed_new_2 = deterministic_seed(PRESENTER_DID, 82);
+        let kp_new_1 = DaemonKeypair::from_seed(PRESENTER_DID, seed_new_1);
+        let kp_new_2 = DaemonKeypair::from_seed(PRESENTER_DID, seed_new_2);
+        assert_ne!(kp_new_1.public_key_bytes(), kp_new_2.public_key_bytes());
+
+        let new_glasses_1 = fx
+            .spawn_loopback_node(PRESENTER_DID, seed_new_1, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(new_glasses_1.endpoint_addr());
+
+        // Sign TWO conflicting KeyRotationRecords for the exact same (PRESENTER_DID, seq=1).
+        let rot_a = KeyRotationRecord::sign_by_retiring(
+            &fx.kp_presenter,
+            1,
+            kp_new_1.public_key_bytes(),
+            NOW_TS,
+        )
+        .expect("sign rot_a");
+        let rot_b = KeyRotationRecord::sign_by_retiring(
+            &fx.kp_presenter,
+            1,
+            kp_new_2.public_key_bytes(),
+            NOW_TS + 1,
+        )
+        .expect("sign rot_b");
+
+        // Broadcast rot_a first and wait for convergence on car.
+        old_glasses
+            .broadcast_key_rotation(rot_a)
+            .await
+            .expect("broadcast rot_a");
+        let mut version_rx = car.gossip().subscribe_state_version();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if car.rotation_seq(PRESENTER_DID) == 1 {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("rot_a did not converge within 2s");
+        assert!(!car.state_snapshot().equivocators.contains(&PRESENTER_DID));
+
+        // Broadcast conflicting rot_b for the same (PRESENTER_DID, seq=1) -> equivocation quarantine!
+        old_glasses
+            .broadcast_key_rotation(rot_b)
+            .await
+            .expect("broadcast rot_b");
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if car.state_snapshot().equivocators.contains(&PRESENTER_DID) {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("equivocation quarantine did not converge within 2s");
+        assert!(car.gossip().metrics().rotation_equivocations >= 1);
+
+        // Subsequent intent from new_glasses_1 (whose key matches car's registry) MUST fail closed
+        // with Deny(EquivocatingActor).
+        let blocked = new_glasses_1
+            .invoke_cold(car.endpoint_id(), TestFixture::meta(80), &fx.bundle)
+            .await
+            .expect("quarantined invoke");
+        assert_eq!(blocked.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            blocked.receipt.deny_reason,
+            Some(DenyReason::EquivocatingActor)
+        );
+
+        // Further key rotation attempts for quarantined PRESENTER_DID MUST be rejected.
+        let seed_new_3 = deterministic_seed(PRESENTER_DID, 83);
+        let kp_new_3 = DaemonKeypair::from_seed(PRESENTER_DID, seed_new_3);
+        let rot_c = KeyRotationRecord::sign_by_retiring(
+            &kp_new_1,
+            2,
+            kp_new_3.public_key_bytes(),
+            NOW_TS + 2,
+        )
+        .expect("sign rot_c");
+        let err = car
+            .apply_key_rotation(&rot_c)
+            .expect_err("quarantined DID must not rotate");
+        assert!(matches!(
+            err,
+            RotationError::EquivocatingDid { did: PRESENTER_DID }
+        ));
+
+        new_glasses_1
+            .shutdown()
+            .await
+            .expect("shutdown new_glasses_1");
+        old_glasses.shutdown().await.expect("shutdown old_glasses");
+        car.shutdown().await.expect("shutdown car");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_live_quic_multi_witness_collection_end_to_end() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(9);
+        let lookup = MemoryLookup::new();
+
+        // 4 live DaemonNodes on loopback: glasses, witness-1, witness-2, car.
+        // glasses holds ONLY its own private key (zero witness private keys!).
+        let car = fx
+            .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        let witness_1 = fx
+            .spawn_loopback_node_with_sensor(
+                WITNESS_1_DID,
+                fx.seed_w1,
+                lookup.clone(),
+                vec![],
+                Some(Arc::new(StaticRangingSensor::new(110))),
+            )
+            .await;
+        let witness_2 = fx
+            .spawn_loopback_node_with_sensor(
+                WITNESS_2_DID,
+                fx.seed_w2,
+                lookup.clone(),
+                vec![],
+                Some(Arc::new(StaticRangingSensor::new(125))),
+            )
+            .await;
+        let glasses = fx
+            .spawn_loopback_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+
+        lookup.add_endpoint_info(car.endpoint_addr());
+        lookup.add_endpoint_info(witness_1.endpoint_addr());
+        lookup.add_endpoint_info(witness_2.endpoint_addr());
+        lookup.add_endpoint_info(glasses.endpoint_addr());
+
+        // 1) Verify an unregistered caller querying witness-1 is rejected via channel binding (403).
+        let rogue_did: Did = 9999;
+        let rogue_seed = deterministic_seed(rogue_did, 99);
+        let rogue_node = DaemonNode::spawn(DaemonNodeConfig {
+            did: rogue_did,
+            secret_seed: rogue_seed,
+            initial_state: fx.base_state.clone(),
+            registry: KeyRegistry::new(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
+            root_did: Some(ROOT_DID),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+        })
+        .await
+        .expect("spawn rogue caller");
+
+        let spoofed_challenge =
+            WitnessChallenge::new(PRESENTER_DID, [0x42; 16], fx.epoch_cid, NOW_TS);
+        let (rogue_resp, rogue_close) = rogue_node
+            .request_witness_receipt(witness_1.endpoint_id(), spoofed_challenge)
+            .await
+            .expect("rogue witness query");
+        assert_eq!(
+            rogue_resp,
+            WitnessResponse::Rejected {
+                code: CHANNEL_BINDING_CLOSE_CODE,
+                reason: "channel-binding-mismatch".to_owned(),
+            }
+        );
+        match rogue_close {
+            Some(ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(close.error_code, CHANNEL_BINDING_CLOSE_CODE.into());
+                assert_eq!(close.reason.as_ref(), CHANNEL_BINDING_CLOSE_REASON);
+            }
+            other => {
+                panic!("expected 403 channel-binding-mismatch close on witness, got {other:?}")
+            }
+        }
+
+        let unknown_did_challenge =
+            WitnessChallenge::new(rogue_did, [0x43; 16], fx.epoch_cid, NOW_TS);
+        let (unknown_resp, _) = rogue_node
+            .request_witness_receipt(witness_1.endpoint_id(), unknown_did_challenge)
+            .await
+            .expect("unknown DID witness query");
+        assert_eq!(
+            unknown_resp,
+            WitnessResponse::Rejected {
+                code: CHANNEL_BINDING_CLOSE_CODE,
+                reason: "channel-binding-mismatch".to_owned(),
+            }
+        );
+        rogue_node.shutdown().await.expect("shutdown rogue");
+
+        // 2) glasses collects 2 live Ed25519-signed WitnessReceipts concurrently over DAEMON_WITNESS_ALPN
+        //    using QuicWitnessProvider (implementing WitnessProvider) — holding ZERO witness private keys.
+        let quic_provider = QuicWitnessProvider::new(
+            glasses.endpoint().clone(),
+            vec![witness_1.endpoint_addr(), witness_2.endpoint_addr()],
+            2,
+        )
+        .with_registry(fx.registry.clone());
+        let provider_ref: &dyn WitnessProvider = &quic_provider;
+        let live_receipts = provider_ref
+            .collect_witnesses(PRESENTER_DID, fx.epoch_cid, NOW_TS)
+            .expect("collect 2 live QUIC witness receipts");
+        assert_eq!(live_receipts.len(), 2);
+        assert_eq!(live_receipts[0].body.witness, WITNESS_1_DID);
+        assert_eq!(live_receipts[0].body.distance_cm, 110);
+        assert_eq!(live_receipts[1].body.witness, WITNESS_2_DID);
+        assert_eq!(live_receipts[1].body.distance_cm, 125);
+        for r in &live_receipts {
+            r.verify_with_registry(&fx.registry)
+                .expect("live witness receipt signature must verify");
+        }
+
+        // 3) Assemble CapabilityBundle + CompactCborBundle using live receipts and unlock car
+        //    with a warm 458 B bundle + Cedar Permit!
+        let live_bundle = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: live_receipts,
+            history_merkle_root: Some(fx.epoch_cid),
+        };
+        let live_warm_artifacts =
+            build_warm_cache_artifacts(&live_bundle, &fx.registry).expect("warm artifacts");
+        let live_compact = CompactCborBundle::from_capability_bundle(
+            &live_bundle,
+            live_warm_artifacts.issuer_card_cid,
+            live_warm_artifacts.witness_set_cid,
+        );
+
+        // First call hydrates via 1-RTT blobs-only 0x05 and warms car's CidCache.
+        let hydrate_out = glasses
+            .invoke_warm(
+                car.endpoint_id(),
+                TestFixture::meta(90),
+                &live_compact,
+                &live_warm_artifacts.blobs,
+            )
+            .await
+            .expect("live witness warm invoke with hydration");
+        assert!(hydrate_out.initial_wire_bytes <= 480);
+        assert_eq!(hydrate_out.receipt.decision, DecisionKind::Permit);
+        assert_eq!(hydrate_out.receipt.deny_reason, None);
+        assert_eq!(
+            hydrate_out
+                .receipt
+                .cedar_receipt
+                .receipt
+                .verified_witness_count,
+            2
+        );
+
+        // Second call is a 0-RTT warm 458 B cache hit with Cedar Permit!
+        let warm_hit = glasses
+            .invoke_warm(
+                car.endpoint_id(),
+                TestFixture::meta(91),
+                &live_compact,
+                &live_warm_artifacts.blobs,
+            )
+            .await
+            .expect("live witness warm 0-RTT hit");
+        println!(
+            "[loopback_e2e] live_quic_witness_warm_bytes={} B, verified_witnesses={}",
+            warm_hit.initial_wire_bytes,
+            warm_hit
+                .receipt
+                .cedar_receipt
+                .receipt
+                .verified_witness_count
+        );
+        assert!(warm_hit.initial_wire_bytes <= 480);
+        assert!(warm_hit.hydrated_cids.is_empty());
+        assert_eq!(warm_hit.receipt.decision, DecisionKind::Permit);
+        assert_eq!(warm_hit.receipt.deny_reason, None);
+        assert_eq!(
+            warm_hit
+                .receipt
+                .cedar_receipt
+                .receipt
+                .verified_witness_count,
+            2
+        );
+
+        glasses.shutdown().await.expect("shutdown glasses");
+        witness_1.shutdown().await.expect("shutdown witness_1");
+        witness_2.shutdown().await.expect("shutdown witness_2");
+        car.shutdown().await.expect("shutdown car");
     })
     .await
     .expect("test timed out");

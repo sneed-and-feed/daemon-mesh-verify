@@ -25,6 +25,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::cache::CidCache;
+use crate::rotation::{KeyRotationLedger, KeyRotationRecord, RotationOutcome, apply_key_rotation};
 use crate::wire::MAX_FRAME_BYTES;
 
 /// Domain prefix for deterministic per-mesh revocation/equivocation gossip `TopicId` derivation.
@@ -164,6 +166,8 @@ pub enum GossipDelta {
     RevocationNotice(SignedRevocation),
     /// Monotonic equivocation quarantine notice (`sim_core::FaultEvidence`).
     FaultEvidenceNotice(SignedFaultEvidence),
+    /// Authenticated offline Ed25519 key rotation record (`KeyRotationRecord`).
+    KeyRotation(KeyRotationRecord),
 }
 
 impl GossipDelta {
@@ -191,6 +195,8 @@ pub struct GossipMetrics {
     pub received_messages: u64,
     pub applied_revocations: u64,
     pub applied_faults: u64,
+    pub applied_rotations: u64,
+    pub rotation_equivocations: u64,
     pub rejected_invalid_messages: u64,
     pub neighbor_up_events: u64,
     pub last_applied_unix_ms: Option<u64>,
@@ -209,13 +215,15 @@ pub struct GossipHandle {
 
 impl GossipHandle {
     /// Subscribe to `topic_id` with `bootstrap` peers and spawn the signature-verifying
-    /// CRDT merge background task.
+    /// CRDT merge and key-rotation background task.
     pub async fn subscribe_and_spawn(
         gossip: Gossip,
         topic_id: TopicId,
         bootstrap: Vec<EndpointId>,
         state: Arc<RwLock<NodeState>>,
         registry: Arc<RwLock<KeyRegistry>>,
+        rotation_ledger: Arc<RwLock<KeyRotationLedger>>,
+        cache: Arc<RwLock<CidCache>>,
     ) -> Result<Self, GossipError> {
         let topic = gossip
             .subscribe(topic_id, bootstrap)
@@ -262,76 +270,121 @@ impl GossipHandle {
                             }
                         };
 
-                        // Step 2: Snapshot KeyRegistry and verify Ed25519 signature BEFORE
-                        // acquiring any mutable NodeState lock.
-                        let reg_snapshot = match registry.read() {
-                            Ok(r) => r.clone(),
-                            Err(_) => continue,
-                        };
-
-                        let verified = match &delta {
-                            GossipDelta::RevocationNotice(rev) => rev
-                                .verify_with_registry(&reg_snapshot)
-                                .map_err(GossipError::from),
-                            GossipDelta::FaultEvidenceNotice(fault) => {
-                                fault.verify_with_registry(&reg_snapshot)
-                            }
-                        };
-
-                        if let Err(err) = verified {
-                            warn!(error = %err, "rejected gossip delta with invalid Ed25519 signature");
-                            if let Ok(mut m) = metrics_bg.write() {
-                                m.rejected_invalid_messages =
-                                    m.rejected_invalid_messages.saturating_add(1);
-                            }
-                            continue;
+                        // Step 2 & 3: Verify Ed25519 signature and apply CRDT / rotation update.
+                        enum AppliedKind {
+                            Revocation,
+                            Fault,
+                            Rotation,
+                            RotationEquivocation,
+                            Duplicate,
                         }
 
-                        // Step 3: Apply unmodified sim-core CRDT merge under short write lock.
-                        let applied = match delta {
+                        let outcome: Result<AppliedKind, String> = match delta {
                             GossipDelta::RevocationNotice(rev) => {
-                                let cids: Vec<u64> = rev
-                                    .body
-                                    .target_cid
-                                    .into_iter()
-                                    .map(|c| c.to_hash53())
-                                    .collect();
-                                let dids: Vec<Did> = rev.body.target_did.into_iter().collect();
-                                if let Ok(mut st) = state.write() {
-                                    *st = merge_revocations(&st, &cids, &dids);
-                                    true
-                                } else {
-                                    false
+                                let reg_snapshot = match registry.read() {
+                                    Ok(r) => r.clone(),
+                                    Err(_) => continue,
+                                };
+                                match rev.verify_with_registry(&reg_snapshot) {
+                                    Ok(()) => {
+                                        let cids: Vec<u64> = rev
+                                            .body
+                                            .target_cid
+                                            .into_iter()
+                                            .map(|c| c.to_hash53())
+                                            .collect();
+                                        let dids: Vec<Did> =
+                                            rev.body.target_did.into_iter().collect();
+                                        if let Ok(mut st) = state.write() {
+                                            *st = merge_revocations(&st, &cids, &dids);
+                                            Ok(AppliedKind::Revocation)
+                                        } else {
+                                            Err("state-lock-poisoned".to_owned())
+                                        }
+                                    }
+                                    Err(err) => Err(err.to_string()),
                                 }
                             }
                             GossipDelta::FaultEvidenceNotice(fault) => {
-                                if let Ok(mut st) = state.write() {
-                                    *st = merge_equivocators(&st, &[fault.body.evidence.actor]);
-                                    true
-                                } else {
-                                    false
+                                let reg_snapshot = match registry.read() {
+                                    Ok(r) => r.clone(),
+                                    Err(_) => continue,
+                                };
+                                match fault.verify_with_registry(&reg_snapshot) {
+                                    Ok(()) => {
+                                        if let Ok(mut st) = state.write() {
+                                            *st = merge_equivocators(
+                                                &st,
+                                                &[fault.body.evidence.actor],
+                                            );
+                                            Ok(AppliedKind::Fault)
+                                        } else {
+                                            Err("state-lock-poisoned".to_owned())
+                                        }
+                                    }
+                                    Err(err) => Err(err.to_string()),
+                                }
+                            }
+                            GossipDelta::KeyRotation(record) => {
+                                match apply_key_rotation(
+                                    &state,
+                                    &registry,
+                                    &rotation_ledger,
+                                    &cache,
+                                    &record,
+                                ) {
+                                    Ok(RotationOutcome::Applied { .. }) => {
+                                        Ok(AppliedKind::Rotation)
+                                    }
+                                    Ok(RotationOutcome::EquivocationQuarantined { .. }) => {
+                                        Ok(AppliedKind::RotationEquivocation)
+                                    }
+                                    Ok(RotationOutcome::Duplicate { .. }) => {
+                                        Ok(AppliedKind::Duplicate)
+                                    }
+                                    Err(err) => Err(err.to_string()),
                                 }
                             }
                         };
 
-                        if applied {
-                            let now_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map_or(0, |d| d.as_millis() as u64);
-                            if let Ok(mut m) = metrics_bg.write() {
-                                match delta {
-                                    GossipDelta::RevocationNotice(_) => {
-                                        m.applied_revocations =
-                                            m.applied_revocations.saturating_add(1);
+                        match outcome {
+                            Ok(AppliedKind::Duplicate) => {}
+                            Ok(kind) => {
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_millis() as u64);
+                                if let Ok(mut m) = metrics_bg.write() {
+                                    match kind {
+                                        AppliedKind::Revocation => {
+                                            m.applied_revocations =
+                                                m.applied_revocations.saturating_add(1);
+                                        }
+                                        AppliedKind::Fault => {
+                                            m.applied_faults = m.applied_faults.saturating_add(1);
+                                        }
+                                        AppliedKind::Rotation => {
+                                            m.applied_rotations =
+                                                m.applied_rotations.saturating_add(1);
+                                        }
+                                        AppliedKind::RotationEquivocation => {
+                                            m.rotation_equivocations =
+                                                m.rotation_equivocations.saturating_add(1);
+                                            m.applied_faults = m.applied_faults.saturating_add(1);
+                                        }
+                                        AppliedKind::Duplicate => {}
                                     }
-                                    GossipDelta::FaultEvidenceNotice(_) => {
-                                        m.applied_faults = m.applied_faults.saturating_add(1);
-                                    }
+                                    m.last_applied_unix_ms = Some(now_ms);
                                 }
-                                m.last_applied_unix_ms = Some(now_ms);
+                                version = version.saturating_add(1);
+                                let _ = version_tx.send(version);
                             }
-                            version = version.saturating_add(1);
-                            let _ = version_tx.send(version);
+                            Err(err) => {
+                                warn!(error = %err, "rejected invalid gossip delta");
+                                if let Ok(mut m) = metrics_bg.write() {
+                                    m.rejected_invalid_messages =
+                                        m.rejected_invalid_messages.saturating_add(1);
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -404,6 +457,18 @@ impl GossipHandle {
         evidence: SignedFaultEvidence,
     ) -> Result<(), GossipError> {
         let payload = GossipDelta::FaultEvidenceNotice(evidence).encode_cbor()?;
+        self.sender
+            .broadcast(payload)
+            .await
+            .map_err(|e| GossipError::Api(format!("{e:#}")))
+    }
+
+    /// Broadcast an authenticated `KeyRotationRecord` across the gossip swarm.
+    pub async fn broadcast_key_rotation(
+        &self,
+        record: KeyRotationRecord,
+    ) -> Result<(), GossipError> {
+        let payload = GossipDelta::KeyRotation(record).encode_cbor()?;
         self.sender
             .broadcast(payload)
             .await

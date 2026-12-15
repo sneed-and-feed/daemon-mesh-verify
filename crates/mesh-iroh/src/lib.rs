@@ -7,11 +7,13 @@
 pub mod cache;
 pub mod gossip;
 pub mod handler;
+pub mod rotation;
 pub mod transport;
 pub mod wire;
 pub mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -33,14 +35,20 @@ use tokio::time::timeout;
 use crate::cache::CidCache;
 use crate::gossip::{GossipError, GossipHandle, SignedFaultEvidence, revocation_topic_id};
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
+use crate::rotation::{
+    KeyRotationLedger, KeyRotationRecord, RotationError, RotationOutcome, apply_key_rotation,
+};
 use crate::transport::{
     TransportAdapterHook, TransportError, TransportMode, bind_offline_endpoint,
 };
 use crate::wire::{
-    DAEMON_AUTH_ALPN, HydrateAndRetry, InvokeMeta, PolicyReceiptFrame, WireFrame, WireFrameError,
+    DAEMON_AUTH_ALPN, HydrateBlobs, InvokeMeta, PolicyReceiptFrame, WireFrame, WireFrameError,
     read_frame, write_frame,
 };
-use crate::witness::Clock;
+use crate::witness::{
+    Clock, DAEMON_WITNESS_ALPN, RangingSensor, StaticRangingSensor, WitnessChallenge, WitnessError,
+    WitnessHandler, WitnessResponse, request_witness_over_quic,
+};
 
 /// Errors surfaced by `DaemonNode` lifecycle and client invocation helpers.
 #[derive(Debug, Error)]
@@ -51,6 +59,10 @@ pub enum NodeError {
     Policy(#[from] sim_policy::PolicyError),
     #[error("gossip initialization or broadcast failed: {0}")]
     Gossip(#[from] GossipError),
+    #[error("key rotation failed: {0}")]
+    Rotation(#[from] RotationError),
+    #[error("witness protocol failed: {0}")]
+    Witness(#[from] WitnessError),
     #[error("wire framing error: {0}")]
     Wire(#[from] WireFrameError),
     #[error("DAG-CBOR encode error: {0}")]
@@ -72,7 +84,9 @@ pub struct InvokeOutcome {
     pub receipt: PolicyReceiptFrame,
     /// Exact serialized byte count of the initial `0x01` Warm or `0x02` Cold wire frame.
     pub initial_wire_bytes: usize,
-    /// CIDs hydrated via 1-RTT `0x03 NeedCidResponse` -> `0x05 HydrateAndRetry` (empty on hit).
+    /// Exact serialized byte count of the blobs-only `0x05 HydrateBlobs` frame if hydration occurred.
+    pub hydration_wire_bytes: Option<usize>,
+    /// CIDs hydrated via 1-RTT `0x03 NeedCidResponse` -> `0x05 HydrateBlobs` (empty on hit).
     pub hydrated_cids: Vec<[u8; 32]>,
     /// Optional QUIC `ConnectionError` observed if the responder closed the connection
     /// (e.g. `ApplicationClosed` with code `403` and `b"channel-binding-mismatch"`).
@@ -80,7 +94,6 @@ pub struct InvokeOutcome {
 }
 
 /// Configuration for spawning a live offline-first `DaemonNode`.
-#[derive(Debug)]
 pub struct DaemonNodeConfig {
     pub did: Did,
     pub secret_seed: [u8; 32],
@@ -91,15 +104,31 @@ pub struct DaemonNodeConfig {
     pub clock: Arc<dyn Clock>,
     /// Root authority identity bytes used to derive the deterministic gossip `TopicId`.
     pub root_did_bytes: Vec<u8>,
+    /// Optional trusted root authority DID authorized to sign recovery `KeyRotationRecord`s.
+    pub root_did: Option<Did>,
     /// Initial peer `EndpointId`s to bootstrap gossip membership.
     pub gossip_bootstrap: Vec<EndpointId>,
     /// Optional pre-built `PolicyEngine` (defaults to `PolicyEngine::default_embedded()`).
     pub policy_engine: Option<Arc<PolicyEngine>>,
+    /// Optional physical proximity `RangingSensor` for `DAEMON_WITNESS_ALPN` (fail-closed `Unavailable` if `None`).
+    pub ranging_sensor: Option<Arc<dyn RangingSensor>>,
+}
+
+impl fmt::Debug for DaemonNodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonNodeConfig")
+            .field("did", &self.did)
+            .field("transport_mode", &self.transport_mode)
+            .field("root_did", &self.root_did)
+            .field("gossip_bootstrap", &self.gossip_bootstrap)
+            .field("has_ranging_sensor", &self.ranging_sensor.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// High-level facade owning an offline Iroh 1.7 `Endpoint`, single shared `Router`
-/// (`DAEMON_AUTH_ALPN` + `iroh_gossip::ALPN`), CRDT `GossipHandle`, `CidCache`, and
-/// verified `sim-core` / `sim-policy` state.
+/// (`DAEMON_AUTH_ALPN` + `DAEMON_WITNESS_ALPN` + `iroh_gossip::ALPN`), CRDT `GossipHandle`,
+/// `CidCache`, synchronized `KeyRotationLedger`, and verified `sim-core` / `sim-policy` state.
 #[derive(Debug)]
 pub struct DaemonNode {
     did: Did,
@@ -113,8 +142,8 @@ pub struct DaemonNode {
 }
 
 impl DaemonNode {
-    /// Bind an offline Iroh endpoint, spawn `Gossip` + `DaemonAuthHandler` on one `Router`,
-    /// and start the background CRDT gossip verification worker.
+    /// Bind an offline Iroh endpoint, spawn `Gossip` + `DaemonAuthHandler` + `WitnessHandler`
+    /// on one shared `Router`, and start the background CRDT gossip & key-rotation worker.
     pub async fn spawn(config: DaemonNodeConfig) -> Result<Self, NodeError> {
         let keypair = DaemonKeypair::from_seed(config.did, config.secret_seed);
         let iroh_secret = SecretKey::from_bytes(&config.secret_seed);
@@ -125,6 +154,10 @@ impl DaemonNode {
             None => Arc::new(PolicyEngine::default_embedded()?),
         };
 
+        let ranging_sensor: Arc<dyn RangingSensor> = config
+            .ranging_sensor
+            .unwrap_or_else(|| Arc::new(StaticRangingSensor::unavailable()));
+
         let bound =
             bind_offline_endpoint(iroh_secret, config.transport_mode, config.transport_hook)
                 .await?;
@@ -132,6 +165,7 @@ impl DaemonNode {
         let ctx = SharedDaemonContext {
             state: Arc::new(RwLock::new(config.initial_state)),
             registry: Arc::new(RwLock::new(config.registry)),
+            rotation_ledger: Arc::new(RwLock::new(KeyRotationLedger::new(config.root_did))),
             cache: Arc::new(RwLock::new(CidCache::new())),
             policy_engine,
             clock: config.clock,
@@ -140,9 +174,11 @@ impl DaemonNode {
 
         let gossip_proto = Gossip::builder().spawn(bound.endpoint.clone());
         let auth_handler = DaemonAuthHandler::new(ctx.clone());
+        let witness_handler = WitnessHandler::new(keypair.clone(), ctx.clone(), ranging_sensor);
 
         let router = Router::builder(bound.endpoint.clone())
             .accept(DAEMON_AUTH_ALPN, auth_handler)
+            .accept(DAEMON_WITNESS_ALPN, witness_handler)
             .accept(iroh_gossip::ALPN, gossip_proto.clone())
             .spawn();
 
@@ -153,6 +189,8 @@ impl DaemonNode {
             config.gossip_bootstrap,
             Arc::clone(&ctx.state),
             Arc::clone(&ctx.registry),
+            Arc::clone(&ctx.rotation_ledger),
+            Arc::clone(&ctx.cache),
         )
         .await?;
 
@@ -227,6 +265,25 @@ impl DaemonNode {
         }
     }
 
+    /// Return the currently active Ed25519 verifying key for `did` from this node's `KeyRegistry`.
+    #[must_use]
+    pub fn registry_key(&self, did: Did) -> Option<VerifyingKey> {
+        self.ctx
+            .registry
+            .read()
+            .ok()
+            .and_then(|r| r.get(did).copied())
+    }
+
+    /// Return the latest accepted key-rotation sequence number for `did` (`0` if unrotated).
+    #[must_use]
+    pub fn rotation_seq(&self, did: Did) -> u64 {
+        self.ctx
+            .rotation_ledger
+            .read()
+            .map_or(0, |l| l.current_seq(did))
+    }
+
     /// Return the number of verified entries currently cached in `CidCache`.
     #[must_use]
     pub fn cid_cache_len(&self) -> usize {
@@ -255,6 +312,42 @@ impl DaemonNode {
     ) -> Result<(), NodeError> {
         self.gossip.broadcast_fault_evidence(evidence).await?;
         Ok(())
+    }
+
+    /// Broadcast an authenticated `KeyRotationRecord` via `iroh-gossip`.
+    pub async fn broadcast_key_rotation(&self, record: KeyRotationRecord) -> Result<(), NodeError> {
+        self.gossip.broadcast_key_rotation(record).await?;
+        Ok(())
+    }
+
+    /// Verify and atomically apply a `KeyRotationRecord` to this node's synchronized
+    /// `KeyRegistry`, `KeyRotationLedger`, `CidCache`, and `NodeState`.
+    pub fn apply_key_rotation(
+        &self,
+        record: &KeyRotationRecord,
+    ) -> Result<RotationOutcome, RotationError> {
+        apply_key_rotation(
+            &self.ctx.state,
+            &self.ctx.registry,
+            &self.ctx.rotation_ledger,
+            &self.ctx.cache,
+            record,
+        )
+    }
+
+    /// Send a single `WitnessChallenge` to a peer witness `DaemonNode` over `DAEMON_WITNESS_ALPN`.
+    pub async fn request_witness_receipt(
+        &self,
+        target: impl Into<EndpointAddr>,
+        challenge: WitnessChallenge,
+    ) -> Result<(WitnessResponse, Option<ConnectionError>), WitnessError> {
+        request_witness_over_quic(
+            self.endpoint(),
+            target.into(),
+            challenge,
+            Duration::from_secs(3),
+        )
+        .await
     }
 
     /// Send a `0x02` Cold self-contained `CapabilityBundle` (~944 B) to `target`.
@@ -303,13 +396,14 @@ impl DaemonNode {
         Ok(InvokeOutcome {
             receipt,
             initial_wire_bytes,
+            hydration_wire_bytes: None,
             hydrated_cids: Vec::new(),
             connection_close,
         })
     }
 
     /// Send a `0x01` Warm `CompactCborBundle` (~452 B) to `target`, automatically completing
-    /// 1-RTT `0x03 NeedCidResponse` -> `0x05 HydrateAndRetry` on the same bi-stream if needed.
+    /// 1-RTT blobs-only `0x03 NeedCidResponse` -> `0x05 HydrateBlobs` on the same bi-stream if needed.
     pub async fn invoke_warm(
         &self,
         target: impl Into<EndpointAddr>,
@@ -318,19 +412,16 @@ impl DaemonNode {
         local_blobs: &BTreeMap<[u8; 32], Vec<u8>>,
     ) -> Result<InvokeOutcome, NodeError> {
         self.invoke_warm_with_hydrator(target, meta, compact, |missing| {
-            let mut out = BTreeMap::new();
-            for cid in missing {
-                if let Some(raw) = local_blobs.get(cid) {
-                    out.insert(*cid, raw.clone());
-                }
-            }
-            out
+            missing
+                .iter()
+                .filter_map(|cid| local_blobs.get(cid).cloned())
+                .collect()
         })
         .await
     }
 
-    /// Send a `0x01` Warm `CompactCborBundle` with a custom hydration callback (useful for testing
-    /// tampered or partial hydration payloads).
+    /// Send a `0x01` Warm `CompactCborBundle` with a custom blobs-only hydration callback
+    /// (useful for testing tampered or partial hydration payloads).
     pub async fn invoke_warm_with_hydrator<F>(
         &self,
         target: impl Into<EndpointAddr>,
@@ -339,12 +430,12 @@ impl DaemonNode {
         mut hydrate_fn: F,
     ) -> Result<InvokeOutcome, NodeError>
     where
-        F: FnMut(&[[u8; 32]]) -> BTreeMap<[u8; 32], Vec<u8>>,
+        F: FnMut(&[[u8; 32]]) -> Vec<Vec<u8>>,
     {
         let compact_bundle_bytes = compact.encode_compact_cbor()?;
         let frame = WireFrame::WarmBundle {
-            meta: meta.clone(),
-            compact_bundle_bytes: compact_bundle_bytes.clone(),
+            meta,
+            compact_bundle_bytes,
         };
 
         let conn = self
@@ -360,24 +451,20 @@ impl DaemonNode {
         let initial_wire_bytes = write_frame(&mut send, &frame).await?;
 
         let (reply, _) = read_frame(&mut recv).await?;
-        let (receipt, hydrated_cids) = match reply {
+        let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
             WireFrame::PolicyReceipt(r) => {
                 let _ = send.finish();
-                (r, Vec::new())
+                (r, Vec::new(), None)
             }
             WireFrame::NeedCidResponse(need) => {
                 let blobs = hydrate_fn(&need.missing_cids);
-                let retry_frame = WireFrame::HydrateAndRetry(HydrateAndRetry {
-                    blobs,
-                    meta,
-                    compact_bundle_bytes,
-                });
-                let _ = write_frame(&mut send, &retry_frame).await?;
+                let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
+                let hydrate_bytes = write_frame(&mut send, &hydrate_frame).await?;
                 let _ = send.finish();
 
                 let (final_reply, _) = read_frame(&mut recv).await?;
                 match final_reply {
-                    WireFrame::PolicyReceipt(r) => (r, need.missing_cids),
+                    WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
                     other => return Err(NodeError::UnexpectedFrame(other.tag())),
                 }
             }
@@ -401,6 +488,7 @@ impl DaemonNode {
         Ok(InvokeOutcome {
             receipt,
             initial_wire_bytes,
+            hydration_wire_bytes,
             hydrated_cids,
             connection_close,
         })

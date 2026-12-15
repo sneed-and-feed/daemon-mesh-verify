@@ -351,7 +351,7 @@ done
 (cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test loopback_e2e -- --nocapture)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test lan_mdns -- --nocapture)
-echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (6/6), and lan_mdns passed."
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (9/9), and lan_mdns passed."
 
 echo ""
 echo "ALL GATES (0-9) PASSED."

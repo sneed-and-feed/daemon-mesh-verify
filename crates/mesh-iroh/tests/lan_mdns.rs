@@ -183,8 +183,10 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         transport_hook: None,
         clock: Arc::new(VirtualClock::new(NOW_TS)),
         root_did_bytes: b"did:daemon-mesh:lan-root:1".to_vec(),
+        root_did: Some(ROOT_DID),
         gossip_bootstrap: vec![],
         policy_engine: None,
+        ranging_sensor: None,
     })
     .await
     .expect("spawn LAN mDNS responder");
@@ -198,8 +200,10 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         transport_hook: None,
         clock: Arc::new(VirtualClock::new(NOW_TS)),
         root_did_bytes: b"did:daemon-mesh:lan-root:1".to_vec(),
+        root_did: Some(ROOT_DID),
         gossip_bootstrap: vec![],
         policy_engine: None,
+        ranging_sensor: None,
     })
     .await
     .expect("spawn LAN mDNS presenter");

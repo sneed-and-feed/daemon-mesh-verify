@@ -1,10 +1,9 @@
-//! Bounded binary wire framing for `DAEMON_AUTH_ALPN` bidirectional QUIC streams.
+//! Bounded binary wire framing for `DAEMON_AUTH_ALPN` and `DAEMON_WITNESS_ALPN`
+//! bidirectional QUIC streams.
 //!
 //! Every frame on the wire uses a 3-byte header (`[tag: u8][payload_len: u16 BE]`)
 //! followed by `payload_len` bytes, strictly enforcing `MAX_FRAME_BYTES = 2048`
 //! BEFORE allocating payload buffers or decoding CBOR.
-
-use std::collections::BTreeMap;
 
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
@@ -32,8 +31,8 @@ pub const TAG_COLD_BUNDLE: u8 = 0x02;
 pub const TAG_NEED_CID_RESPONSE: u8 = 0x03;
 /// Leading 1-byte tag for a terminal `PolicyReceiptFrame` reply.
 pub const TAG_POLICY_RECEIPT: u8 = 0x04;
-/// Leading 1-byte tag for a 1-RTT `HydrateAndRetry` follow-up carrying missing blobs.
-pub const TAG_HYDRATE_AND_RETRY: u8 = 0x05;
+/// Leading 1-byte tag for a 1-RTT blobs-only `HydrateBlobs` follow-up carrying ONLY missing blobs.
+pub const TAG_HYDRATE_BLOBS: u8 = 0x05;
 
 const FLAG_TIER_MASK: u8 = 0b0000_0011;
 const FLAG_BIOMETRIC_RECENT: u8 = 0b0000_0100;
@@ -61,7 +60,7 @@ pub enum WireFrameError {
     StreamWrite(String),
 }
 
-/// Compact invocation metadata accompanying `0x01` Warm, `0x02` Cold, and `0x05` Hydrate frames.
+/// Compact invocation metadata accompanying `0x01` Warm and `0x02` Cold frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvokeMeta {
     pub request_id: u64,
@@ -74,7 +73,7 @@ pub struct InvokeMeta {
 }
 
 impl InvokeMeta {
-    /// Encode metadata into a compact deterministic byte prefix (6 B for typical small IDs).
+    /// Encode metadata into a compact deterministic byte prefix (3 B for typical small IDs).
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireFrameError> {
         let tier_bits: u8 = match self.tier {
             Tier::Low => 0,
@@ -216,22 +215,21 @@ impl PolicyReceiptFrame {
     }
 }
 
-/// 1-RTT cache hydration follow-up carrying requested CBOR blobs and the original warm bundle.
+/// Blobs-only 1-RTT cache hydration follow-up (`0x05`) carrying ONLY the missing raw CBOR blobs
+/// requested by `0x03 NeedCidResponse`.
+///
+/// The responder already holds the initial `0x01` warm `CompactCborBundle` and `InvokeMeta`
+/// in memory on the same bidirectional QUIC stream, eliminating both duplicate ~458 B wire
+/// transmission and mid-hydration bundle swapping by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HydrateAndRetry {
-    /// Missing raw CBOR blobs keyed by their 32-byte BLAKE3 digest.
-    pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
-    /// Original invocation metadata.
-    pub meta: InvokeMeta,
-    /// Original compact CBOR bundle bytes.
-    pub compact_bundle_bytes: Vec<u8>,
+pub struct HydrateBlobs {
+    /// Missing raw CBOR blobs verified against `blake3::hash(blob) == missing_cid`.
+    pub blobs: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct HydrateWire {
-    blobs: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)>,
-    meta_bytes: serde_bytes::ByteBuf,
-    compact_bundle_bytes: serde_bytes::ByteBuf,
+struct HydrateBlobsWire {
+    blobs: Vec<serde_bytes::ByteBuf>,
 }
 
 /// Tagged bidirectional QUIC stream frame for `DAEMON_AUTH_ALPN`.
@@ -251,8 +249,8 @@ pub enum WireFrame {
     NeedCidResponse(NeedCidResponse),
     /// `0x04`: Terminal `CedarPolicyReceipt` + canonical `DecisionKind` / `DenyReason`.
     PolicyReceipt(PolicyReceiptFrame),
-    /// `0x05`: Client 1-RTT hydration response + original warm bundle.
-    HydrateAndRetry(HydrateAndRetry),
+    /// `0x05`: Client blobs-only 1-RTT hydration response carrying ONLY requested CID blobs.
+    HydrateBlobs(HydrateBlobs),
 }
 
 impl WireFrame {
@@ -264,7 +262,7 @@ impl WireFrame {
             Self::ColdBundle { .. } => TAG_COLD_BUNDLE,
             Self::NeedCidResponse(_) => TAG_NEED_CID_RESPONSE,
             Self::PolicyReceipt(_) => TAG_POLICY_RECEIPT,
-            Self::HydrateAndRetry(_) => TAG_HYDRATE_AND_RETRY,
+            Self::HydrateBlobs(_) => TAG_HYDRATE_BLOBS,
         }
     }
 
@@ -296,65 +294,24 @@ impl WireFrame {
             Self::PolicyReceipt(receipt) => {
                 payload = to_dag_cbor(receipt)?;
             }
-            Self::HydrateAndRetry(hydrate) => {
-                let mut meta_bytes = Vec::new();
-                hydrate.meta.encode_into(&mut meta_bytes)?;
-                let blobs = hydrate
-                    .blobs
-                    .iter()
-                    .map(|(cid, raw)| {
-                        (
-                            serde_bytes::ByteBuf::from(cid.to_vec()),
-                            serde_bytes::ByteBuf::from(raw.clone()),
-                        )
-                    })
-                    .collect();
-                let wire = HydrateWire {
-                    blobs,
-                    meta_bytes: serde_bytes::ByteBuf::from(meta_bytes),
-                    compact_bundle_bytes: serde_bytes::ByteBuf::from(
-                        hydrate.compact_bundle_bytes.clone(),
-                    ),
+            Self::HydrateBlobs(hydrate) => {
+                let wire = HydrateBlobsWire {
+                    blobs: hydrate
+                        .blobs
+                        .iter()
+                        .map(|raw| serde_bytes::ByteBuf::from(raw.clone()))
+                        .collect(),
                 };
                 payload = to_dag_cbor(&wire)?;
             }
         }
 
-        let total_len = FRAME_HEADER_BYTES + payload.len();
-        if total_len > MAX_FRAME_BYTES {
-            return Err(WireFrameError::FrameTooLarge { size: total_len });
-        }
-
-        let payload_len_u16 = u16::try_from(payload.len())
-            .map_err(|_| WireFrameError::FrameTooLarge { size: total_len })?;
-
-        let mut frame = Vec::with_capacity(total_len);
-        frame.push(self.tag());
-        frame.extend_from_slice(&payload_len_u16.to_be_bytes());
-        frame.extend_from_slice(&payload);
-        Ok(frame)
+        encode_raw_tagged_frame(self.tag(), &payload)
     }
 
     /// Decode a complete wire frame, strictly enforcing `MAX_FRAME_BYTES` BEFORE any CBOR decode.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireFrameError> {
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(WireFrameError::FrameTooLarge { size: bytes.len() });
-        }
-        if bytes.len() < FRAME_HEADER_BYTES {
-            return Err(WireFrameError::FrameTooShort {
-                len: bytes.len(),
-                min: FRAME_HEADER_BYTES,
-            });
-        }
-        let tag = bytes[0];
-        let declared_len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
-        let payload = &bytes[FRAME_HEADER_BYTES..];
-        if payload.len() != declared_len {
-            return Err(WireFrameError::LengthMismatch {
-                declared: declared_len,
-                actual: payload.len(),
-            });
-        }
+        let (tag, payload) = split_raw_tagged_frame(bytes)?;
         Self::decode_payload(tag, payload)
     }
 
@@ -397,42 +354,66 @@ impl WireFrame {
                 let receipt: PolicyReceiptFrame = from_dag_cbor(payload)?;
                 Ok(Self::PolicyReceipt(receipt))
             }
-            TAG_HYDRATE_AND_RETRY => {
-                let wire: HydrateWire = from_dag_cbor(payload)?;
-                let (meta, trailing) = InvokeMeta::decode_prefix(&wire.meta_bytes)?;
-                if !trailing.is_empty() {
-                    return Err(WireFrameError::MalformedMeta(format!(
-                        "trailing {} bytes in HydrateAndRetry meta",
-                        trailing.len()
-                    )));
-                }
-                let mut blobs = BTreeMap::new();
-                for (cid_buf, raw_buf) in wire.blobs {
-                    let cid: [u8; 32] = cid_buf.as_slice().try_into().map_err(|_| {
-                        WireFrameError::MalformedMeta(format!(
-                            "expected 32-byte CID in HydrateAndRetry, got {}",
-                            cid_buf.len()
-                        ))
-                    })?;
-                    blobs.insert(cid, raw_buf.into_vec());
-                }
-                Ok(Self::HydrateAndRetry(HydrateAndRetry {
-                    blobs,
-                    meta,
-                    compact_bundle_bytes: wire.compact_bundle_bytes.into_vec(),
-                }))
+            TAG_HYDRATE_BLOBS => {
+                let wire: HydrateBlobsWire = from_dag_cbor(payload)?;
+                let blobs = wire
+                    .blobs
+                    .into_iter()
+                    .map(serde_bytes::ByteBuf::into_vec)
+                    .collect();
+                Ok(Self::HydrateBlobs(HydrateBlobs { blobs }))
             }
             other => Err(WireFrameError::UnknownTag(other)),
         }
     }
 }
 
-/// Write a bounded `WireFrame` to a QUIC `SendStream`, returning the exact byte count written.
-pub async fn write_frame(
+/// Encode a tagged payload into `[tag: u8][payload_len: u16 BE][payload]`, enforcing `MAX_FRAME_BYTES`.
+pub fn encode_raw_tagged_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, WireFrameError> {
+    let total_len = FRAME_HEADER_BYTES + payload.len();
+    if total_len > MAX_FRAME_BYTES {
+        return Err(WireFrameError::FrameTooLarge { size: total_len });
+    }
+    let payload_len_u16 = u16::try_from(payload.len())
+        .map_err(|_| WireFrameError::FrameTooLarge { size: total_len })?;
+
+    let mut frame = Vec::with_capacity(total_len);
+    frame.push(tag);
+    frame.extend_from_slice(&payload_len_u16.to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Validate frame bounds and split `[tag: u8][payload_len: u16 BE][payload]` before CBOR decode.
+pub fn split_raw_tagged_frame(bytes: &[u8]) -> Result<(u8, &[u8]), WireFrameError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(WireFrameError::FrameTooLarge { size: bytes.len() });
+    }
+    if bytes.len() < FRAME_HEADER_BYTES {
+        return Err(WireFrameError::FrameTooShort {
+            len: bytes.len(),
+            min: FRAME_HEADER_BYTES,
+        });
+    }
+    let tag = bytes[0];
+    let declared_len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
+    let payload = &bytes[FRAME_HEADER_BYTES..];
+    if payload.len() != declared_len {
+        return Err(WireFrameError::LengthMismatch {
+            declared: declared_len,
+            actual: payload.len(),
+        });
+    }
+    Ok((tag, payload))
+}
+
+/// Write a raw tagged frame bounded by `MAX_FRAME_BYTES` to a QUIC `SendStream`.
+pub async fn write_raw_tagged_frame(
     send: &mut SendStream,
-    frame: &WireFrame,
+    tag: u8,
+    payload: &[u8],
 ) -> Result<usize, WireFrameError> {
-    let encoded = frame.encode()?;
+    let encoded = encode_raw_tagged_frame(tag, payload)?;
     let len = encoded.len();
     send.write_all(&encoded)
         .await
@@ -440,9 +421,10 @@ pub async fn write_frame(
     Ok(len)
 }
 
-/// Read a single bounded `WireFrame` from a QUIC `RecvStream`, enforcing `MAX_FRAME_BYTES`
-/// BEFORE allocating the payload buffer or decoding CBOR.
-pub async fn read_frame(recv: &mut RecvStream) -> Result<(WireFrame, usize), WireFrameError> {
+/// Read a raw tagged frame from a QUIC `RecvStream`, enforcing `MAX_FRAME_BYTES` BEFORE allocation.
+pub async fn read_raw_tagged_frame(
+    recv: &mut RecvStream,
+) -> Result<(u8, Vec<u8>, usize), WireFrameError> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
     recv.read_exact(&mut header)
         .await
@@ -461,7 +443,26 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<(WireFrame, usize), Wir
             .await
             .map_err(|e| WireFrameError::StreamRead(e.to_string()))?;
     }
+    Ok((tag, payload, total_len))
+}
 
+/// Write a bounded `WireFrame` to a QUIC `SendStream`, returning the exact byte count written.
+pub async fn write_frame(
+    send: &mut SendStream,
+    frame: &WireFrame,
+) -> Result<usize, WireFrameError> {
+    let encoded = frame.encode()?;
+    let len = encoded.len();
+    send.write_all(&encoded)
+        .await
+        .map_err(|e| WireFrameError::StreamWrite(e.to_string()))?;
+    Ok(len)
+}
+
+/// Read a single bounded `WireFrame` from a QUIC `RecvStream`, enforcing `MAX_FRAME_BYTES`
+/// BEFORE allocating the payload buffer or decoding CBOR.
+pub async fn read_frame(recv: &mut RecvStream) -> Result<(WireFrame, usize), WireFrameError> {
+    let (tag, payload, total_len) = read_raw_tagged_frame(recv).await?;
     let frame = WireFrame::decode_payload(tag, &payload)?;
     Ok((frame, total_len))
 }
@@ -520,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn need_cid_and_meta_roundtrip() {
+    fn need_cid_and_hydrate_blobs_roundtrip() {
         let cid_a = [0xAA; 32];
         let cid_b = [0xBB; 32];
         let frame = WireFrame::NeedCidResponse(NeedCidResponse {
@@ -530,5 +531,13 @@ mod tests {
         assert!(encoded.len() <= MAX_FRAME_BYTES);
         let decoded = WireFrame::decode(&encoded).expect("decode");
         assert_eq!(frame, decoded);
+
+        let hydrate = WireFrame::HydrateBlobs(HydrateBlobs {
+            blobs: vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8, 9]],
+        });
+        let h_encoded = hydrate.encode().expect("encode hydrate");
+        assert!(h_encoded.len() <= MAX_FRAME_BYTES);
+        let h_decoded = WireFrame::decode(&h_encoded).expect("decode hydrate");
+        assert_eq!(hydrate, h_decoded);
     }
 }

@@ -351,6 +351,25 @@ impl CidCache {
         );
         Ok(())
     }
+
+    /// Deterministically evict every cached `CachedArtifact` blob that references `pubkey`
+    /// (either in `IssuerCard` or any `WitnessSet` entry), returning the number of evicted entries.
+    pub fn evict_referencing_pubkey(&mut self, pubkey: &[u8; 32]) -> usize {
+        let mut to_remove = Vec::new();
+        for (cid, blob) in &self.entries {
+            if let Ok(artifact) = from_dag_cbor::<CachedArtifact>(&blob.raw_cbor)
+                && let Ok(keys) = artifact.extract_keys()
+                && keys.values().any(|vk| vk.as_bytes() == pubkey)
+            {
+                to_remove.push(*cid);
+            }
+        }
+        let evicted = to_remove.len();
+        for cid in to_remove {
+            self.entries.remove(&cid);
+        }
+        evicted
+    }
 }
 
 #[cfg(test)]

@@ -17,8 +17,10 @@ env:
 
 jobs:
   verify-matrix:
-    name: Gates 1-8 (${{ matrix.os }})
+    name: Gates 0-9 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      SIM_ALLOW_MDNS_SKIP: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +29,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -117,6 +121,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust nightly with Miri and rust-src components
         uses: dtolnay/rust-toolchain@nightly

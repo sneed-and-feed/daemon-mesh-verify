@@ -1,0 +1,417 @@
+//! `mesh-iroh` — Live offline-first Iroh 1.7 + `iroh-gossip` + LAN mDNS transport shell
+//! wired directly to the unmodified `sim-core` cryptographic/kernel mirror and `sim-policy`
+//! Cedar 4.15 authorization engine.
+
+#![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod gossip;
+pub mod handler;
+pub mod transport;
+pub mod wire;
+pub mod witness;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use ed25519_dalek::VerifyingKey;
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::ConnectionError;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh_gossip::Gossip;
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use sim_core::{
+    CapabilityBundle, CompactCborBundle, DaemonKeypair, Did, KeyRegistry, NodeState,
+    SignedRevocation,
+};
+use sim_policy::PolicyEngine;
+use thiserror::Error;
+use tokio::time::timeout;
+
+use crate::cache::CidCache;
+use crate::gossip::{GossipError, GossipHandle, SignedFaultEvidence, revocation_topic_id};
+use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
+use crate::transport::{
+    TransportAdapterHook, TransportError, TransportMode, bind_offline_endpoint,
+};
+use crate::wire::{
+    DAEMON_AUTH_ALPN, HydrateAndRetry, InvokeMeta, PolicyReceiptFrame, WireFrame, WireFrameError,
+    read_frame, write_frame,
+};
+use crate::witness::Clock;
+
+/// Errors surfaced by `DaemonNode` lifecycle and client invocation helpers.
+#[derive(Debug, Error)]
+pub enum NodeError {
+    #[error("transport setup failed: {0}")]
+    Transport(#[from] TransportError),
+    #[error("policy engine initialization failed: {0}")]
+    Policy(#[from] sim_policy::PolicyError),
+    #[error("gossip initialization or broadcast failed: {0}")]
+    Gossip(#[from] GossipError),
+    #[error("wire framing error: {0}")]
+    Wire(#[from] WireFrameError),
+    #[error("DAG-CBOR encode error: {0}")]
+    Cbor(#[from] sim_core::WireError),
+    #[error("QUIC connect error: {0}")]
+    Connect(String),
+    #[error("QUIC stream open error: {0}")]
+    StreamOpen(String),
+    #[error("unexpected protocol frame from responder: tag 0x{0:02x}")]
+    UnexpectedFrame(u8),
+    #[error("router shutdown error: {0}")]
+    Shutdown(String),
+}
+
+/// Outcome returned by `DaemonNode::invoke_cold` / `DaemonNode::invoke_warm`.
+#[derive(Debug, Clone)]
+pub struct InvokeOutcome {
+    /// Terminal policy receipt returned by the responder.
+    pub receipt: PolicyReceiptFrame,
+    /// Exact serialized byte count of the initial `0x01` Warm or `0x02` Cold wire frame.
+    pub initial_wire_bytes: usize,
+    /// CIDs hydrated via 1-RTT `0x03 NeedCidResponse` -> `0x05 HydrateAndRetry` (empty on hit).
+    pub hydrated_cids: Vec<[u8; 32]>,
+    /// Optional QUIC `ConnectionError` observed if the responder closed the connection
+    /// (e.g. `ApplicationClosed` with code `403` and `b"channel-binding-mismatch"`).
+    pub connection_close: Option<ConnectionError>,
+}
+
+/// Configuration for spawning a live offline-first `DaemonNode`.
+#[derive(Debug)]
+pub struct DaemonNodeConfig {
+    pub did: Did,
+    pub secret_seed: [u8; 32],
+    pub initial_state: NodeState,
+    pub registry: KeyRegistry,
+    pub transport_mode: TransportMode,
+    pub transport_hook: Option<Arc<dyn TransportAdapterHook>>,
+    pub clock: Arc<dyn Clock>,
+    /// Root authority identity bytes used to derive the deterministic gossip `TopicId`.
+    pub root_did_bytes: Vec<u8>,
+    /// Initial peer `EndpointId`s to bootstrap gossip membership.
+    pub gossip_bootstrap: Vec<EndpointId>,
+    /// Optional pre-built `PolicyEngine` (defaults to `PolicyEngine::default_embedded()`).
+    pub policy_engine: Option<Arc<PolicyEngine>>,
+}
+
+/// High-level facade owning an offline Iroh 1.7 `Endpoint`, single shared `Router`
+/// (`DAEMON_AUTH_ALPN` + `iroh_gossip::ALPN`), CRDT `GossipHandle`, `CidCache`, and
+/// verified `sim-core` / `sim-policy` state.
+#[derive(Debug)]
+pub struct DaemonNode {
+    did: Did,
+    keypair: DaemonKeypair,
+    router: Router,
+    gossip: GossipHandle,
+    ctx: SharedDaemonContext,
+    memory_lookup: Option<MemoryLookup>,
+    mdns: Option<MdnsAddressLookup>,
+    mdns_error: Option<String>,
+}
+
+impl DaemonNode {
+    /// Bind an offline Iroh endpoint, spawn `Gossip` + `DaemonAuthHandler` on one `Router`,
+    /// and start the background CRDT gossip verification worker.
+    pub async fn spawn(config: DaemonNodeConfig) -> Result<Self, NodeError> {
+        let keypair = DaemonKeypair::from_seed(config.did, config.secret_seed);
+        let iroh_secret = SecretKey::from_bytes(&config.secret_seed);
+        debug_assert_eq!(iroh_secret.public().as_bytes(), &keypair.public_key_bytes());
+
+        let policy_engine = match config.policy_engine {
+            Some(pe) => pe,
+            None => Arc::new(PolicyEngine::default_embedded()?),
+        };
+
+        let bound =
+            bind_offline_endpoint(iroh_secret, config.transport_mode, config.transport_hook)
+                .await?;
+
+        let ctx = SharedDaemonContext {
+            state: Arc::new(RwLock::new(config.initial_state)),
+            registry: Arc::new(RwLock::new(config.registry)),
+            cache: Arc::new(RwLock::new(CidCache::new())),
+            policy_engine,
+            clock: config.clock,
+            permitted_epochs: Arc::new(RwLock::new(BTreeSet::new())),
+        };
+
+        let gossip_proto = Gossip::builder().spawn(bound.endpoint.clone());
+        let auth_handler = DaemonAuthHandler::new(ctx.clone());
+
+        let router = Router::builder(bound.endpoint.clone())
+            .accept(DAEMON_AUTH_ALPN, auth_handler)
+            .accept(iroh_gossip::ALPN, gossip_proto.clone())
+            .spawn();
+
+        let topic_id = revocation_topic_id(&config.root_did_bytes);
+        let gossip = GossipHandle::subscribe_and_spawn(
+            gossip_proto,
+            topic_id,
+            config.gossip_bootstrap,
+            Arc::clone(&ctx.state),
+            Arc::clone(&ctx.registry),
+        )
+        .await?;
+
+        Ok(Self {
+            did: config.did,
+            keypair,
+            router,
+            gossip,
+            ctx,
+            memory_lookup: bound.memory_lookup,
+            mdns: bound.mdns,
+            mdns_error: bound.mdns_error,
+        })
+    }
+
+    #[must_use]
+    pub const fn did(&self) -> Did {
+        self.did
+    }
+
+    #[must_use]
+    pub const fn keypair(&self) -> &DaemonKeypair {
+        &self.keypair
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        self.router.endpoint()
+    }
+
+    #[must_use]
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.router.endpoint().id()
+    }
+
+    #[must_use]
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.router.endpoint().addr()
+    }
+
+    #[must_use]
+    pub const fn memory_lookup(&self) -> Option<&MemoryLookup> {
+        self.memory_lookup.as_ref()
+    }
+
+    #[must_use]
+    pub const fn mdns(&self) -> Option<&MdnsAddressLookup> {
+        self.mdns.as_ref()
+    }
+
+    #[must_use]
+    pub fn mdns_error(&self) -> Option<&str> {
+        self.mdns_error.as_deref()
+    }
+
+    #[must_use]
+    pub const fn gossip(&self) -> &GossipHandle {
+        &self.gossip
+    }
+
+    /// Register a peer's `EndpointAddr` in this node's loopback `MemoryLookup` (no-op in LAN mDNS mode).
+    pub fn register_peer_addr(&self, addr: EndpointAddr) {
+        if let Some(lookup) = &self.memory_lookup {
+            lookup.add_endpoint_info(addr);
+        }
+    }
+
+    /// Register an Ed25519 verifying key in this node's `KeyRegistry`.
+    pub fn register_key(&self, did: Did, key: VerifyingKey) {
+        if let Ok(mut reg) = self.ctx.registry.write() {
+            reg.register(did, key);
+        }
+    }
+
+    /// Return the number of verified entries currently cached in `CidCache`.
+    #[must_use]
+    pub fn cid_cache_len(&self) -> usize {
+        self.ctx.cid_cache_len()
+    }
+
+    /// Return a cloned snapshot of the current `NodeState`.
+    #[must_use]
+    pub fn state_snapshot(&self) -> NodeState {
+        self.ctx.state_snapshot()
+    }
+
+    /// Broadcast a signed revocation notice via `iroh-gossip`.
+    pub async fn broadcast_revocation(
+        &self,
+        revocation: SignedRevocation,
+    ) -> Result<(), NodeError> {
+        self.gossip.broadcast_revocation(revocation).await?;
+        Ok(())
+    }
+
+    /// Broadcast signed equivocation `FaultEvidence` via `iroh-gossip`.
+    pub async fn broadcast_fault_evidence(
+        &self,
+        evidence: SignedFaultEvidence,
+    ) -> Result<(), NodeError> {
+        self.gossip.broadcast_fault_evidence(evidence).await?;
+        Ok(())
+    }
+
+    /// Send a `0x02` Cold self-contained `CapabilityBundle` (~944 B) to `target`.
+    pub async fn invoke_cold(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        bundle: &CapabilityBundle,
+    ) -> Result<InvokeOutcome, NodeError> {
+        let bundle_bytes = bundle.encode_dag_cbor()?;
+        let frame = WireFrame::ColdBundle { meta, bundle_bytes };
+
+        let conn = self
+            .endpoint()
+            .connect(target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+
+        let initial_wire_bytes = write_frame(&mut send, &frame).await?;
+        let _ = send.finish();
+
+        let (reply, _) = read_frame(&mut recv).await?;
+        let receipt = match reply {
+            WireFrame::PolicyReceipt(r) => r,
+            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+        };
+
+        let connection_close = if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            conn.close(0u32.into(), b"done");
+            None
+        };
+
+        Ok(InvokeOutcome {
+            receipt,
+            initial_wire_bytes,
+            hydrated_cids: Vec::new(),
+            connection_close,
+        })
+    }
+
+    /// Send a `0x01` Warm `CompactCborBundle` (~452 B) to `target`, automatically completing
+    /// 1-RTT `0x03 NeedCidResponse` -> `0x05 HydrateAndRetry` on the same bi-stream if needed.
+    pub async fn invoke_warm(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        compact: &CompactCborBundle,
+        local_blobs: &BTreeMap<[u8; 32], Vec<u8>>,
+    ) -> Result<InvokeOutcome, NodeError> {
+        self.invoke_warm_with_hydrator(target, meta, compact, |missing| {
+            let mut out = BTreeMap::new();
+            for cid in missing {
+                if let Some(raw) = local_blobs.get(cid) {
+                    out.insert(*cid, raw.clone());
+                }
+            }
+            out
+        })
+        .await
+    }
+
+    /// Send a `0x01` Warm `CompactCborBundle` with a custom hydration callback (useful for testing
+    /// tampered or partial hydration payloads).
+    pub async fn invoke_warm_with_hydrator<F>(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        compact: &CompactCborBundle,
+        mut hydrate_fn: F,
+    ) -> Result<InvokeOutcome, NodeError>
+    where
+        F: FnMut(&[[u8; 32]]) -> BTreeMap<[u8; 32], Vec<u8>>,
+    {
+        let compact_bundle_bytes = compact.encode_compact_cbor()?;
+        let frame = WireFrame::WarmBundle {
+            meta: meta.clone(),
+            compact_bundle_bytes: compact_bundle_bytes.clone(),
+        };
+
+        let conn = self
+            .endpoint()
+            .connect(target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+
+        let initial_wire_bytes = write_frame(&mut send, &frame).await?;
+
+        let (reply, _) = read_frame(&mut recv).await?;
+        let (receipt, hydrated_cids) = match reply {
+            WireFrame::PolicyReceipt(r) => {
+                let _ = send.finish();
+                (r, Vec::new())
+            }
+            WireFrame::NeedCidResponse(need) => {
+                let blobs = hydrate_fn(&need.missing_cids);
+                let retry_frame = WireFrame::HydrateAndRetry(HydrateAndRetry {
+                    blobs,
+                    meta,
+                    compact_bundle_bytes,
+                });
+                let _ = write_frame(&mut send, &retry_frame).await?;
+                let _ = send.finish();
+
+                let (final_reply, _) = read_frame(&mut recv).await?;
+                match final_reply {
+                    WireFrame::PolicyReceipt(r) => (r, need.missing_cids),
+                    other => return Err(NodeError::UnexpectedFrame(other.tag())),
+                }
+            }
+            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+        };
+
+        let connection_close = if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            conn.close(0u32.into(), b"done");
+            None
+        };
+
+        Ok(InvokeOutcome {
+            receipt,
+            initial_wire_bytes,
+            hydrated_cids,
+            connection_close,
+        })
+    }
+
+    /// Gracefully shut down the gossip worker and await `router.shutdown().await`.
+    pub async fn shutdown(self) -> Result<(), NodeError> {
+        self.gossip.abort_worker();
+        self.router
+            .shutdown()
+            .await
+            .map_err(|e| NodeError::Shutdown(format!("{e:#}")))
+    }
+}

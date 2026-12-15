@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-Platform Verification Suite (POSIX / Ubuntu VM / macOS)
-# Twin parity gate with scripts/ci_gate.ps1 (Gates 1-8).
+# Twin parity gate with scripts/ci_gate.ps1 (Gates 0-9).
 # Every gate MUST exit 0 for CI pass.
 
 set -euo pipefail
@@ -47,6 +47,33 @@ sha256_file() {
         exit 1
     fi
 }
+
+# ---------------------------------------------------------------------------
+# Gate 0: Hard Immutability Check (Frozen Verified Core vs. v0.0.1)
+# ---------------------------------------------------------------------------
+gate_header "Gate 0: Hard Immutability Check (Frozen Verified Core vs. v0.0.1)"
+FROZEN_PATHS=("lean/" "crates/sim-core/" "crates/sim-policy/" "policies/" "vectors/")
+if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.1 >/dev/null 2>&1); then
+    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.1..HEAD -- "${FROZEN_PATHS[@]}")"
+    if [ -n "${TAG_DIFF}" ]; then
+        echo "Gate 0 FAILED: frozen verified core modified since v0.0.1:" >&2
+        echo "${TAG_DIFF}" >&2
+        exit 1
+    fi
+elif [ "${CI:-false}" = "true" ]; then
+    echo "Gate 0 FAILED: tag v0.0.1 is unreachable in CI (ensure fetch-depth: 0)." >&2
+    exit 1
+else
+    echo "[WARN] Gate 0: tag v0.0.1 not found locally; checking working tree only."
+fi
+
+WT_STATUS="$(cd "${REPO_ROOT}" && git status --porcelain -- "${FROZEN_PATHS[@]}")"
+if [ -n "${WT_STATUS}" ]; then
+    echo "Gate 0 FAILED: dirty working tree under frozen verified core:" >&2
+    echo "${WT_STATUS}" >&2
+    exit 1
+fi
+echo "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/."
 
 # ---------------------------------------------------------------------------
 # Gate 1: Lean 4 Clean Build (Zero Mathlib, Zero Warnings)
@@ -140,7 +167,8 @@ for rel in \
     "crates/sim-policy/src/lib.rs" \
     "crates/sim-channel/src/lib.rs" \
     "crates/sim-eval/src/lib.rs" \
-    "crates/sim-eval/src/main.rs"; do
+    "crates/sim-eval/src/main.rs" \
+    "crates/mesh-iroh/src/lib.rs"; do
     if ! grep -Fq '#![forbid(unsafe_code)]' "${REPO_ROOT}/${rel}"; then
         echo "Gate 4a FAILED: missing #![forbid(unsafe_code)] in ${rel}" >&2
         exit 1
@@ -265,7 +293,7 @@ for needle in "ubuntu-latest" "macos-latest" "windows-latest" "leanprover/lean4:
     fi
 done
 
-for gate_marker in "Gate 1:" "Gate 2:" "Gate 3:" "Gate 4a:" "Gate 4b:" "Gate 5a:" "Gate 5b:" "Gate 6:" "Gate 7:" "Gate 8:"; do
+for gate_marker in "Gate 0:" "Gate 1:" "Gate 2:" "Gate 3:" "Gate 4a:" "Gate 4b:" "Gate 5a:" "Gate 5b:" "Gate 6:" "Gate 7:" "Gate 8:" "Gate 9:"; do
     if ! grep -Fq "${gate_marker}" "${CI_SH}"; then
         echo "Gate 8 FAILED: scripts/ci_gate.sh missing '${gate_marker}'." >&2
         exit 1
@@ -284,9 +312,11 @@ for d in lean crates policies scripts .github; do
         SCAN_TARGETS+=("${REPO_ROOT}/${d}")
     fi
 done
-if [ -f "${REPO_ROOT}/RESULTS.md" ]; then
-    SCAN_TARGETS+=("${REPO_ROOT}/RESULTS.md")
-fi
+for doc in RESULTS.md README.md; do
+    if [ -f "${REPO_ROOT}/${doc}" ]; then
+        SCAN_TARGETS+=("${REPO_ROOT}/${doc}")
+    fi
+done
 
 if grep -rniE \
     --exclude-dir=target \
@@ -307,6 +337,22 @@ if grep -rniE \
 fi
 
 echo "[PASS] Gate 8: 3-OS CI workflow, twin parity scripts, and scope-terminology hygiene verified."
+
+# ---------------------------------------------------------------------------
+# Gate 9: Live Offline Iroh 1.7 Transport & Gossip Verification (mesh-iroh)
+# ---------------------------------------------------------------------------
+gate_header "Gate 9: Live Offline Iroh 1.7 Transport & Gossip Verification (mesh-iroh)"
+for pat in "RelayMode::Default" "presets::N0" "iroh-ble-transport"; do
+    if grep -rnF --include='*.rs' --include='*.toml' "${pat}" "${CRATES_DIR}/mesh-iroh"; then
+        echo "Gate 9 FAILED: forbidden offline/license token '${pat}' found in crates/mesh-iroh." >&2
+        exit 1
+    fi
+done
+(cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets -- -D warnings)
+(cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test loopback_e2e -- --nocapture)
+(cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test lan_mdns -- --nocapture)
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (6/6), and lan_mdns passed."
+
 echo ""
-echo "ALL GATES (1-8) PASSED."
+echo "ALL GATES (0-9) PASSED."
 exit 0

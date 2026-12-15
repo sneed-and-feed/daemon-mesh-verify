@@ -138,12 +138,13 @@ daemon-mesh-verify/
 │   │   └── ExportVectors.lean       # Deterministic 523-vector golden JSON generator
 │   └── scripts/audit_axioms.lean    # Automated theorem signature lock & axiom allowlist verifier
 ├── crates/
-│   ├── Cargo.toml                   # Rust 2024 workspace (cedar-policy 4.15.0, symcc 0.9.1)
+│   ├── Cargo.toml                   # Rust 2024 workspace (cedar-policy 4.15.0, symcc 0.9.1, iroh 1.7.0)
 │   ├── clippy.toml                  # Workspace-wide HashMap/HashSet ban for deterministic order
 │   ├── sim-core/                    # 1:1 Lean mirror, Ed25519/BLAKE3, Compact/DAG-CBOR, A2A, proptest
 │   ├── sim-policy/                  # Cedar 4.15 evaluator, 6,144-case truth table, feature-gated symcc
 │   ├── sim-channel/                 # Virtual-clock heap, 3D mobility, UWB ranging, CRDT gossip
-│   └── sim-eval/                    # 5 stacks, 6 fault scenarios, JSONL traces, Criterion, SVG plots
+│   ├── sim-eval/                    # 5 stacks, 6 fault scenarios, JSONL traces, Criterion, SVG plots
+│   └── mesh-iroh/                   # Live offline-first Iroh 1.7 + iroh-gossip + LAN mDNS transport shell
 ├── policies/
 │   ├── daemon.cedarschema           # Cedar 4.15 typed entity & action schema
 │   └── daemon.cedar                 # Explicit permit/forbid rules with quorum & equivocation guards
@@ -152,8 +153,8 @@ daemon-mesh-verify/
 │   └── lean_golden_vectors.json     # 523 deterministic Lean-exported golden vectors
 ├── results/                         # 10-seed CSV telemetry, JSONL traces, and deterministic SVGs
 └── scripts/
-    ├── ci_gate.ps1                  # Native Windows PowerShell 5.1 verification gate (Gates 1-8)
-    └── ci_gate.sh                   # POSIX / Ubuntu / macOS verification gate (Gates 1-8)
+    ├── ci_gate.ps1                  # Native Windows PowerShell 5.1 verification gate (Gates 0-9)
+    └── ci_gate.sh                   # POSIX / Ubuntu / macOS verification gate (Gates 0-9)
 ```
 
 ---
@@ -166,7 +167,7 @@ daemon-mesh-verify/
 - **Optional (Gate 4b):** Rust `nightly` with `miri` and `rust-src` components.
 - **Optional (Gate 5b):** [`cvc5 1.3.1`](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.3.1) on `PATH` (or via `$CVC5`) for live SMT verification via `cedar-policy-symcc`.
 
-### 1. Run the Full Verification Suite (Gates 1–8)
+### 1. Run the Full Verification Suite (Gates 0–9)
 
 **Windows (PowerShell 5.1+):**
 ```powershell
@@ -182,7 +183,32 @@ bash scripts/ci_gate.sh
 bash scripts/ci_gate.sh --skip-bench
 ```
 
-Both scripts execute identical Gates 1–8: Lean 4 zero-warning build (`Gate 1`), forbidden-token scan and `audit_axioms.lean` (`Gate 2`), deterministic 523-vector export parity (`Gate 3`), `#![forbid(unsafe_code)]` + `clippy.toml` (`HashMap`/`HashSet` ban) + `fmt` + `clippy -D warnings` + workspace/proptest/truth-table tests (`Gate 4a`), auto-detected Miri strict isolation with `-Zmiri-many-seeds=0..16` (`Gate 4b`), 523/523 Lean ↔ `sim-core` ↔ Cedar differential test + 9-case real Ed25519/BLAKE3 crypto binding bridge (`Gate 5a`), `cedar-policy-symcc` compilation & auto-detected `cvc5` SMT proofs (`Gate 5b`), dual-run byte-identical replay (`Gate 6`), Criterion smoke benches (`Gate 7`), and cross-platform CI parity & scope-hygiene checks (`Gate 8`).
+Both scripts execute identical Gates 0–9: frozen verified-core immutability check against `v0.0.1` (`Gate 0`), Lean 4 zero-warning build (`Gate 1`), forbidden-token scan and `audit_axioms.lean` (`Gate 2`), deterministic 523-vector export parity (`Gate 3`), `#![forbid(unsafe_code)]` + `clippy.toml` (`HashMap`/`HashSet` ban) + `fmt` + `clippy -D warnings` + workspace/proptest/truth-table tests (`Gate 4a`), auto-detected Miri strict isolation with `-Zmiri-many-seeds=0..16` (`Gate 4b`), 523/523 Lean ↔ `sim-core` ↔ Cedar differential test + 9-case real Ed25519/BLAKE3 crypto binding bridge (`Gate 5a`), `cedar-policy-symcc` compilation & auto-detected `cvc5` SMT proofs (`Gate 5b`), dual-run byte-identical replay (`Gate 6`), Criterion smoke benches (`Gate 7`), cross-platform CI parity & scope-hygiene checks (`Gate 8`), and live offline Iroh 1.7 + `iroh-gossip` + LAN mDNS transport verification (`Gate 9`).
+
+---
+
+## Live Offline-First Transport Shell (`crates/mesh-iroh`)
+
+`crates/mesh-iroh` wraps the frozen, unmodified `sim-core` kernel and `sim-policy` Cedar 4.15 engine in a live, `#![forbid(unsafe_code)]`, strictly offline-first **Iroh 1.7** + **`iroh-gossip 0.101`** + **LAN mDNS (`iroh-mdns-address-lookup 0.6.1`)** QUIC transport shell:
+
+- **Zero cloud relays & zero cloud DNS/Pkarr:** Every endpoint binds via `Endpoint::builder(presets::Minimal)` + `RelayMode::Disabled` + `AddrFilter::ip_only()`, with a clean `TransportAdapterHook` for future short-range link adapters (BLE 5.4 DLE / Wi-Fi Aware) using exclusively permissive dependencies.
+- **Cryptographic channel binding:** Node `iroh::SecretKey` derives directly from the presenter's 32-byte Ed25519 signing seed; `DaemonAuthHandler` enforces `presenter_pubkey == conn.remote_id().as_bytes()`, failing closed with a rejection receipt and QUIC close `403` (`channel-binding-mismatch`).
+- **Bounded binary framing (`DAEMON_AUTH_ALPN = b"/sneed-daemon/auth-cbor/1"`, `MAX_FRAME_BYTES = 2048`):**
+  - `0x01` Warm `CompactCborBundle` (**458 B** on wire, 452 B payload; `<= 480 B` target)
+  - `0x02` Cold self-contained `CapabilityBundle` (**950 B** on wire, 944 B payload; `<= 1,000 B` target)
+  - `0x03` `NeedCidResponse` + `0x05` `HydrateAndRetry` for 1-RTT cache-miss recovery on the same bidirectional QUIC stream
+  - `0x04` `PolicyReceiptFrame` carrying `CedarPolicyReceipt`, `DecisionKind`, and canonical `DenyReason`
+- **Zero-poisoning `CidCache` (`BTreeMap`, `MAX_CACHE_ENTRIES = 256`):** Incoming hydration blobs must match `blake3::hash(raw_blob) == requested_cid` prior to CBOR decode and are committed strictly after `sim-core` verification AND Cedar `Permit`.
+- **Signed CRDT gossip (`iroh-gossip`):** Deterministic root-derived `TopicId` (`blake3(b"daemon-mesh-revocations/v1" || root_did_bytes)`) propagating Ed25519-signed `RevocationNotice` and `FaultEvidenceNotice` deltas directly into `sim-core::merge_revocations` / `merge_equivocators`.
+
+```bash
+cd crates
+# Loopback E2E suite (6 tests: cold/warm cache, 1-RTT hydration, tamper guard, channel binding, gossip revocation & equivocation)
+cargo test -p mesh-iroh --test loopback_e2e -- --nocapture
+
+# Live LAN mDNS zero-IP discovery test (passes ONLY 32-byte EndpointId; set SIM_REQUIRE_MDNS=1 on LAN hosts)
+SIM_REQUIRE_MDNS=1 cargo test -p mesh-iroh --test lan_mdns -- --nocapture
+```
 
 ### 2. Miri Strict-Isolation + Multi-Seed Determinism Check
 
@@ -249,7 +275,7 @@ lake exe export_vectors ../vectors/lean_golden_vectors.json
 
 ## Scope Discipline
 
-All specifications, proofs, simulator models, policies, and telemetry strictly use distributed-systems, formal-verification, and stochastic-channel-reliability abstractions (`ByzantineFault`, `Equivocation`, `StochasticChannelError`, `RevocationConvergence`, `PartitionSchedule`, `CausalAnchoring`). No hardware radio drivers or live network tooling are included.
+All specifications, proofs, simulator models, policies, transport tests, and telemetry strictly use distributed-systems, formal-verification, and stochastic-channel-reliability abstractions (`ByzantineFault`, `Equivocation`, `StochasticChannelError`, `RevocationConvergence`, `PartitionSchedule`, `CausalAnchoring`). No hardware radio drivers or external relay infrastructure are included.
 
 ---
 

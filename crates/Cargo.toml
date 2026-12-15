@@ -4,6 +4,7 @@ members = [
     "sim-policy",
     "sim-channel",
     "sim-eval",
+    "mesh-iroh",
 ]
 resolver = "2"
 

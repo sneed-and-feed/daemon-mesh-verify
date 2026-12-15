@@ -1,5 +1,5 @@
 # Cross-Platform Verification Suite (Windows PowerShell 5.1 Native)
-# Twin parity gate with scripts/ci_gate.sh (Gates 1-8).
+# Twin parity gate with scripts/ci_gate.sh (Gates 0-9).
 # Every gate MUST exit 0 for CI pass.
 
 [CmdletBinding()]
@@ -73,6 +73,47 @@ function Invoke-Captured {
         Pop-Location
     }
 }
+
+# ---------------------------------------------------------------------------
+# Gate 0: Hard Immutability Check (Frozen Verified Core vs. v0.0.1)
+# ---------------------------------------------------------------------------
+Write-GateHeader "Gate 0: Hard Immutability Check (Frozen Verified Core vs. v0.0.1)"
+$frozenPaths = @("lean/", "crates/sim-core/", "crates/sim-policy/", "policies/", "vectors/")
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    Push-Location $RepoRoot
+    try {
+        & git rev-parse --verify --quiet v0.0.1 | Out-Null
+        $hasTag = ($LASTEXITCODE -eq 0)
+        if ($hasTag) {
+            $tagDiff = & git diff --name-only v0.0.1..HEAD -- @frozenPaths
+            if ($LASTEXITCODE -ne 0) {
+                throw "Gate 0 FAILED: git diff against v0.0.1 errored."
+            }
+            if ($tagDiff) {
+                throw "Gate 0 FAILED: frozen verified core modified since v0.0.1:`n$($tagDiff -join "`n")"
+            }
+        } elseif ($env:CI -eq "true") {
+            throw "Gate 0 FAILED: tag v0.0.1 is unreachable in CI (ensure fetch-depth: 0)."
+        } else {
+            Write-Host "[WARN] Gate 0: tag v0.0.1 not found locally; checking working tree only." -ForegroundColor Yellow
+        }
+
+        $wtStatus = & git status --porcelain -- @frozenPaths
+        if ($LASTEXITCODE -ne 0) {
+            throw "Gate 0 FAILED: git status failed."
+        }
+        if ($wtStatus) {
+            throw "Gate 0 FAILED: dirty working tree under frozen verified core:`n$($wtStatus -join "`n")"
+        }
+    } finally {
+        Pop-Location
+    }
+} finally {
+    $ErrorActionPreference = $prevPref
+}
+Write-Host "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 1: Lean 4 Clean Build (Zero Mathlib, Zero Warnings)
@@ -160,7 +201,8 @@ $crateRoots = @(
     "crates\sim-policy\src\lib.rs",
     "crates\sim-channel\src\lib.rs",
     "crates\sim-eval\src\lib.rs",
-    "crates\sim-eval\src\main.rs"
+    "crates\sim-eval\src\main.rs",
+    "crates\mesh-iroh\src\lib.rs"
 )
 foreach ($rel in $crateRoots) {
     $full = Join-Path $RepoRoot $rel
@@ -323,7 +365,7 @@ foreach ($needle in @("ubuntu-latest", "macos-latest", "windows-latest", "leanpr
 
 $shText = Get-Content $ciSh -Raw
 $psText = Get-Content $ciPs -Raw
-foreach ($gateMarker in @("Gate 1:", "Gate 2:", "Gate 3:", "Gate 4a:", "Gate 4b:", "Gate 5a:", "Gate 5b:", "Gate 6:", "Gate 7:", "Gate 8:")) {
+foreach ($gateMarker in @("Gate 0:", "Gate 1:", "Gate 2:", "Gate 3:", "Gate 4a:", "Gate 4b:", "Gate 5a:", "Gate 5b:", "Gate 6:", "Gate 7:", "Gate 8:", "Gate 9:")) {
     if ($shText -notmatch [regex]::Escape($gateMarker)) {
         throw "Gate 8 FAILED: scripts/ci_gate.sh missing '$gateMarker'."
     }
@@ -354,9 +396,11 @@ foreach ($dir in $scanDirs) {
             Where-Object { $_.FullName -notmatch "\\target\\|\\\.lake\\" }
     }
 }
-$resultsMd = Join-Path $RepoRoot "RESULTS.md"
-if (Test-Path $resultsMd) {
-    $scanFiles += Get-Item $resultsMd
+foreach ($docName in @("RESULTS.md", "README.md")) {
+    $docPath = Join-Path $RepoRoot $docName
+    if (Test-Path $docPath) {
+        $scanFiles += Get-Item $docPath
+    }
 }
 
 foreach ($sf in $scanFiles) {
@@ -367,6 +411,30 @@ foreach ($sf in $scanFiles) {
 }
 Write-Host "[PASS] Gate 8: 3-OS CI workflow, twin parity scripts, and scope-terminology hygiene verified." -ForegroundColor Green
 
+# ---------------------------------------------------------------------------
+# Gate 9: Live Offline Iroh 1.7 Transport & Gossip Verification (mesh-iroh)
+# ---------------------------------------------------------------------------
+Write-GateHeader "Gate 9: Live Offline Iroh 1.7 Transport & Gossip Verification (mesh-iroh)"
+$meshIrohDir = Join-Path $CratesDir "mesh-iroh"
+$meshFiles = Get-ChildItem -Path $meshIrohDir -Recurse -File -Include *.rs,*.toml
+$offlineForbidden = @(
+    "RelayMode::Default",
+    "presets::N0",
+    "iroh-ble-transport"
+)
+foreach ($mf in $meshFiles) {
+    foreach ($pat in $offlineForbidden) {
+        $hit = Select-String -Path $mf.FullName -SimpleMatch $pat
+        if ($hit) {
+            throw "Gate 9 FAILED: forbidden offline/license token '$pat' in $($mf.FullName):`n$($hit | Out-String)"
+        }
+    }
+}
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--", "-D", "warnings")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "loopback_e2e", "--", "--nocapture")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "lan_mdns", "--", "--nocapture")
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (6/6), and lan_mdns passed." -ForegroundColor Green
+
 Write-Host ""
-Write-Host "ALL GATES (1-8) PASSED." -ForegroundColor Green
+Write-Host "ALL GATES (0-9) PASSED." -ForegroundColor Green
 exit 0

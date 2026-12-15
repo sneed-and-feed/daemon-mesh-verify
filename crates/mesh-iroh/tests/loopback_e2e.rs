@@ -464,6 +464,85 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             "Cedar Deny MUST NOT populate CidCache"
         );
 
+        // 3) Unregistered peer attempting self-asserted IssuerCard hydration for an unknown DID
+        //    on Tier::Low MUST be rejected and MUST NOT poison CidCache.
+        let rogue_did: Did = 9999;
+        let rogue_seed = deterministic_seed(rogue_did, 33);
+        let kp_rogue = DaemonKeypair::from_seed(rogue_did, rogue_seed);
+        let mut rogue_reg = KeyRegistry::new();
+        rogue_reg.register_keypair(&kp_rogue);
+
+        let rogue_del = SignedDelegation::sign(
+            &kp_rogue,
+            DelegationBody {
+                issuer: rogue_did,
+                audience: rogue_did,
+                scope: vec![ScopeEntry {
+                    action: 1,
+                    resource_mask: 0x01,
+                }],
+                not_before: NOW_TS - 10,
+                expiry: NOW_TS + 600,
+                parent_cid: None,
+            },
+        )
+        .expect("sign rogue delegation");
+        let rogue_bundle = CapabilityBundle {
+            chain: vec![rogue_del],
+            witnesses: vec![],
+            history_merkle_root: None,
+        };
+        let rogue_warm =
+            build_warm_cache_artifacts(&rogue_bundle, &rogue_reg).expect("rogue warm artifacts");
+        let rogue_compact = CompactCborBundle::from_capability_bundle(
+            &rogue_bundle,
+            rogue_warm.issuer_card_cid,
+            rogue_warm.witness_set_cid,
+        );
+        let rogue_node = DaemonNode::spawn(DaemonNodeConfig {
+            did: rogue_did,
+            secret_seed: rogue_seed,
+            initial_state: fx.base_state.clone(),
+            registry: rogue_reg,
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+        })
+        .await
+        .expect("spawn rogue node");
+
+        let rogue_meta = InvokeMeta {
+            request_id: 22,
+            target_resource_id: 1,
+            tier: Tier::Low,
+            biometric_recent: false,
+            policy_forbid_flag: false,
+            required_scope: None,
+        };
+        let rogue_out = rogue_node
+            .invoke_warm(
+                responder.endpoint_id(),
+                rogue_meta,
+                &rogue_compact,
+                &rogue_warm.blobs,
+            )
+            .await
+            .expect("rogue invoke");
+        assert_eq!(rogue_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            rogue_out.receipt.deny_reason,
+            Some(DenyReason::InvalidSignature)
+        );
+        assert_eq!(
+            responder.cid_cache_len(),
+            0,
+            "unauthenticated DID self-hydration MUST NOT poison CidCache"
+        );
+        rogue_node.shutdown().await.expect("shutdown rogue");
+
         presenter.shutdown().await.expect("shutdown presenter");
         responder.shutdown().await.expect("shutdown responder");
     })

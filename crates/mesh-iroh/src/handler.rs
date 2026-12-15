@@ -163,7 +163,7 @@ impl DaemonAuthHandler {
             );
         };
         let invoker = leaf.body.audience;
-        let presenter_key_matches = effective_registry
+        let presenter_key_matches = base_registry
             .get(invoker)
             .is_some_and(|vk| vk.as_bytes() == remote_id.as_bytes());
         if !presenter_key_matches {
@@ -443,6 +443,23 @@ impl ProtocolHandler for DaemonAuthHandler {
                                     now,
                                     DenyReason::InvalidSignature,
                                     reason_msg,
+                                );
+                                let _ = write_frame(&mut send, &WireFrame::PolicyReceipt(receipt))
+                                    .await;
+                                let _ = send.finish();
+                                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                                return Ok(());
+                            }
+
+                            if hydrate.compact_bundle_bytes != compact_bundle_bytes
+                                || hydrate.meta != active_meta
+                            {
+                                // Fail closed on mid-hydration bundle or metadata swap with ZERO cache writes!
+                                let receipt = Self::deny_receipt(
+                                    active_meta.request_id,
+                                    now,
+                                    DenyReason::InvalidSignature,
+                                    "hydration-bundle-mismatch",
                                 );
                                 let _ = write_frame(&mut send, &WireFrame::PolicyReceipt(receipt))
                                     .await;

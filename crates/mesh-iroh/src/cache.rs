@@ -141,8 +141,9 @@ impl CachedArtifact {
         Ok(out)
     }
 
-    /// Verify that every key in this artifact is consistent with an existing trusted `KeyRegistry`
-    /// (never allowing key substitution for an already-known DID) and merge into `target`.
+    /// Verify that every key in this artifact already exists in the trusted `base_registry`
+    /// with identical bytes (forbidding both unauthenticated DID injection and key substitution)
+    /// and register into `target`.
     pub fn merge_verified_into(
         &self,
         base_registry: &KeyRegistry,
@@ -150,9 +151,10 @@ impl CachedArtifact {
     ) -> Result<(), CacheError> {
         let keys = self.extract_keys()?;
         for (did, vk) in keys {
-            if let Some(existing) = base_registry.get(did)
-                && existing.as_bytes() != vk.as_bytes()
-            {
+            let Some(existing) = base_registry.get(did) else {
+                return Err(CacheError::MissingRegistryKey(did));
+            };
+            if existing.as_bytes() != vk.as_bytes() {
                 return Err(CacheError::ConflictingKeyBinding { did });
             }
             target.register(did, vk);

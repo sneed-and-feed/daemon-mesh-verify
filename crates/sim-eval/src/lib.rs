@@ -3,6 +3,8 @@
 //! telemetry export, structured JSONL incident traces, pure-Rust SVG chart
 //! generation, Criterion microbenchmarks, and Lean-Rust-Cedar differential parity.
 
+#![forbid(unsafe_code)]
+
 pub mod adapters;
 pub mod differential;
 pub mod outputs;

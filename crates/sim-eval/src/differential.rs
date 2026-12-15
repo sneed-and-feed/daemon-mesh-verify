@@ -8,9 +8,9 @@ use sim_core::{
     DecisionKind, Delegation, DenyReason, EpochHeader, GoldenVector, GoldenVectorSuite,
     IntentRequest, ListOracle, NodeState, OracleEntry, PolicyReceipt, ScopeEntry, Sig, Tier,
     VerifyOracle, WitnessReceipt, admit, delegation_payload_hash, epoch_payload_hash,
-    evaluate_intent, validate_chain, witness_payload_hash,
+    evaluate_intent, witness_payload_hash,
 };
-use sim_policy::{PolicyEngine, PolicySummary};
+use sim_policy::{PolicyEngine, PolicySummary, summarize_intent};
 use thiserror::Error;
 
 /// Parity verification failure for a single golden vector.
@@ -71,71 +71,18 @@ pub fn load_vector_suite(path: &Path) -> Result<GoldenVectorSuite, DifferentialE
     Ok(suite)
 }
 
-/// Derive a `sim_policy::PolicySummary` from `(oracle, state, request, kernel_receipt)`.
+/// Derive a `sim_policy::PolicySummary` from `(oracle, state, request, kernel_receipt)`
+/// by delegating directly to `sim_policy::summarize_intent` so Cedar evaluation mirrors
+/// `PolicyKernel.lean` with 100% biconditional fidelity across all tiers.
 #[must_use]
 pub fn build_policy_summary<O: VerifyOracle + ?Sized>(
     oracle: &O,
     st: &NodeState,
     req: &IntentRequest,
-    kernel_receipt: &PolicyReceipt,
+    _kernel_receipt: &PolicyReceipt,
 ) -> PolicySummary {
-    let chain_err = validate_chain(
-        oracle,
-        st,
-        &req.chain,
-        req.invoker,
-        &req.required_scope,
-        req.now,
-    );
-    let chain_valid = chain_err.is_none();
-
-    let revoked = st.revoked_dids.contains(&req.invoker)
-        || req
-            .chain
-            .iter()
-            .any(|d| st.revoked_cids.contains(&d.cid) || st.revoked_dids.contains(&d.issuer))
-        || req
-            .witnesses
-            .iter()
-            .any(|w| st.revoked_dids.contains(&w.witness));
-
-    let has_equivocator = st.equivocators.contains(&req.invoker)
-        || req
-            .chain
-            .iter()
-            .any(|d| st.equivocators.contains(&d.issuer))
-        || req
-            .witnesses
-            .iter()
-            .any(|w| st.equivocators.contains(&w.witness));
-
-    let witness_in_range = req.witnesses.iter().all(|w| w.distance_cm <= st.radius_cm);
-    let witness_fresh = req
-        .witnesses
-        .iter()
-        .all(|w| w.timestamp <= req.now && (req.now - w.timestamp) <= st.max_witness_age_sec);
-
     let target_resource_id = req.required_scope.first().map_or(0, |s| s.resource_mask);
-
-    PolicySummary {
-        request_id: req.request_id,
-        invoker: req.invoker,
-        target_resource_id,
-        tier: req.tier,
-        evaluated_at: req.now,
-        chain_depth: req.chain.len() as u64,
-        chain_valid,
-        revoked,
-        has_equivocator,
-        causal_anchored: kernel_receipt.causal_anchored,
-        quorum_k: st.quorum_k,
-        witness_count: kernel_receipt.verified_witness_count,
-        witness_in_range,
-        witness_fresh,
-        biometric_recent: req.biometric_recent,
-        policy_forbid_flag: req.policy_forbid_flag,
-        kernel_deny_reason: kernel_receipt.deny_reason,
-    }
+    summarize_intent(oracle, st, req, target_resource_id)
 }
 
 /// Verify a single `GoldenVector` across both `sim-core` AND `sim-policy`.

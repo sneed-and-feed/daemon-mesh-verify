@@ -1,6 +1,8 @@
 //! `sim-policy` — Validated Cedar 4.15 policy evaluation engine with 1:1 canonical
 //! `DenyReason` parity against Lean 4 `DaemonSpec.PolicyKernel` and Rust `sim-core`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;

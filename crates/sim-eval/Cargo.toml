@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+bench = false
+
+[[bin]]
+name = "sim-eval"
+path = "src/main.rs"
+bench = false
+
 [dependencies]
 sim-core.workspace = true
 sim-policy.workspace = true

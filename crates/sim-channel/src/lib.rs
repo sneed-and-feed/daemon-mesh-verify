@@ -2,6 +2,8 @@
 //! mobility generator, IEEE 802.15.4z UWB stochastic ranging model, and
 //! opportunistic BLE/UWB-range CRDT anti-entropy gossip engine.
 
+#![forbid(unsafe_code)]
+
 pub mod gossip;
 pub mod mobility;
 pub mod ranging;
@@ -100,10 +102,15 @@ mod tests {
         let mut seen_cafe = false;
         let mut seen_office = false;
 
-        // Step across 30 days in 30-minute increments.
+        // Step across 30 days in 30-minute increments (1 full 24h cycle under Miri).
         let step_ns = 30 * NS_PER_MIN;
+        let horizon_ns = if cfg!(miri) {
+            NS_PER_DAY
+        } else {
+            SIM_DURATION_NS
+        };
         let mut t = 0;
-        while t <= SIM_DURATION_NS {
+        while t <= horizon_ns {
             let p1 = m1.step(t, 10.0, &mut rng1);
             let p2 = m2.step(t, 10.0, &mut rng2);
             assert_eq!(p1, p2, "identical seeds must yield identical encounters");
@@ -167,13 +174,23 @@ mod tests {
         assert!(prev_frr > 0.9, "20 dB NLOS should induce high FRR");
 
         // Monte Carlo reproducibility with ChaCha8Rng.
+        // Note: Miri intentionally perturbs transcendental `f64::ln`/`cos` by +-1 ULP,
+        // so under Miri we verify exact equality on all discrete fields and <1e-12 on SNR.
         let mut rng_a = ChaCha8Rng::seed_from_u64(1337);
         let mut rng_b = ChaCha8Rng::seed_from_u64(1337);
-        for _ in 0..100 {
-            assert_eq!(
-                sample_single_link_measurement(150, &hrp_cfg, &mut rng_a),
-                sample_single_link_measurement(150, &hrp_cfg, &mut rng_b)
-            );
+        let draws = if cfg!(miri) { 10 } else { 100 };
+        for _ in 0..draws {
+            let a = sample_single_link_measurement(150, &hrp_cfg, &mut rng_a);
+            let b = sample_single_link_measurement(150, &hrp_cfg, &mut rng_b);
+            if cfg!(miri) {
+                assert_eq!(a.measured_distance_cm, b.measured_distance_cm);
+                assert_eq!(a.detected, b.detected);
+                assert_eq!(a.is_false_proximity, b.is_false_proximity);
+                assert_eq!(a.is_nlos_miss, b.is_nlos_miss);
+                assert!((a.effective_snr_db - b.effective_snr_db).abs() < 1e-12);
+            } else {
+                assert_eq!(a, b);
+            }
         }
     }
 

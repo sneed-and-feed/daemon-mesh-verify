@@ -1,0 +1,111 @@
+name: Daemon Mesh Formal & Differential Verification CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+
+jobs:
+  verify-matrix:
+    name: Gates 1-8 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+
+      - name: Install elan and Lean 4 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "${LEAN_TOOLCHAIN}"
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.elan/bin/lean" --version
+
+      - name: Install elan and Lean 4 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" -OutFile "elan-init.ps1"
+          powershell -ExecutionPolicy Bypass -File .\elan-init.ps1 -y --default-toolchain "$env:LEAN_TOOLCHAIN"
+          Remove-Item .\elan-init.ps1 -Force
+          $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+          & (Join-Path $elanBin "lean.exe") --version
+
+      - name: Install cvc5 SMT solver for Gate 5b (Ubuntu)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cvc5 || {
+            CVC5_VER="1.2.1"
+            curl -sSfL "https://github.com/cvc5/cvc5/releases/download/cvc5-${CVC5_VER}/cvc5-Linux-x86_64-static.zip" -o /tmp/cvc5.zip
+            unzip -q /tmp/cvc5.zip -d /tmp/cvc5-extract
+            sudo install -m 0755 /tmp/cvc5-extract/cvc5-*/bin/cvc5 /usr/local/bin/cvc5
+          }
+          cvc5 --version
+
+      - name: Install cvc5 SMT solver for Gate 5b (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install cvc5/cvc5/cvc5
+          cvc5 --version
+
+      - name: Run full CI parity gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x scripts/ci_gate.sh
+          bash scripts/ci_gate.sh
+
+      - name: Run full CI parity gate (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\ci_gate.ps1
+
+  miri-strict-isolation:
+    name: Gate 4b Miri Strict Isolation (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly with Miri component
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run Miri on sim-core and sim-channel (default strict isolation)
+        working-directory: crates
+        run: |
+          cargo +nightly miri --version
+          cargo +nightly miri test -p sim-core --lib
+          cargo +nightly miri test -p sim-channel --lib

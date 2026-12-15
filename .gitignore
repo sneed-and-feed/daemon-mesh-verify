@@ -5,6 +5,7 @@ lean/lake-packages/
 
 # Rust / Cargo build outputs
 crates/target/
+**/target/
 
 # Temporary Gate 6 replay directories and scratch outputs
 results_run*/

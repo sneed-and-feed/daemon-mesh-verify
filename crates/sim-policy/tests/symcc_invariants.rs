@@ -12,7 +12,7 @@
 
 use std::str::FromStr;
 
-use cedar_policy::{Effect, Policy, PolicySet};
+use cedar_policy::{Effect, Policy, PolicyId, PolicySet};
 use sim_policy::PolicyEngine;
 use sim_policy::symcc_support::{
     CedarSymCompiler, CompiledPolicy, CompiledPolicySet, CompiledSchema, LocalSolver, block_on,
@@ -36,7 +36,31 @@ fn require_or_skip_cvc5() -> bool {
 fn forbid_policy_as_permit(policy: &Policy) -> Policy {
     let text = policy.to_string();
     let rewritten = text.replacen("forbid", "permit", 1);
-    Policy::from_str(&rewritten).expect("rewriting forbid to permit must parse cleanly")
+    Policy::parse(Some(policy.id().clone()), &rewritten)
+        .expect("rewriting forbid to permit must parse cleanly")
+}
+
+fn build_augmented_policy_set(engine: &PolicyEngine) -> PolicySet {
+    let allow_all = Policy::parse(
+        Some(PolicyId::new("unconditional-allow-all")),
+        r#"
+        @id("unconditional-allow-all")
+        permit (
+          principal is DaemonMesh::Daemon,
+          action in [
+            DaemonMesh::Action::"InvokeLow",
+            DaemonMesh::Action::"InvokeMedium",
+            DaemonMesh::Action::"InvokeHigh"
+          ],
+          resource is DaemonMesh::IntentTarget
+        );
+        "#,
+    )
+    .expect("parse allow_all");
+
+    let mut augmented_policies: Vec<Policy> = engine.policies().policies().cloned().collect();
+    augmented_policies.push(allow_all);
+    PolicySet::from_policies(augmented_policies).expect("build augmented PolicySet")
 }
 
 #[test]
@@ -47,10 +71,13 @@ fn symcc_compiles_schema_and_policies_without_solver() {
     let envs = daemon_request_envs();
     assert_eq!(envs.len(), 3);
 
+    let augmented_pset = build_augmented_policy_set(&engine);
     for (label, req_env) in &envs {
         let _compiled_pset =
             CompiledPolicySet::compile(engine.policies(), req_env, &compiled_schema)
                 .unwrap_or_else(|e| panic!("failed to compile PolicySet for {label}: {e}"));
+        let _compiled_aug = CompiledPolicySet::compile(&augmented_pset, req_env, &compiled_schema)
+            .unwrap_or_else(|e| panic!("failed to compile augmented PolicySet for {label}: {e}"));
         for policy in engine.policies().policies() {
             let _compiled_pol = CompiledPolicy::compile(policy, req_env, &compiled_schema)
                 .unwrap_or_else(|e| {
@@ -304,26 +331,7 @@ fn symcc_invariant_3_forbid_strictly_dominates_permit() {
 
     // Even if an unconditional `permit (principal, action, resource)` were added,
     // every `forbid` rule in daemon.cedar MUST still strictly dominate and deny.
-    let allow_all = Policy::from_str(
-        r#"
-        @id("unconditional-allow-all")
-        permit (
-          principal is DaemonMesh::Daemon,
-          action in [
-            DaemonMesh::Action::"InvokeLow",
-            DaemonMesh::Action::"InvokeMedium",
-            DaemonMesh::Action::"InvokeHigh"
-          ],
-          resource is DaemonMesh::IntentTarget
-        );
-        "#,
-    )
-    .expect("parse allow_all");
-
-    let mut augmented_policies: Vec<Policy> = engine.policies().policies().cloned().collect();
-    augmented_policies.push(allow_all);
-    let augmented_pset =
-        PolicySet::from_policies(augmented_policies).expect("build augmented PolicySet");
+    let augmented_pset = build_augmented_policy_set(&engine);
 
     let forbids: Vec<&Policy> = engine
         .policies()

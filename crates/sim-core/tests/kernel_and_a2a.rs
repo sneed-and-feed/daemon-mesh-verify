@@ -607,7 +607,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
     };
 
     let cbor = bundle.encode_dag_cbor().expect("encode bundle");
-    // HANDOFF.md §5.1 target: compact binary DAG-CBOR depth-2 invocation + 2 witness receipts < 1,200 bytes.
+    // Wire-budget target: self-contained binary DAG-CBOR depth-2 invocation + 2 witness receipts < 1,200 bytes.
     assert!(
         cbor.len() < 1200,
         "depth-2 + 2-witness DAG-CBOR bundle exceeded 1200 bytes: {} bytes",

@@ -51,7 +51,10 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://elan.lean-lang.org/elan-init.ps1" -OutFile "elan-init.ps1"
-          powershell -ExecutionPolicy Bypass -File .\elan-init.ps1 -NoPrompt 1 -DefaultToolchain "$env:LEAN_TOOLCHAIN"
+          $rc = & .\elan-init.ps1 -NoPrompt $true -DefaultToolchain $env:LEAN_TOOLCHAIN
+          if (($rc | Select-Object -Last 1) -ne 0) {
+            throw "elan-init.ps1 failed with exit code $rc"
+          }
           Remove-Item .\elan-init.ps1 -Force
           $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
           Add-Content -Path $env:GITHUB_PATH -Value $elanBin
@@ -77,6 +80,22 @@ jobs:
           CVC5_BIN="$(command -v cvc5)"
           "${CVC5_BIN}" --version
           echo "CVC5=${CVC5_BIN}" >> "${GITHUB_ENV}"
+
+      - name: Install cvc5 1.3.1 SMT solver for Gate 5b (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cvc5Ver = "1.3.1"
+          $cvc5Zip = Join-Path $env:RUNNER_TEMP "cvc5.zip"
+          $cvc5Dir = Join-Path $env:RUNNER_TEMP "cvc5-extract"
+          Invoke-WebRequest -Uri "https://github.com/cvc5/cvc5/releases/download/cvc5-$cvc5Ver/cvc5-Win64-x86_64-static.zip" -OutFile $cvc5Zip
+          Expand-Archive -Path $cvc5Zip -DestinationPath $cvc5Dir -Force
+          $cvc5Exe = (Get-ChildItem -Path $cvc5Dir -Recurse -Filter "cvc5.exe" | Select-Object -First 1).FullName
+          if (-not $cvc5Exe) {
+            throw "cvc5.exe not found after extracting $cvc5Zip"
+          }
+          & $cvc5Exe --version
+          Add-Content -Path $env:GITHUB_ENV -Value "CVC5=$cvc5Exe"
 
       - name: Run full CI parity gate (Unix)
         if: runner.os != 'Windows'

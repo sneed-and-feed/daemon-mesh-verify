@@ -1,6 +1,6 @@
 # Verification & Benchmark Results: Offline-First Inter-Daemon Capability & Co-Presence Protocol
 
-> **Provenance:** `seeds=42..52` (10 deterministic seeds, 30-day virtual horizon) · `lean_toolchain=leanprover/lean4:v4.36.0` (Zero Mathlib) · `cedar-policy=4.15.0` · `cedar-policy-symcc=0.9.1` · `cvc5=1.3.1` (Ubuntu/macOS CI) · Rust Workspace (`edition = "2024"`, `#![forbid(unsafe_code)]`, `clippy.toml` `HashMap`/`HashSet` ban)
+> **Provenance:** `seeds=42..52` (10 deterministic seeds, 30-day virtual horizon) · `lean_toolchain=leanprover/lean4:v4.36.0` (Zero Mathlib) · `cedar-policy=4.15.0` · `cedar-policy-symcc=0.9.1` · `cvc5` (Ubuntu/macOS/Windows CI) · Rust Workspace (`edition = "2024"`, `#![forbid(unsafe_code)]`, `clippy.toml` `HashMap`/`HashSet` ban)
 
 ---
 
@@ -9,11 +9,11 @@
 | Acceptance Target | Requirement | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
 | **Lean 4 Formal Soundness (`lean/`)** | 8 core theorems, 0 `sorry`, 0 Mathlib, 0 warnings | 8/8 locked theorems, **0/8 `Classical.choice`** (100% constructive), 1/8 zero-axiom (`[]`), 0 warnings (11 strict linters), **18.26 s** clean build; hashing treated abstractly via `UnforgeabilityInvariant` | **PASS** |
-| **Golden Vector & Crypto Bridge Parity (Gate 5a)** | `>= 500` cases + real Ed25519/BLAKE3 bridge, 100% parity | **523 / 523** Lean golden vectors (77 `Permit`, 446 `Deny`, 16/16 `DenyReason`s) + **9 / 9** real Ed25519/BLAKE3 `CapabilityBundle` & `CompactCborBundle` bridge scenarios at 100% parity across `sim-core` and `cedar-policy 4.15.0` | **PASS** |
-| **Compact Wire Frame Budget** | `< 480 B` CID-referenced CBOR & `< 1,200 B` self-contained DAG-CBOR (depth-2 + 2 witnesses) | **452 B** CID-referenced `CompactCborBundle` (`<= 2` BLE 5.4 DLE 251 B PDUs); **944 B** self-contained RFC 8949 DAG-CBOR; **3,969 B** full A2A JSON-RPC 2.0 envelope | **PASS** |
+| **Golden Vector & Crypto Bridge Parity (Gate 5a)** | `>= 500` cases + real Ed25519/BLAKE3 bridge, 100% parity | **523 / 523** Lean golden vectors (77 `Permit`, 446 `Deny`, 16/16 `DenyReason`s) verifying symbolic kernel + Cedar authorizer, plus **9 / 9** curated end-to-end real Ed25519/BLAKE3 `CapabilityBundle` & `CompactCborBundle` bridge flows at 100% parity (see §6.1) | **PASS** |
+| **Compact Wire Frame Budget** | `< 480 B` CID-referenced CBOR & `< 1,200 B` self-contained DAG-CBOR (depth-2 + 2 witnesses) | **452 B** warm-cache CID-referenced `CompactCborBundle` (`<= 2` BLE 5.4 DLE 251 B PDUs); **944 B** cold-encounter self-contained RFC 8949 DAG-CBOR (`4` BLE PDUs); **3,969 B** full A2A JSON-RPC 2.0 envelope (Wi-Fi Aware / Wi-Fi 6E) | **PASS** |
 | **End-to-End Admission Latency (`depth <= 10`)** | `p99 < 3.0 ms` on host CPU & calibrated model | **0.923 ms** host-CPU Criterion mean (`[0.902, 0.945] ms`) at depth 10; **2.171 ± 0.015 ms** calibrated edge-model `p99` at depth 10 | **PASS** |
 | **Memory Safety & Multi-Seed Determinism (Gate 4a/4b)** | `#![forbid(unsafe_code)]`, `HashMap`/`HashSet` ban, Miri `-Zmiri-many-seeds=0..16` | Enforced on all 4 crates (`crates/clippy.toml` bans `HashMap`/`HashSet` except Cedar `Entity::new` FFI); Miri strict-isolation + 16 entropy seeds PASS on `sim-core --lib` (4/4 × 16) and `sim-channel --lib` (6/6 × 16) with pinned byte-identical digests | **PASS** |
-| **Cedar Policy Exhaustive & SMT Verification (Gate 5b)** | Validated schema, exhaustive truth-table, `cvc5 1.3.1` SymCC proofs | 6,144-case Cartesian truth-table (100% parity); SMT solver not executed on local Windows host (`cvc5` absent; compilation & schema checks verified locally); full `cvc5 1.3.1` SMT proofs enforced in Ubuntu/macOS CI via `SIM_POLICY_REQUIRE_CVC5=1` | **PASS** |
+| **Cedar Policy Exhaustive & SMT Verification (Gate 5b)** | Validated schema, exhaustive truth-table, `cvc5` SymCC proofs | 6,144-case Cartesian truth-table (100% parity) + live `cedar-policy-symcc 0.9.1` (`cvc5`) SMT verification of all 3 invariants enforced across Ubuntu, macOS, and Windows CI via `SIM_POLICY_REQUIRE_CVC5=1` | **PASS** |
 | **Byte-Identical Deterministic Replay (Gate 6)** | Identical SHA-256 across repeated `--seed 42 --plots` runs | **8 / 8** CSV, JSONL, and SVG artifacts verified 100% byte-identical | **PASS** |
 | **Cross-Platform CI Parity (Gate 8)** | 3-OS GitHub Actions + twin PS1/POSIX scripts + hygiene | `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest` + nightly Miri `-Zmiri-many-seeds=0..16` job + `cvc5 1.3.1`), `scripts/ci_gate.ps1` & `scripts/ci_gate.sh` in parity | **PASS** |
 
@@ -27,7 +27,7 @@ All eight core soundness theorems in `DaemonSpec.Soundness` were formalized with
 
 - **Lean 4 Symbolic Layer (`DaemonSpec/Soundness.lean`):** All soundness theorems treat hashing and signatures abstractly through the `VerifyOracle` / `UnforgeabilityInvariant` predicate—no theorem relies on collision resistance of the deterministic 53-bit FNV-1a payload-tag helper in `DolevYao.lean` (which serves solely as a deterministic symbolic payload tag for golden vector serialization).
 - **Rust Wire Layer (`crates/sim-core/src/crypto.rs`):** All wire payloads (`SignedDelegation`, `SignedWitnessReceipt`, `SignedEpochHeader`, `SignedRevocation`, `CapabilityBundle`, and `CompactCborBundle`) are cryptographically bound via domain-separated **BLAKE3** Content Identifiers (`Cid::from_domain_bytes`) and **Ed25519** signatures (`ed25519-dalek`).
-- **Fail-Closed Binding Bridge (`gate_5a_real_ed25519_blake3_crypto_binding_bridge`):** `CapabilityBundle::verify_to_symbolic` verifies every BLAKE3 CID and Ed25519 signature against `KeyRegistry` before populating `ListOracle`; any tampered signature, mutated payload, or CID mismatch is omitted from the oracle and rejected fail-closed with 100% `Decision` and `DenyReason` parity across `sim-core::evaluate_intent` and `cedar-policy 4.15.0` (verified across 9 end-to-end cryptographic scenarios in [`crates/sim-eval/tests/differential_vectors.rs`](crates/sim-eval/tests/differential_vectors.rs)).
+- **Fail-Closed Binding Bridge (`gate_5a_real_ed25519_blake3_crypto_binding_bridge`):** `CapabilityBundle::verify_to_symbolic` verifies every BLAKE3 CID and Ed25519 signature against `KeyRegistry` before populating `ListOracle`; any tampered signature, mutated payload, or CID mismatch is omitted from the oracle and rejected fail-closed with 100% `Decision` and `DenyReason` parity across `sim-core::evaluate_intent` and `cedar-policy 4.15.0`. In v1, this bridge exercises **9 curated end-to-end Ed25519 + BLAKE3 + `CompactCborBundle` flows** in [`crates/sim-eval/tests/differential_vectors.rs`](crates/sim-eval/tests/differential_vectors.rs), while all **523 Lean golden vectors** verify the symbolic kernel and Cedar authorizer (see §6.1).
 
 ### 2.2 Proof Size & Clean Build Telemetry (`leanprover/lean4:v4.36.0`)
 
@@ -124,7 +124,7 @@ To avoid conflating degraded single-link channels (`p_far = 0.04`) with `Candida
 | `0.001` *(Moderate DS-TWR)* | `0.00145 ± 0.00043` | `1.00 × 10⁻³` | `0.00000 ± 0.00000` | `3.00 × 10⁻⁶` | **333×** |
 | **`0.0001` *(Native `TimeHoppedDsTwr`)*** | `0.00010 ± 0.00013` | `1.00 × 10⁻⁴` | **`0.00000 ± 0.00000`** | **`3.00 × 10⁻⁸`** | **3,333×** |
 
-Every empirical stratum aligns within statistical sampling bounds of its analytical binomial expectation, eliminating any conflation between degraded HRP links and `CandidateLocalMesh`'s native `TimeHoppedDsTwr` 2-of-3 quorum (`0.0000` empirical FAR across both the 4,800-trial `fault_matrix.csv` cell and the 20,000-trial stratified stress point, matching `3.00 × 10⁻⁸` analytical FAR).
+Every empirical stratum aligns within statistical sampling bounds of its analytical binomial expectation, eliminating any conflation between degraded HRP links and `CandidateLocalMesh`'s native `TimeHoppedDsTwr` 2-of-3 quorum (`0.0000` empirical FAR across both the 4,800-trial `fault_matrix.csv` cell and the 20,000-trial stratified stress point, matching `3.00 × 10⁻⁸` analytical FAR under the v1 i.i.d. witness-error model; see §6.1 for correlated-channel scope boundaries).
 
 #### Benign NLOS Attenuation Operating Points (`nlos_threshold_roc`, nominal `10 dB` leading-edge threshold)
 
@@ -187,6 +187,11 @@ At depth-2 + 2 proximity witnesses, `CompactCborBundle` fits in **452 bytes** (*
 | **Thread / 6LoWPAN** *(IEEE 802.15.4 MAC)* | 127 B MAC | ~88 B (6LoWPAN IPHC/UDP) | 6 fragments | 11 fragments | 46 fragments |
 | **Wi-Fi Aware / Wi-Fi 6E** *(IEEE 802.11ax)* | 1,500 B MTU / 2,304 B MSDU | ~1,460 B (TCP/UDP) | **1 frame (unfragmented)** | **1 frame (unfragmented)** | 3 frames |
 
+**Warm-Cache vs. Cold-Encounter Framing & Physical-Layer Plane Split:**
+- **Warm-cache steady state (`452 B`, zero key-fetch RTT):** `CompactCborBundle` assumes peers already hold the referenced `AgentCard` / public-key records keyed by `issuer_card_cid` and `witness_set_cid`, delivering a depth-2 + 2-witness invocation in **`452 B` across `2` BLE 5.4 DLE PDUs** with zero additional round trips.
+- **Cold encounter / post-key-rotation cache miss:** When a verifier does not yet cache the referenced `AgentCard` or encounters a post-key-rotation miss, the protocol falls back either to the self-contained **`944 B` RFC 8949 DAG-CBOR** profile across **`4` BLE 5.4 DLE PDUs** (still `< 1,200 B`, zero key-fetch RTT) or performs a single **1-RTT CID hydration fetch** before returning to `452 B` warm-cache framing.
+- **Physical-layer plane split:** **IEEE 802.15.4z BPRF UWB (`128 B` PSDU ceiling)** is strictly reserved for Time-of-Flight (ToF) ranging exchanges and compact witness challenge/receipt frames, never full capability chains; **BLE 5.4 DLE** or **Wi-Fi Aware** carries the `452 B` `CompactCborBundle` (and `944 B` cold-encounter fallback), while full **`3,969 B` A2A JSON-RPC 2.0** envelopes remain strictly on **Wi-Fi Aware / Wi-Fi 6E**.
+
 ![Admission Latency CDF across Delegation Depths 1 to 20](results/charts/latency_cdf.svg)
 
 ---
@@ -219,12 +224,17 @@ Executed end-to-end via [`scripts/ci_gate.ps1`](scripts/ci_gate.ps1) (with POSIX
 | **Gate 4a** | `#![forbid(unsafe_code)]`, `crates/clippy.toml` (`HashMap`/`HashSet` ban), `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` (32 tests, `proptest`, 6,144 Cedar truth-table cases) | **PASS** |
 | **Gate 4b** | `MIRIFLAGS="-Zmiri-many-seeds=0..16"` on `sim-core --lib` (4/4 × 16) & `sim-channel --lib` (6/6 × 16) | **PASS** (0 UB; blocks host FS/clock/net syscalls; pinned byte-identical digests across all 16 Miri entropy seeds) |
 | **Gate 5a** | Differential verification (`differential_vectors`): 523 Lean golden vectors + 9 real Ed25519/BLAKE3 crypto binding bridge scenarios across `sim-core` + `cedar-policy 4.15.0` | **PASS** (523/523 + 9/9, 16/16 `DenyReason`s) |
-| **Gate 5b** | `cedar-policy-symcc 0.9.1` SMT policy invariants (`--features symcc`) | **PASS** *(SMT solver not executed on local Windows host (`cvc5` absent; compilation & schema checks verified locally); full `cvc5 1.3.1` SMT proofs enforced in Ubuntu/macOS CI via `SIM_POLICY_REQUIRE_CVC5=1`)* |
+| **Gate 5b** | `cedar-policy-symcc 0.9.1` SMT policy invariants (`--features symcc`) | **PASS** *(live `cvc5` SMT proofs of all 3 invariants enforced across Ubuntu, macOS, and Windows CI via `SIM_POLICY_REQUIRE_CVC5=1`; local hosts without `cvc5` verify compilation & schema checks)* |
 | **Gate 6** | Byte-identical replay (`--release --seed 42 --plots` × 2) across all 8 CSV/JSONL/SVG artifacts | **PASS** (8/8 exact SHA-256 matches) |
 | **Gate 7** | Criterion microbenchmarks (`admission_latency` + `wire_budget`, `< 480 B` compact CBOR & `< 1,200 B` DAG-CBOR assertions) | **PASS** |
 | **Gate 8** | 3-OS workflow validation, twin PS1/POSIX script parity, and automated scope-terminology hygiene scan | **PASS** |
 
 **Note on Gate 4b Miri Isolation Semantics:** Default Miri isolation blocks ambient host filesystem, network, and wall-clock syscalls, while providing deterministic pseudo-randomness to `getrandom` rather than aborting on entropy calls. Combining **`MIRIFLAGS="-Zmiri-many-seeds=0..16"`** (which varies Miri's internal entropy and scheduling seeds across 16 executions and asserts pinned BLAKE3 serialization digests in both `sim-core` and `sim-channel`) with **`crates/clippy.toml`** (`disallowed-types` banning `std::collections::HashMap` and `std::collections::HashSet` everywhere except Cedar's `Entity::new` FFI boundary) ensures neither `getrandom` nor `HashMap` SipHash seeding can introduce non-determinism into simulation or wire serialization.
+
+### 6.1 Explicit v1 Scope Boundaries & Future Work
+
+- **i.i.d. Witness Independence Assumption (`3.0 × 10⁻⁸` Analytical 2-of-3 Quorum FAR):** The analytical 2-of-3 quorum FAR bound $P(X \ge 2 \mid n=3, p) = 3p^2(1-p) + p^3 \approx 3.0 \times 10^{-8}$ (at native `TimeHoppedDsTwr` `p = 10⁻⁴`) assumes statistically independent per-witness ranging errors. Shared physical-environment anomalies—such as correlated multipath shadowing inside a metallic enclosure/elevator or coherent wideband RF channel interference affecting watch, phone, and glasses simultaneously—reduce effective witness independence and are explicitly out of scope for the v1 stochastic channel model.
+- **Curated Crypto-Bridge Flows (9) vs. Symbolic Golden Vectors (523):** `gate_5a_real_ed25519_blake3_crypto_binding_bridge` exercises **9 curated end-to-end Ed25519 + BLAKE3 + `CompactCborBundle` flows** (valid multi-hop permits, tampered delegations/witnesses, CID mismatches, revocation, equivocation, stale/out-of-range witnesses, and compact wire round-trips), while all **523 Lean golden vectors** verify exact parity between the symbolic Lean 4 kernel, Rust `sim-core`, and `cedar-policy 4.15.0`. Automatically lifting all 523 symbolic vectors into full real-key Ed25519 + BLAKE3 wire bundles is explicitly scoped as future work for a formal specification / paper draft.
 
 ---
 

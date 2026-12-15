@@ -33,9 +33,9 @@ flowchart LR
 | :--- | :--- |
 | **Lean 4.36 Formal Kernel (`lean/`)** | **8 / 8** locked theorems in [`DaemonSpec/Soundness.lean`](lean/DaemonSpec/Soundness.lean), zero Mathlib (`Init`/`Std` only), zero `sorry`/`admit`/`native_decide`/`unsafe`, **0 warnings** across 11 strict Lean 4.36 linters. Hashing is treated abstractly via `UnforgeabilityInvariant` (never relying on FNV-1a collision resistance), while `sim-core` binds wire payloads with BLAKE3 + Ed25519. |
 | **Proof Golfing Delta** | **0 / 8 `Classical.choice`** (100% constructive, down from 7/8), **1 / 8 zero-axiom (`[]`)**, **6 / 8 `[propext]`**, **-239 LOC (-17.0%)** across 6 proof/spec modules, **18.26 s** clean `lake clean && lake build` (**4.03× faster**) |
-| **Differential & Crypto Bridge Parity (Gate 5a)** | **523 / 523** Lean golden vectors (77 `Permit`, 446 `Deny`, 16/16 `DenyReason`s, `SHA-256: 4DE88E...FA9F`) **plus 9 / 9** real Ed25519 + BLAKE3 `CapabilityBundle` / `CompactCborBundle` bridge scenarios verified at 100% parity across `sim-core` and `cedar-policy 4.15.0` |
+| **Differential & Crypto Bridge Parity (Gate 5a)** | **523 / 523** Lean golden vectors (77 `Permit`, 446 `Deny`, 16/16 `DenyReason`s, `SHA-256: 4DE88E...FA9F`) verify the symbolic kernel + Cedar authorizer, **plus 9 / 9** curated end-to-end real Ed25519 + BLAKE3 `CapabilityBundle` / `CompactCborBundle` bridge flows at 100% parity (full 523-vector cryptographic lifting is scoped as future work) |
 | **Memory Safety & Multi-Seed Determinism (Gate 4a/4b)** | `#![forbid(unsafe_code)]` on all 4 crates + workspace `crates/clippy.toml` banning `HashMap`/`HashSet` (narrow `#[allow]` only at Cedar `Entity::new` FFI); Miri strict isolation (blocking host FS/clock/net syscalls) **plus `-Zmiri-many-seeds=0..16`** PASS on `sim-core --lib` (4/4 × 16) and `sim-channel --lib` (6/6 × 16) verifying pinned byte-identical digests across 16 entropy seeds |
-| **Cedar Policy Verification (Gate 5b)** | Schema-validated [`policies/daemon.cedar`](policies/daemon.cedar), **6,144-case** exhaustive Cartesian truth table (100% kernel parity). SMT solver not executed on local Windows host (`cvc5` absent; compilation & schema checks verified locally); full `cvc5 1.3.1` SMT proofs enforced in Ubuntu/macOS CI via `SIM_POLICY_REQUIRE_CVC5=1` |
+| **Cedar Policy Verification (Gate 5b)** | Schema-validated [`policies/daemon.cedar`](policies/daemon.cedar), **6,144-case** exhaustive Cartesian truth table (100% kernel parity), and live `cedar-policy-symcc 0.9.1` (`cvc5`) SMT proofs (all 3 security invariants) enforced across Ubuntu, macOS, and Windows CI via `SIM_POLICY_REQUIRE_CVC5=1` |
 | **Byte-Identical Replay (Gate 6)** | Repeated `--release --seed 42 --plots` runs produce **8 / 8** byte-identical CSV, JSONL, and SVG artifacts |
 
 ### Verified Theorems (`DaemonSpec.Soundness`)
@@ -82,6 +82,12 @@ End-to-end admission measures A2A JSON-RPC 2.0 parse, `AgentCard`/`ParamSchema` 
 | **Thread / 6LoWPAN** | 127 B MAC (~88 B UDP payload) | 6 fragments | 11 fragments | 46 fragments |
 | **Wi-Fi Aware / Wi-Fi 6E** | 1,500 B MTU / 2,304 B MSDU | **1 frame** | **1 frame** | 3 frames |
 
+**Warm-Cache vs. Cold-Encounter Framing & PHY Plane Split:**
+- **Warm-cache steady state vs. cold encounter:** The `452 B` `CompactCborBundle` (`2` BLE 5.4 DLE PDUs, zero key-fetch RTT) represents the **warm-cache steady state** after peers have exchanged `AgentCard`s. On a **cold encounter or post-key-rotation cache miss**, the initiator falls back either to the self-contained `944 B` RFC 8949 DAG-CBOR profile (`4` BLE 5.4 DLE PDUs) or to a 1-RTT CID hydration fetch before steady-state framing resumes.
+- **Physical-layer plane split:** **IEEE 802.15.4z BPRF UWB (`128 B` PSDU ceiling)** is dedicated strictly to Time-of-Flight (ToF) ranging exchanges and compact witness challenge/receipt frames, while **BLE 5.4 DLE** or **Wi-Fi Aware** carries the `452 B` capability bundle. Full `3,969 B` A2A JSON-RPC envelopes remain strictly on **Wi-Fi Aware / Wi-Fi 6E**.
+
+**Explicit v1 Scope Boundaries:** The `3.0 × 10⁻⁸` analytical 2-of-3 quorum FAR assumes i.i.d. per-witness ranging errors (shared physical-environment anomalies such as correlated multipath shadowing in a metallic enclosure or coherent wideband RF channel interference across watch + phone + glasses simultaneously are out of scope for the v1 stochastic channel model), and the real Ed25519 + BLAKE3 cryptographic binding bridge currently covers 9 curated end-to-end flows while all 523 Lean golden vectors verify the symbolic kernel + Cedar authorizer (see [`RESULTS.md`](RESULTS.md) §6.1).
+
 ### 10-Seed Fault Matrix Highlights (`seeds=42..52`, 30-Day Virtual Horizon)
 
 Comparison of **`CandidateLocalMesh`** against three baselines (`CloudOAuthA2A`, `SpiffeMtls`, `LocalFabricFido`) and the **`SpiffeMtlsCedar`** controlled Cedar ablation (`mean ± 95% CI`; raw 30-row data in [`results/fault_matrix.csv`](results/fault_matrix.csv)):
@@ -117,7 +123,6 @@ daemon-mesh-verify/
 ├── LICENSE                          # CC0 1.0 Universal (CC0-1.0)
 ├── README.md                        # Project overview, verification summary, and quickstart
 ├── RESULTS.md                       # Full 10-seed benchmark report, PHY framing, and SVG charts
-├── HANDOFF.md                       # Protocol specification, theorem requirements, and CI contract
 ├── .github/workflows/ci.yml         # 3-OS CI matrix (Ubuntu, macOS, Windows) + cvc5 1.3.1 + Miri
 ├── lean/
 │   ├── lean-toolchain               # Pinned leanprover/lean4:v4.36.0
@@ -237,7 +242,7 @@ lake exe export_vectors ../vectors/lean_golden_vectors.json
 ## Continuous Integration
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) triggers on `push` and `pull_request` to `main` and `master` (as well as `workflow_dispatch`), running:
-1. **`verify-matrix` (`ubuntu-latest`, `macos-latest`, `windows-latest`):** Installs `leanprover/lean4:v4.36.0`, Rust stable, and `cvc5 1.3.1` (Ubuntu static release + macOS Homebrew, exporting `CVC5` into `$GITHUB_ENV`), then executes `scripts/ci_gate.sh` or `scripts/ci_gate.ps1`.
+1. **`verify-matrix` (`ubuntu-latest`, `macos-latest`, `windows-latest`):** Installs `leanprover/lean4:v4.36.0`, Rust stable, and `cvc5` (`cvc5 1.3.1` static releases on Ubuntu and Windows + Homebrew `cvc5` on macOS, exporting `CVC5` into `$GITHUB_ENV`), then executes `scripts/ci_gate.sh` or `scripts/ci_gate.ps1`.
 2. **`miri-strict-isolation` (`ubuntu-latest`):** Installs Rust `nightly` with `miri` and `rust-src` and verifies `sim-core --lib` and `sim-channel --lib` under strict isolation with `MIRIFLAGS="-Zmiri-many-seeds=0..16"`.
 
 ---

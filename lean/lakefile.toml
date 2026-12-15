@@ -8,6 +8,20 @@ relaxedAutoImplicit = false
 
 [[lean_lib]]
 name = "DaemonSpec"
+moreLeanArgs = [
+  "-Dlinter.unusedVariables=true",
+  "-Dlinter.unusedVariables.analyzeTactics=true",
+  "-Dlinter.unusedSimpArgs=true",
+  "-Dlinter.unusedRCasesPattern=true",
+  "-Dlinter.unnecessarySimpa=true",
+  "-Dlinter.unnecessaryRwa=true",
+  "-Dlinter.tactic.unusedName=true",
+  "-Dlinter.extra=true",
+  "-Dlinter.extra.unreachableTactic=true",
+  "-Dlinter.extra.unnecessarySeqFocus=true",
+  "-Dlinter.extra.dupNamespace=true",
+  "-Dlinter.extra.unusedDecidableInType=false",
+]
 
 [[lean_exe]]
 name = "export_vectors"

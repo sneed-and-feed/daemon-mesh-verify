@@ -8,17 +8,13 @@ import DaemonSpec.StateMachine
 /-!
 # DaemonSpec.Soundness — 8 Core Formal Soundness Theorems
 
-Zero Mathlib (`Init` / `Std` only). Complete constructive formal proofs with zero
-unproved placeholders, compiler escapes, or custom axioms.
-
-Allowed axiom footprint: subset of `{propext, Classical.choice, Quot.sound}`.
+Zero Mathlib (`Init` / `Std` only). Constructive proofs with zero `Classical.choice`,
+zero unproved placeholders, zero compiler escapes, and locked theorem signatures.
 -/
 
 namespace DaemonSpec
 
-/-- Theorem 1: Monotonic attenuation along any valid delegation chain.
-Every link `d` in a valid chain starting at `root` satisfies `Scope.sub d.scope root.scope = true`,
-`d.notBefore ≥ root.notBefore`, and `d.expiry ≤ root.expiry`. -/
+/-- Theorem 1: Monotonic attenuation along any valid delegation chain. -/
 theorem attenuation_monotonic
     (oracle : VerifyOracle) (st : NodeState) (chain : List Delegation)
     (invoker : Did) (requiredScope : Scope) (now : Timestamp)
@@ -30,22 +26,16 @@ theorem attenuation_monotonic
     d.notBefore ≥ root.notBefore ∧
     d.expiry ≤ root.expiry := by
   cases chain with
-  | nil =>
-      simp at hRoot
-  | cons head rest =>
-      simp only [List.head?_cons, Option.some.injEq] at hRoot
-      subst hRoot
-      have hNone := (validChain_iff_validateChain_none ..).mp hValid
-      obtain ⟨hNb, hExp, hSc⟩ := validateChain_none_monotonic hNone
-      exact ⟨
-        chainScopeAttenuated_mem hSc d hd,
-        chainNotBeforeMonotonic_mem hNb d hd,
-        chainExpiryMonotonic_mem hExp d hd
-      ⟩
+  | nil => cases hRoot
+  | cons _ _ =>
+      cases hRoot
+      obtain ⟨hNb, hExp, hSc⟩ :=
+        validateChain_none_monotonic ((validChain_iff_validateChain_none ..).mp hValid)
+      exact ⟨chainScopeAttenuated_mem hSc d hd,
+             chainNotBeforeMonotonic_mem hNb d hd,
+             chainExpiryMonotonic_mem hExp d hd⟩
 
-/-- Theorem 2: Irreversibility of CID and issuer revocations across any reachable state.
-Once a CID or issuer referenced by `req` is revoked in `st`, every state `st'` reachable
-via `StepStar oracle st st'` denies `req`. -/
+/-- Theorem 2: Irreversibility of CID and issuer revocations across any reachable state. -/
 theorem revocation_irreversible
     (oracle : VerifyOracle) (st st' : NodeState) (req : IntentRequest)
     (hRev :
@@ -54,28 +44,21 @@ theorem revocation_irreversible
     (hReach : StepStar oracle st st') :
     ∃ r, admit oracle st' req = Decision.Deny r := by
   rcases hRev with ⟨cid, hCidMem, d, hdMem, hdCid⟩ | ⟨issuer, hIssMem, hIssRef⟩
-  · have hCidMem' : cid ∈ st'.revokedCids := stepStar_revokedCids_mono hReach cid hCidMem
-    have hHasCid : chainHasRevokedCid st' req.chain = true := by
-      unfold chainHasRevokedCid
-      simp only [List.any_eq_true]
-      refine ⟨d, hdMem, List.contains_iff_mem.mpr (hdCid.symm ▸ hCidMem')⟩
-    obtain ⟨r, hr⟩ :=
-      validateChain_isSome_of_revokedCid
-        (oracle := oracle) (invoker := req.invoker)
-        (requiredScope := req.requiredScope) (now := req.now) hHasCid
-    exact ⟨r, by simp [admit, hr]⟩
-  · have hIssMem' : issuer ∈ st'.revokedDids := stepStar_revokedDids_mono hReach issuer hIssMem
+  · have hHasCid : chainHasRevokedCid st' req.chain = true :=
+      any_eq_true_iff.mpr ⟨d, hdMem,
+        contains_eq_true_iff.mpr (hdCid.symm ▸ stepStar_revokedCids_mono hReach cid hCidMem)⟩
+    obtain ⟨r, hr⟩ := validateChain_isSome_of_revokedCid
+      (oracle := oracle) (invoker := req.invoker) (requiredScope := req.requiredScope) (now := req.now) hHasCid
+    exact ⟨r, by unfold admit; rw [hr]⟩
+  · have hIssMem' := stepStar_revokedDids_mono hReach issuer hIssMem
     have hHasIss : chainHasRevokedIssuer st' req.chain req.invoker = true := by
       unfold chainHasRevokedIssuer
-      simp only [Bool.or_eq_true, List.any_eq_true]
       rcases hIssRef with hInv | ⟨d, hdMem, hdIss⟩
-      · exact Or.inl (List.contains_iff_mem.mpr (hInv.symm ▸ hIssMem'))
-      · exact Or.inr ⟨d, hdMem, List.contains_iff_mem.mpr (hdIss.symm ▸ hIssMem')⟩
-    obtain ⟨r, hr⟩ :=
-      validateChain_isSome_of_revokedIssuer
-        (oracle := oracle) (invoker := req.invoker)
-        (requiredScope := req.requiredScope) (now := req.now) hHasIss
-    exact ⟨r, by simp [admit, hr]⟩
+      · exact Bool.or_eq_true _ _ |>.mpr (.inl (contains_eq_true_iff.mpr (hInv.symm ▸ hIssMem')))
+      · exact Bool.or_eq_true _ _ |>.mpr (.inr (any_eq_true_iff.mpr ⟨d, hdMem, contains_eq_true_iff.mpr (hdIss.symm ▸ hIssMem')⟩))
+    obtain ⟨r, hr⟩ := validateChain_isSome_of_revokedIssuer
+      (oracle := oracle) (invoker := req.invoker) (requiredScope := req.requiredScope) (now := req.now) hHasIss
+    exact ⟨r, by unfold admit; rw [hr]⟩
 
 /-- Theorem 3: High-tier admission requires a pairwise-distinct qualified witness quorum of size `≥ st.quorumK ≥ 1`. -/
 theorem quorum_co_presence_required
@@ -104,20 +87,14 @@ theorem quorum_co_presence_required
   obtain ⟨hKPos, hLen⟩ := validateWitnesses_none_elim hWit
   refine ⟨hKPos, anchorHash, hAnc, hKnown,
     qualifiedWitnessDids oracle st req.invoker anchorHash req.now req.witnesses,
-    hLen, nodup_dedupDids _, ?_⟩
-  intro w hw
+    hLen, nodup_dedupDids _, fun w hw => ?_⟩
   obtain ⟨r, hrMem, hrWit, hrQual⟩ := mem_qualifiedWitnessDids.mp hw
   obtain ⟨hSig, hTrust, hNotRev, hNotEq, _, hSubj, hEpoch, hRange, hFresh⟩ :=
     isQualifiedWitness_elim hrQual
-  exact ⟨
-    hrWit ▸ hTrust,
-    hrWit ▸ hNotRev,
-    hrWit ▸ hNotEq,
-    r, hrMem, hrWit, hSubj, hEpoch, hSig, hRange, hFresh
-  ⟩
+  exact ⟨hrWit ▸ hTrust, hrWit ▸ hNotRev, hrWit ▸ hNotEq,
+    r, hrMem, hrWit, hSubj, hEpoch, hSig, hRange, hFresh⟩
 
-/-- Theorem 4: Conflicting signed epoch headers for the same `(d, seq)` deterministically emit
-`FaultEvidence` and quarantine `d` in `equivocators`. -/
+/-- Theorem 4: Conflicting signed epoch headers deterministically emit `FaultEvidence` and quarantine `d`. -/
 theorem equivocation_detectable
     (oracle : VerifyOracle) (st : NodeState) (h1 h2 : EpochHeader) (d : Did) (seq : SeqNo)
     (hMem : h1 ∈ st.knownEpochs)
@@ -135,15 +112,11 @@ theorem equivocation_detectable
   obtain ⟨ev, hDet, hActor, hSeq, hR2, hR1Ne⟩ :=
     detectEquivocation_some_of_conflict hMem hSig hA1 hA2 hS1 hS2 hNe
   refine ⟨ev, ?_, hActor, hSeq, hR2, hR1Ne, ?_⟩
-  · simp [ingestEpochFn, hDet]
-  · simp only [ingestEpochFn, hDet]
-    exact (mem_insertUnique h2.author st.equivocators d).mpr (Or.inl hA2.symm)
+  · unfold ingestEpochFn; rw [hDet]
+  · unfold ingestEpochFn; rw [hDet]
+    exact (mem_insertUnique h2.author st.equivocators d).mpr (.inl hA2.symm)
 
-/-- Theorem 5: Non-vacuous Byzantine quorum isolation under the symbolic Dolev-Yao adversary model.
-When fewer than `st.quorumK` trusted witnesses are Byzantine (`model.B`), `oracle` satisfies
-`UnforgeabilityInvariant model oracle`, the witness bundle is adversary-synthesized via
-`CanSynthesizeWitnesses`, and no honest trusted witness logged a fresh in-range receipt for
-`req.invoker`, then `admit oracle st req` cannot return `Decision.Permit` for `Tier.High`. -/
+/-- Theorem 5: Non-vacuous Byzantine quorum isolation under the symbolic Dolev-Yao adversary model. -/
 theorem byzantine_quorum_isolation
     (oracle : VerifyOracle) (model : AdversaryModel)
     [DecidablePred model.B]
@@ -164,36 +137,23 @@ theorem byzantine_quorum_isolation
   intro hPermit
   obtain ⟨_, _, _, _, ws, hWsLen, hWsNodup, hWsAll⟩ :=
     quorum_co_presence_required oracle st req hTier hPermit
-  have hSubByz : ∀ w ∈ ws, w ∈ st.trustedWitnesses.filter (fun w => decide (model.B w)) := by
-    intro w hw
+  have hSubByz : ∀ w ∈ ws, w ∈ st.trustedWitnesses.filter (fun w => decide (model.B w)) := fun w hw => by
     obtain ⟨hTrust, _, _, r, hrMem, hrWit, hSubj, _, hSig, hRange, hFresh⟩ := hWsAll w hw
-    have hSigSplit : r.sig.signer = r.witness ∧ verifySig oracle r.sig (witnessPayloadHash r) = true := by
-      unfold witnessSigValid at hSig
-      simp only [Bool.and_eq_true, beq_iff_eq] at hSig
-      exact hSig
-    have hByzW : model.B w := by
-      cases canSynthesizeWitnesses_mem hSynth hrMem with
-      | byzantineSign hB _ =>
-          rw [← hrWit, ← hSigSplit.1]
-          exact hB
-      | replayHonest _ _ =>
-          if hB : model.B w then
-            exact hB
+    have ⟨hSigner, hVer⟩ := Bool.and_eq_true _ _ |>.mp hSig
+    have hSignerEq : r.sig.signer = r.witness := eq_of_beq hSigner
+    have hByzW : model.B w :=
+      match canSynthesizeWitnesses_mem hSynth hrMem with
+      | .byzantineSign _ _ hB _ => hrWit ▸ hSignerEq ▸ hB
+      | .replayHonest _ _ _ _ =>
+          if hB : model.B w then hB
           else
-            exfalso
-            have hNotBr : ¬ model.B r.witness := hrWit.symm ▸ hB
-            have hLog : (r.witness, witnessPayloadHash r) ∈ model.honestLog :=
-              hUnforge r.witness (witnessPayloadHash r) r.sig hNotBr hSigSplit.2 hSigSplit.1
-            exact hNoHonest r hrMem hNotBr (hrWit.symm ▸ hTrust) hRange hFresh hSubj hLog
+            let hNotBr : ¬ model.B r.witness := hrWit.symm ▸ hB
+            absurd (hUnforge r.witness (witnessPayloadHash r) r.sig hNotBr hVer hSignerEq)
+              (hNoHonest r hrMem hNotBr (hrWit.symm ▸ hTrust) hRange hFresh hSubj)
     exact List.mem_filter.mpr ⟨hTrust, decide_eq_true hByzW⟩
-  have hLe : ws.length ≤ (st.trustedWitnesses.filter (fun w => decide (model.B w))).length :=
-    nodup_length_le_of_subset ws _ hWsNodup hSubByz
-  omega
+  exact Nat.not_le_of_gt hByzBound (Nat.le_trans hWsLen (nodup_length_le_of_subset ws _ hWsNodup hSubByz))
 
-/-- Theorem 6: Causal anchoring requirement for non-genesis co-presence checkpoints.
-Every accepted `EpochHeader` with `e.seq > 0` has non-empty `parents`, every parent resolves
-in `st.knownEpochs`, and at least one verified witness counter-signature comes from a
-non-revoked, non-equivocating trusted peer distinct from `e.author`. -/
+/-- Theorem 6: Causal anchoring requirement for non-genesis co-presence checkpoints. -/
 theorem causal_anchoring_required
     (oracle : VerifyOracle) (st : NodeState) (e : EpochHeader)
     (hValid : validEpochCheckpoint oracle st e = true)
@@ -207,44 +167,30 @@ theorem causal_anchoring_required
       w.witness ∉ st.equivocators ∧
       witnessSigValid oracle w = true := by
   unfold validEpochCheckpoint at hValid
-  have hSeqNe : (e.seq == 0) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_gt hSeq)
-  simp only [hSeqNe, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true,
-    Bool.not_eq_true', List.isEmpty_eq_false_iff, List.all_eq_true] at hValid
+  have hSeqNe : (e.seq == 0) = false := by
+    cases h : (e.seq == 0)
+    · rfl
+    · exact absurd (eq_of_beq h) (Nat.ne_of_gt hSeq)
+  simp only [hSeqNe, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at hValid
   obtain ⟨⟨⟨_, _⟩, _⟩, ⟨hParentsNe, hParentsKnown⟩, hWitNe⟩ := hValid
-  refine ⟨hParentsNe, hParentsKnown, ?_⟩
+  refine ⟨List.isEmpty_eq_false_iff.mp hParentsNe, all_eq_true_iff.mp hParentsKnown, ?_⟩
   cases hQ : qualifiedWitnessDids oracle st e.author e.rootHash e.timestamp e.witnessCountersigs with
-  | nil =>
-      contradiction
-  | cons d rest =>
-      have hdMem : d ∈ qualifiedWitnessDids oracle st e.author e.rootHash e.timestamp e.witnessCountersigs := by
-        rw [hQ]
-        exact List.mem_cons_self ..
+  | nil => rw [hQ] at hWitNe; cases hWitNe
+  | cons d _ =>
+      have hdMem : d ∈ qualifiedWitnessDids oracle st e.author e.rootHash e.timestamp e.witnessCountersigs :=
+        hQ ▸ .head _
       obtain ⟨w, hwMem, _, hwQual⟩ := mem_qualifiedWitnessDids.mp hdMem
       obtain ⟨hSig, hTrust, hNotRev, hNotEq, hNeAuth, _, _, _, _⟩ := isQualifiedWitness_elim hwQual
       exact ⟨w, hwMem, hNeAuth, hTrust, hNotRev, hNotEq, hSig⟩
 
-/-- Theorem 7: Join-semilattice algebraic laws for CRDT state merge on
-`(revokedCids, revokedDids, equivocators)` up to `SecuritySetsEq`. -/
+/-- Theorem 7: Join-semilattice algebraic laws for CRDT state merge up to `SecuritySetsEq`. -/
 theorem revocation_crdt_semilattice (a b c : NodeState) :
     SecuritySetsEq (mergeState a b) (mergeState b a) ∧
     SecuritySetsEq (mergeState (mergeState a b) c) (mergeState a (mergeState b c)) ∧
-    SecuritySetsEq (mergeState a a) a := by
-  refine ⟨?_, ?_, ?_⟩
-  · exact ⟨
-      unionUnique_comm a.revokedCids b.revokedCids,
-      unionUnique_comm a.revokedDids b.revokedDids,
-      unionUnique_comm a.equivocators b.equivocators
-    ⟩
-  · exact ⟨
-      unionUnique_assoc a.revokedCids b.revokedCids c.revokedCids,
-      unionUnique_assoc a.revokedDids b.revokedDids c.revokedDids,
-      unionUnique_assoc a.equivocators b.equivocators c.equivocators
-    ⟩
-  · exact ⟨
-      unionUnique_idem a.revokedCids,
-      unionUnique_idem a.revokedDids,
-      unionUnique_idem a.equivocators
-    ⟩
+    SecuritySetsEq (mergeState a a) a :=
+  ⟨⟨unionUnique_comm _ _, unionUnique_comm _ _, unionUnique_comm _ _⟩,
+   ⟨unionUnique_assoc _ _ _, unionUnique_assoc _ _ _, unionUnique_assoc _ _ _⟩,
+   ⟨unionUnique_idem _, unionUnique_idem _, unionUnique_idem _⟩⟩
 
 /-- Theorem 8: `admit` is total and fail-closed with exact canonical `DenyReason` codes. -/
 theorem decision_soundness_and_fail_closed
@@ -269,24 +215,27 @@ theorem decision_soundness_and_fail_closed
       admit oracle st req = Decision.Deny .InvalidSignature) := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro hEmpty
-    simp [admit, validateChain, chainWellFormed, hEmpty]
+    unfold admit validateChain chainWellFormed
+    rw [hEmpty]; rfl
   · intro hWf hDup
-    simp [admit, validateChain, hWf, hDup]
+    unfold admit validateChain
+    rw [hWf, Bool.not_true, ite_false_eq (fun h => nomatch h), ite_true_eq hDup]
   · intro hWf hNoDup hDepth
-    simp [admit, validateChain, hWf, hNoDup, hDepth]
+    unfold admit validateChain
+    rw [hWf, Bool.not_true, ite_false_eq (fun h => nomatch h),
+        hNoDup, ite_false_eq (fun h => nomatch h), ite_true_eq hDepth]
   · intro hTier hValid hAnc hZero
     have hValNone := (validChain_iff_validateChain_none ..).mp hValid
     obtain ⟨anchorHash, hAncEq, hKnown⟩ := (causalAnchorResolved_iff st req).mp hAnc
-    simp [admit, hValNone, hTier, hAncEq, hKnown, validateWitnesses, hZero]
+    unfold admit
+    rw [hValNone, hTier, hAncEq]; dsimp only
+    rw [hKnown, Bool.not_true, ite_false_eq (fun h => nomatch h)]
+    unfold validateWitnesses
+    rw [hZero]; rfl
   · intro hWf hNoDup hLe hBadSig
-    have hNotGt : ¬ req.chain.length > st.maxChainDepth := by omega
-    simp [admit, validateChain, hWf, hNoDup, hNotGt, hBadSig]
-
-/-- Convenience corollary retained for backwards compatibility with Phase 0 smoke checks. -/
-theorem empty_chain_fails_closed
-    (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest)
-    (hEmpty : req.chain = []) :
-    admit oracle st req = .Deny .EmptyOrMalformedChain :=
-  (decision_soundness_and_fail_closed oracle st req).1 hEmpty
+    unfold admit validateChain
+    rw [hWf, Bool.not_true, ite_false_eq (fun h => nomatch h),
+        hNoDup, ite_false_eq (fun h => nomatch h),
+        ite_false_eq (Nat.not_lt.mpr hLe), hBadSig, Bool.not_false, ite_true_eq rfl]
 
 end DaemonSpec

@@ -75,9 +75,9 @@ function Invoke-Captured {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.4 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.4 Tag Anchor)"
+Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)"
 $frozenPaths = @("lean/", "crates/sim-core/", "crates/sim-policy/", "policies/", "vectors/")
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -100,18 +100,18 @@ try {
             throw "Gate 0 FAILED: dirty working tree under verified core:`n$($wtStatus -join "`n")"
         }
 
-        & git rev-parse --verify --quiet v0.0.4 | Out-Null
+        & git rev-parse --verify --quiet v0.0.5 | Out-Null
         $hasTag = ($LASTEXITCODE -eq 0)
         if ($hasTag) {
-            $tagDiff = & git diff --name-only v0.0.4..HEAD -- @frozenPaths
+            $tagDiff = & git diff --name-only v0.0.5..HEAD -- @frozenPaths
             if ($LASTEXITCODE -ne 0) {
-                throw "Gate 0 FAILED: git diff against v0.0.4 errored."
+                throw "Gate 0 FAILED: git diff against v0.0.5 errored."
             }
             if ($tagDiff) {
-                throw "Gate 0 FAILED: verified core modified since v0.0.4:`n$($tagDiff -join "`n")"
+                throw "Gate 0 FAILED: verified core modified since v0.0.5:`n$($tagDiff -join "`n")"
             }
         } else {
-            Write-Host "[INFO] Gate 0: tag v0.0.4 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
+            Write-Host "[INFO] Gate 0: tag v0.0.5 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
         }
     } finally {
         Pop-Location
@@ -158,10 +158,10 @@ foreach ($f in $leanSpecFiles) {
     }
 }
 Invoke-Checked -WorkDir $LeanDir -Command "lake" -Arguments @("env", "lean", "scripts/audit_axioms.lean")
-Write-Host "[PASS] Gate 2: Zero forbidden tokens; all 9 constructive theorem signatures and axiom allowlists verified." -ForegroundColor Green
+Write-Host "[PASS] Gate 2: Zero forbidden tokens; all 10 constructive theorem signatures and axiom allowlists verified (0/10 Classical.choice, 3/10 [])." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
-# Gate 3: Golden Vector Export (>=560 Cases, Deterministic Byte-Identical)
+# Gate 3: Golden Vector Export (>=620 Cases, Deterministic Byte-Identical)
 # ---------------------------------------------------------------------------
 Write-GateHeader "Gate 3: Golden Vector Export"
 $tmpVecDir = Join-Path ([System.IO.Path]::GetTempPath()) ("daemon-mesh-vec-" + [System.Guid]::NewGuid().ToString("N"))
@@ -187,11 +187,11 @@ try {
     }
 
     $vecJson = Get-Content $vecRun1 -Raw | ConvertFrom-Json
-    if ($vecJson.schemaVersion -ne "2.0.0") {
-        throw "Gate 3 FAILED: unexpected schemaVersion '$($vecJson.schemaVersion)' (expected '2.0.0')."
+    if ($vecJson.schemaVersion -ne "3.0.0") {
+        throw "Gate 3 FAILED: unexpected schemaVersion '$($vecJson.schemaVersion)' (expected '3.0.0')."
     }
-    if ([int]$vecJson.vectorCount -lt 560 -or $vecJson.vectors.Count -ne [int]$vecJson.vectorCount) {
-        throw "Gate 3 FAILED: expected >=560 vectors with matching vectorCount (got $($vecJson.vectorCount) / $($vecJson.vectors.Count))."
+    if ([int]$vecJson.vectorCount -lt 620 -or $vecJson.vectors.Count -ne [int]$vecJson.vectorCount) {
+        throw "Gate 3 FAILED: expected >=620 vectors with matching vectorCount (got $($vecJson.vectorCount) / $($vecJson.vectors.Count))."
     }
     Write-Host "[PASS] Gate 3: $($vecJson.vectorCount) golden vectors verified byte-identical (SHA256=$h1)." -ForegroundColor Green
 } finally {
@@ -314,11 +314,13 @@ try {
         "ranging_roc.csv",
         "latency_and_bytes.csv",
         "transit_and_correlation.csv",
+        "root_recovery.csv",
         "incident_traces.jsonl",
         "charts\ranging_roc.svg",
         "charts\revocation_pareto.svg",
         "charts\latency_cdf.svg",
-        "charts\transit_and_correlation.svg"
+        "charts\transit_and_correlation.svg",
+        "charts\root_recovery.svg"
     )
     foreach ($art in $expectedArtifacts) {
         $pA = Join-Path $runA $art
@@ -333,7 +335,7 @@ try {
         }
         Write-Host ("  [MATCH] {0,-34} SHA256={1}" -f $art, $shaA)
     }
-    Write-Host "[PASS] Gate 6: All 10 CSV/JSONL/SVG replay artifacts are 100% byte-identical." -ForegroundColor Green
+    Write-Host "[PASS] Gate 6: All 12 CSV/JSONL/SVG replay artifacts are 100% byte-identical." -ForegroundColor Green
 } finally {
     Remove-Item -Path $tmpReplayRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -441,7 +443,7 @@ foreach ($mf in $meshFiles) {
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "loopback_e2e", "--", "--nocapture")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "lan_mdns", "--", "--nocapture")
-Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (12/12), and lan_mdns passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (17/17), and lan_mdns passed." -ForegroundColor Green
 
 Write-Host ""
 Write-Host "ALL GATES (0-9) PASSED." -ForegroundColor Green

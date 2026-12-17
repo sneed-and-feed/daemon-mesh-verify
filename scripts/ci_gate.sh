@@ -49,9 +49,9 @@ sha256_file() {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.4 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)
 # ---------------------------------------------------------------------------
-gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.4 Tag Anchor)"
+gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)"
 FROZEN_PATHS=("lean/" "crates/sim-core/" "crates/sim-policy/" "policies/" "vectors/")
 if ! (cd "${REPO_ROOT}" && git diff --exit-code -- "${FROZEN_PATHS[@]}" >/dev/null 2>&1); then
     echo "Gate 0 FAILED: unstaged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/)." >&2
@@ -67,15 +67,15 @@ if [ -n "${WT_STATUS}" ]; then
     echo "${WT_STATUS}" >&2
     exit 1
 fi
-if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.4 >/dev/null 2>&1); then
-    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.4..HEAD -- "${FROZEN_PATHS[@]}")"
+if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.5 >/dev/null 2>&1); then
+    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.5..HEAD -- "${FROZEN_PATHS[@]}")"
     if [ -n "${TAG_DIFF}" ]; then
-        echo "Gate 0 FAILED: verified core modified since v0.0.4:" >&2
+        echo "Gate 0 FAILED: verified core modified since v0.0.5:" >&2
         echo "${TAG_DIFF}" >&2
         exit 1
     fi
 else
-    echo "[INFO] Gate 0: tag v0.0.4 not yet present; verified clean working-tree immutability."
+    echo "[INFO] Gate 0: tag v0.0.5 not yet present; verified clean working-tree immutability."
 fi
 echo "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/."
 
@@ -117,10 +117,10 @@ for pat in "${FORBIDDEN_LEAN_PATTERNS[@]}"; do
     fi
 done
 (cd "${LEAN_DIR}" && lake env lean scripts/audit_axioms.lean)
-echo "[PASS] Gate 2: Zero forbidden tokens; all 9 constructive theorem signatures and axiom allowlists verified."
+echo "[PASS] Gate 2: Zero forbidden tokens; all 10 constructive theorem signatures and axiom allowlists verified (0/10 Classical.choice, 3/10 [])."
 
 # ---------------------------------------------------------------------------
-# Gate 3: Golden Vector Export (>=560 Cases, Deterministic Byte-Identical)
+# Gate 3: Golden Vector Export (>=620 Cases, Deterministic Byte-Identical)
 # ---------------------------------------------------------------------------
 gate_header "Gate 3: Golden Vector Export"
 TMP_VEC_DIR="$(mktemp -d)"
@@ -149,13 +149,13 @@ if [ "${H1}" != "${H_TRACKED}" ]; then
     exit 1
 fi
 
-if ! grep -Eqm 1 '"schemaVersion"[[:space:]]*:[[:space:]]*"2\.0\.0"' "${VEC_RUN1}"; then
-    echo "Gate 3 FAILED: unexpected or missing schemaVersion '2.0.0' in exported golden vectors." >&2
+if ! grep -Eqm 1 '"schemaVersion"[[:space:]]*:[[:space:]]*"3\.0\.0"' "${VEC_RUN1}"; then
+    echo "Gate 3 FAILED: unexpected or missing schemaVersion '3.0.0' in exported golden vectors." >&2
     exit 1
 fi
 VECTOR_COUNT="$(grep -Eom 1 '"vectorCount"[[:space:]]*:[[:space:]]*[0-9]+' "${VEC_RUN1}" | grep -Eo '[0-9]+')"
-if [ -z "${VECTOR_COUNT}" ] || [ "${VECTOR_COUNT}" -lt 560 ]; then
-    echo "Gate 3 FAILED: expected >=560 golden vectors, found '${VECTOR_COUNT}'." >&2
+if [ -z "${VECTOR_COUNT}" ] || [ "${VECTOR_COUNT}" -lt 620 ]; then
+    echo "Gate 3 FAILED: expected >=620 golden vectors, found '${VECTOR_COUNT}'." >&2
     exit 1
 fi
 rm -rf "${TMP_VEC_DIR}"
@@ -242,11 +242,13 @@ for art in \
     "ranging_roc.csv" \
     "latency_and_bytes.csv" \
     "transit_and_correlation.csv" \
+    "root_recovery.csv" \
     "incident_traces.jsonl" \
     "charts/ranging_roc.svg" \
     "charts/revocation_pareto.svg" \
     "charts/latency_cdf.svg" \
-    "charts/transit_and_correlation.svg"; do
+    "charts/transit_and_correlation.svg" \
+    "charts/root_recovery.svg"; do
     if [ ! -f "${RUN_A}/${art}" ] || [ ! -f "${RUN_B}/${art}" ]; then
         rm -rf "${TMP_REPLAY_ROOT}"
         echo "Gate 6 FAILED: missing replay artifact ${art}" >&2
@@ -263,7 +265,7 @@ for art in \
 done
 rm -rf "${TMP_REPLAY_ROOT}"
 TMP_REPLAY_ROOT=""
-echo "[PASS] Gate 6: All 10 CSV/JSONL/SVG replay artifacts are 100% byte-identical."
+echo "[PASS] Gate 6: All 12 CSV/JSONL/SVG replay artifacts are 100% byte-identical."
 
 # ---------------------------------------------------------------------------
 # Gate 7: Criterion Microbenchmarks (Smoke)
@@ -357,7 +359,7 @@ done
 (cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test loopback_e2e -- --nocapture)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test lan_mdns -- --nocapture)
-echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (12/12), and lan_mdns passed."
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (17/17), and lan_mdns passed."
 
 echo ""
 echo "ALL GATES (0-9) PASSED."

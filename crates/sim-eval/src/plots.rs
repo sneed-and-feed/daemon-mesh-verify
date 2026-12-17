@@ -1,11 +1,13 @@
 //! Deterministic pure-Rust `plotters` SVG chart generation (`--plots`).
 //!
-//! Emits three byte-reproducible SVG charts under `<out_dir>/charts/`:
+//! Emits four byte-reproducible SVG charts under `<out_dir>/charts/`:
 //! 1. `ranging_roc.svg`: Stochastic False-Proximity Rate (FAR) vs. Benign NLOS FRR
 //!    across `BaselineHrp`, `TimeHoppedDsTwr`, and `MultiWitnessQuorum (2-of-3)`.
 //! 2. `revocation_pareto.svg`: Capability TTL vs. Exposure Window & CRDT Revocation
 //!    Convergence Half-Life under Sparse vs. Dense encounters (24h WAN partition).
 //! 3. `latency_cdf.svg`: Empirical Admission Latency CDF across delegation depths 1–20.
+//! 4. `transit_and_correlation.svg`: Nanosecond UWB Distance-Bounding vs. 5 ms Software RTT
+//!    and Inter-Witness Correlated Multipath Quorum FAR Degradation (`rho ∈ [0, 0.95]`).
 
 use std::fs;
 use std::path::Path;
@@ -26,7 +28,7 @@ pub enum PlotError {
     Render(String),
 }
 
-/// Generate all three deterministic SVG charts into `<out_dir>/charts/`.
+/// Generate all four deterministic SVG charts into `<out_dir>/charts/`.
 pub fn generate_all_charts(out_dir: &Path, report: &FullEvalReport) -> Result<(), PlotError> {
     let charts_dir = out_dir.join("charts");
     fs::create_dir_all(&charts_dir)?;
@@ -42,6 +44,12 @@ pub fn generate_all_charts(out_dir: &Path, report: &FullEvalReport) -> Result<()
 
     let cdf_svg = render_latency_cdf_svg(report)?;
     fs::write(charts_dir.join("latency_cdf.svg"), cdf_svg.as_bytes())?;
+
+    let transit_svg = render_transit_and_correlation_svg(report)?;
+    fs::write(
+        charts_dir.join("transit_and_correlation.svg"),
+        transit_svg.as_bytes(),
+    )?;
 
     Ok(())
 }
@@ -326,6 +334,176 @@ fn render_latency_cdf_svg(report: &FullEvalReport) -> Result<String, PlotError> 
         }
 
         chart
+            .configure_series_labels()
+            .background_style(WHITE.mix(0.85))
+            .border_style(BLACK)
+            .position(SeriesLabelPosition::LowerRight)
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        root.present()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+    }
+    Ok(svg)
+}
+
+/// Render `transit_and_correlation.svg` (2-panel side-by-side chart):
+/// - Left: Excess transit delay (`log10(dt_ns + 1)`) vs. acceptance rate comparing UWB 20 ns (`3 m`)
+///   against software RTT (`5 ms` / `749.5 km`).
+/// - Right: Inter-witness error correlation (`rho ∈ [0, 0.95]`) vs. `log10(Quorum FAR)` across
+///   `BaselineHrp` and `TimeHoppedDsTwr` 2-of-3 witness quorums.
+fn render_transit_and_correlation_svg(report: &FullEvalReport) -> Result<String, PlotError> {
+    let mut svg = String::new();
+    {
+        let root = SVGBackend::with_string(&mut svg, (1_180, 520)).into_drawing_area();
+        root.fill(&WHITE)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let (left, right) = root.split_horizontally(590);
+
+        // Left panel: Transit-delay physical bound sweep.
+        let mut left_chart = ChartBuilder::on(&left)
+            .caption(
+                "Physical Transit-Delay Bound: UWB (20 ns) vs. Software RTT (5 ms)",
+                ("sans-serif", 16),
+            )
+            .margin(18)
+            .x_label_area_size(48)
+            .y_label_area_size(60)
+            .build_cartesian_2d(0.0_f64..4.2_f64, -0.05_f64..1.08_f64)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        left_chart
+            .configure_mesh()
+            .x_desc("log10(Excess Transit Delay ns + 1) [0 ns .. 10 us]")
+            .y_desc("Bound Acceptance Rate")
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let delay_series = [
+            (
+                "UwbDistanceBound_20ns_3m",
+                "UWB Distance Bound (20 ns / 3 m)",
+                RGBColor(44, 160, 44),
+            ),
+            (
+                "SoftwareRtt_5ms",
+                "Software RTT Ceiling (5 ms / 749 km)",
+                RGBColor(214, 39, 40),
+            ),
+        ];
+
+        for (profile, label, color) in delay_series {
+            let mut pts: Vec<(f64, f64)> = report
+                .transit_and_correlation
+                .iter()
+                .filter(|r| r.sweep_kind == "transit_delay_bound" && r.profile == profile)
+                .map(|r| {
+                    let x = (r.excess_delay_ns + 1.0).log10().clamp(0.0, 4.2);
+                    let y = r.acceptance_rate.mean.clamp(0.0, 1.0);
+                    (x, y)
+                })
+                .collect();
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            left_chart
+                .draw_series(LineSeries::new(pts.clone(), color.stroke_width(3)))
+                .map_err(|e| PlotError::Render(e.to_string()))?
+                .label(label)
+                .legend(move |(x, y)| {
+                    PathElement::new(vec![(x, y), (x + 20, y)], color.stroke_width(3))
+                });
+
+            left_chart
+                .draw_series(pts.into_iter().map(|p| Circle::new(p, 4, color.filled())))
+                .map_err(|e| PlotError::Render(e.to_string()))?;
+        }
+
+        left_chart
+            .configure_series_labels()
+            .background_style(WHITE.mix(0.85))
+            .border_style(BLACK)
+            .position(SeriesLabelPosition::LowerLeft)
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        // Right panel: Correlated multipath 2-of-3 quorum FAR degradation vs. rho.
+        let mut right_chart = ChartBuilder::on(&right)
+            .caption(
+                "Correlated Multipath Quorum Degradation (2-of-3 Witnesses)",
+                ("sans-serif", 16),
+            )
+            .margin(18)
+            .x_label_area_size(48)
+            .y_label_area_size(68)
+            .build_cartesian_2d(0.0_f64..1.0_f64, -8.0_f64..-1.0_f64)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        right_chart
+            .configure_mesh()
+            .x_desc("Inter-Witness Error Correlation (rho)")
+            .y_desc("log10(2-of-3 Quorum FAR)")
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let corr_series = [
+            (
+                "BaselineHrp_2of3",
+                "BaselineHrp 2-of-3 (p_far=0.04)",
+                RGBColor(255, 127, 14),
+            ),
+            (
+                "TimeHoppedDsTwr_2of3",
+                "TimeHoppedDsTwr 2-of-3 (p_far=1e-4)",
+                RGBColor(31, 119, 180),
+            ),
+        ];
+
+        for (profile, label, color) in corr_series {
+            let mut pts: Vec<(f64, f64)> = report
+                .transit_and_correlation
+                .iter()
+                .filter(|r| r.sweep_kind == "correlated_quorum_far" && r.profile == profile)
+                .map(|r| {
+                    let y = r.analytical_rate.max(1e-8).log10().clamp(-8.0, -1.0);
+                    (r.correlation_rho.clamp(0.0, 1.0), y)
+                })
+                .collect();
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            right_chart
+                .draw_series(LineSeries::new(pts.clone(), color.stroke_width(3)))
+                .map_err(|e| PlotError::Render(e.to_string()))?
+                .label(label)
+                .legend(move |(x, y)| {
+                    PathElement::new(vec![(x, y), (x + 20, y)], color.stroke_width(3))
+                });
+
+            right_chart
+                .draw_series(pts.into_iter().map(|p| Circle::new(p, 4, color.filled())))
+                .map_err(|e| PlotError::Render(e.to_string()))?;
+        }
+
+        // Single-link asymptote reference lines (p_far = 0.04 and p_far = 1e-4).
+        let asymp_color = RGBColor(120, 120, 120);
+        right_chart
+            .draw_series(LineSeries::new(
+                vec![(0.0, 0.04_f64.log10()), (1.0, 0.04_f64.log10())],
+                asymp_color.stroke_width(1),
+            ))
+            .map_err(|e| PlotError::Render(e.to_string()))?
+            .label("Single-link asymptote (rho -> 1)")
+            .legend(move |(x, y)| {
+                PathElement::new(vec![(x, y), (x + 20, y)], asymp_color.stroke_width(1))
+            });
+        right_chart
+            .draw_series(LineSeries::new(
+                vec![(0.0, 1e-4_f64.log10()), (1.0, 1e-4_f64.log10())],
+                asymp_color.stroke_width(1),
+            ))
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        right_chart
             .configure_series_labels()
             .background_style(WHITE.mix(0.85))
             .border_style(BLACK)

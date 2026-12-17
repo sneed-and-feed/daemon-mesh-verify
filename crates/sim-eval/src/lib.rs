@@ -1,5 +1,5 @@
 //! `sim-eval` — Deterministic protocol evaluation harness comparing five protocol
-//! stacks across six distributed fault-injection scenarios, with multi-seed 95% CI
+//! stacks across seven distributed fault-injection scenarios, with multi-seed 95% CI
 //! telemetry export, structured JSONL incident traces, pure-Rust SVG chart
 //! generation, Criterion microbenchmarks, and Lean-Rust-Cedar differential parity.
 
@@ -27,7 +27,7 @@ pub use outputs::{EvalMetadata, OutputError, write_all_outputs};
 pub use plots::{PlotError, generate_all_charts};
 pub use scenarios::{
     FaultMatrixRow, FullEvalReport, LatencyAndBytesRow, MetricCi, RangingRocRow,
-    RevocationParetoRow, run_full_evaluation,
+    RevocationParetoRow, TransitAndCorrelationRow, run_full_evaluation,
 };
 pub use wire::{
     CompactDelegation, CompactInvocationBundle, CompactWitnessReceipt, EMBEDDED_CEDAR_POLICY,
@@ -68,7 +68,7 @@ impl ProtocolStack {
     }
 }
 
-/// Six deterministic fault-injection scenarios.
+/// Seven deterministic fault-injection scenarios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FaultScenario {
     WanOutage24h,
@@ -77,16 +77,18 @@ pub enum FaultScenario {
     SyntheticHistoryCompression,
     OutOfBoundsIntent,
     DeviceLossRevocation,
+    TransitDelayAndCorrelation,
 }
 
 impl FaultScenario {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::WanOutage24h,
         Self::RangingErrorSweep,
         Self::CompromisedNodeIsolation,
         Self::SyntheticHistoryCompression,
         Self::OutOfBoundsIntent,
         Self::DeviceLossRevocation,
+        Self::TransitDelayAndCorrelation,
     ];
 
     #[must_use]
@@ -98,6 +100,7 @@ impl FaultScenario {
             Self::SyntheticHistoryCompression => "SyntheticHistoryCompression",
             Self::OutOfBoundsIntent => "OutOfBoundsIntent",
             Self::DeviceLossRevocation => "DeviceLossRevocation",
+            Self::TransitDelayAndCorrelation => "TransitDelayAndCorrelation",
         }
     }
 }
@@ -163,31 +166,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_differential_suite_covers_all_16_deny_reasons_with_100pct_parity() {
+    fn synthetic_differential_suite_covers_all_19_deny_reasons_with_100pct_parity() {
         let suite = build_synthetic_fixture_suite();
         let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
             .expect("embedded Cedar schema/policy must validate");
         let report =
-            verify_vector_suite(&suite, &engine, 17).expect("100% synthetic parity required");
+            verify_vector_suite(&suite, &engine, 20).expect("100% synthetic parity required");
         assert_eq!(report.permit_count, 1);
-        assert_eq!(report.deny_count, 16);
-        assert_eq!(report.distinct_deny_reasons, 16);
+        assert_eq!(report.deny_count, 19);
+        assert_eq!(report.distinct_deny_reasons, 19);
     }
 
     #[test]
     fn compact_cbor_depth2_plus_two_witnesses_meets_wire_budgets() {
         let sample = measure_wire_budget(2, 2, 42).expect("wire budget must encode");
-        assert!(
-            sample.compact_cbor_bytes < 480,
-            "CID-referenced CompactCborBundle depth-2 + 2 witnesses must stay under 480 bytes (<= 2 BLE 5.4 DLE PDUs), got {}",
+        assert_eq!(
+            sample.compact_cbor_bytes, 452,
+            "CID-referenced CompactCborBundle depth-2 + 2 witnesses without presence must stay exact 452 bytes, got {}",
             sample.compact_cbor_bytes
         );
         assert!(
+            sample.compact_cbor_with_presence_bytes < 600,
+            "CID-referenced CompactCborBundle depth-2 + 2 witnesses with signed presence must stay under 600 bytes, got {}",
+            sample.compact_cbor_with_presence_bytes
+        );
+        assert!(
             sample.cbor_payload_bytes < 1_200,
-            "self-contained DAG-CBOR depth-2 + 2 witnesses must stay under 1,200 bytes, got {}",
+            "self-contained DAG-CBOR depth-2 + 2 witnesses with presence must stay under 1,200 bytes, got {}",
             sample.cbor_payload_bytes
         );
-        assert!(sample.cbor_payload_bytes > sample.compact_cbor_bytes);
+        assert!(sample.compact_cbor_with_presence_bytes > sample.compact_cbor_bytes);
+        assert!(sample.cbor_payload_bytes > sample.compact_cbor_with_presence_bytes);
         assert!(sample.jsonrpc_envelope_bytes > sample.cbor_payload_bytes);
     }
 
@@ -208,7 +217,30 @@ mod tests {
     #[test]
     fn candidate_local_mesh_enforces_zero_accept_and_out_of_bounds_guards() {
         let report = run_full_evaluation(42, 1);
-        assert_eq!(report.fault_matrix.len(), 30);
+        assert_eq!(report.fault_matrix.len(), 35);
+
+        // Scenario 7: TransitDelayAndCorrelation — UWB distance-bounding enforces physical radius
+        // while software-RTT stacks cannot reject nanosecond/microsecond excess transit delays.
+        let transit_candidate = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::TransitDelayAndCorrelation
+                    && r.stack == ProtocolStack::CandidateLocalMesh
+            })
+            .expect("TransitDelayAndCorrelation candidate row");
+        let transit_spiffe_cedar = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::TransitDelayAndCorrelation
+                    && r.stack == ProtocolStack::SpiffeMtlsCedar
+            })
+            .expect("TransitDelayAndCorrelation SpiffeMtlsCedar row");
+        assert!(transit_candidate.availability_pct.mean > 99.0);
+        assert!(transit_candidate.containment_pct.mean > 99.0);
+        assert!((transit_spiffe_cedar.far.mean - 1.0).abs() < 1e-12);
+        assert_eq!(report.transit_and_correlation.len(), 22);
 
         // Zero-Accept Invariant on SyntheticHistoryCompression (Theorem 6).
         let synth_candidate = report
@@ -292,6 +324,7 @@ mod tests {
         assert_eq!(r1.fault_matrix, r2.fault_matrix);
         assert_eq!(r1.revocation_pareto, r2.revocation_pareto);
         assert_eq!(r1.ranging_roc, r2.ranging_roc);
+        assert_eq!(r1.transit_and_correlation, r2.transit_and_correlation);
         assert_eq!(r1.latency_and_bytes, r2.latency_and_bytes);
         assert_eq!(r1.incidents, r2.incidents);
     }

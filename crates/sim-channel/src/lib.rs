@@ -14,10 +14,14 @@ pub use mobility::{
     EncounterDensity, LocationZone, MobilityModel, NodeRole, SimNode, Vec3, standard_dids,
 };
 pub use ranging::{
-    BASELINE_HRP_NOMINAL_FAR, INDOOR_SHADOWING_SIGMA_DB, NOMINAL_LEADING_EDGE_THRESHOLD_DB,
-    NOMINAL_LOS_SNR_DB, RangingChannelConfig, RangingMeasurement, RangingProfile,
-    TIME_HOPPED_DS_TWR_NOMINAL_FAR, analytical_far_frr, binomial_tail_at_least,
-    effective_single_link_far, effective_single_link_frr, sample_single_link_measurement,
+    BASELINE_HRP_NOMINAL_FAR, CorrelatedQuorumConfig, CorrelatedQuorumOutcome,
+    INDOOR_SHADOWING_SIGMA_DB, NOMINAL_LEADING_EDGE_THRESHOLD_DB, NOMINAL_LOS_SNR_DB,
+    RangingChannelConfig, RangingMeasurement, RangingProfile, SOFTWARE_RTT_CEILING_NS,
+    SPEED_OF_LIGHT_M_PER_NS, TIME_HOPPED_DS_TWR_NOMINAL_FAR, TransitBoundConfig,
+    TransitBoundOutcome, UWB_BOUND_RTT_3M_NS, analytical_correlated_quorum_far, analytical_far_frr,
+    binomial_tail_at_least, effective_single_link_far, effective_single_link_frr,
+    evaluate_transit_delay_bound, excess_path_meters, normal_inv_cdf, round_trip_flight_ns,
+    sample_correlated_quorum, sample_single_link_measurement, sample_transit_delay_bound,
     sample_witness_receipts,
 };
 pub use scheduler::{
@@ -374,5 +378,92 @@ mod tests {
             "sim-channel serialization diverged across Miri seeds (len={})",
             serialized_stream.len()
         );
+    }
+
+    #[test]
+    fn correlated_multipath_and_transit_delay_bounds_are_monotone_and_deterministic() {
+        // 1. Transit-delay physical bound verifier: UWB 20 ns (~3 m) vs software RTT 5 ms (~749.5 km).
+        let uwb = TransitBoundConfig::uwb_distance_bound_3m();
+        let sw = TransitBoundConfig::software_rtt_5ms();
+        assert!((uwb.max_bound_radius_m() - 2.997_924_58).abs() < 1e-6);
+        assert!(sw.max_bound_radius_m() > 749_000.0);
+
+        let uwb_0 = evaluate_transit_delay_bound(0.0, &uwb);
+        let uwb_10 = evaluate_transit_delay_bound(10.0, &uwb);
+        let uwb_50 = evaluate_transit_delay_bound(50.0, &uwb);
+        let uwb_10us = evaluate_transit_delay_bound(10_000.0, &uwb);
+        assert!(uwb_0.accepted_within_bound);
+        assert!(uwb_10.accepted_within_bound);
+        assert!(!uwb_50.accepted_within_bound);
+        assert!(!uwb_10us.accepted_within_bound);
+        assert!((uwb_50.excess_path_m - 7.494_811_45).abs() < 1e-6);
+        assert!((uwb_10us.excess_path_m - 1_498.962_29).abs() < 1e-4);
+
+        for dt_ns in [0.0, 10.0, 50.0, 200.0, 1_000.0, 10_000.0] {
+            let sw_out = evaluate_transit_delay_bound(dt_ns, &sw);
+            assert!(
+                sw_out.accepted_within_bound,
+                "5 ms software RTT ceiling cannot bound {dt_ns} ns excess transit delay"
+            );
+        }
+
+        // 2. Analytical correlated quorum FAR is strictly monotone in rho for both profiles.
+        let rhos = [0.0, 0.25, 0.50, 0.75, 0.95];
+        for p_far in [BASELINE_HRP_NOMINAL_FAR, TIME_HOPPED_DS_TWR_NOMINAL_FAR] {
+            let indep = binomial_tail_at_least(2, 3, p_far);
+            let mut prev = -1.0_f64;
+            for &rho in &rhos {
+                let far = analytical_correlated_quorum_far(2, 3, p_far, rho);
+                if rho == 0.0 {
+                    assert!((far - indep).abs() < 1e-12);
+                }
+                assert!(
+                    far >= prev,
+                    "correlated quorum FAR must be monotone in rho: p={p_far}, rho={rho}"
+                );
+                assert!(far <= p_far + 1e-12);
+                prev = far;
+            }
+            assert!(
+                prev > indep * 5.0,
+                "high correlation rho=0.95 must materially degrade quorum FAR"
+            );
+        }
+
+        // 3. Deterministic Monte Carlo reproducibility under ChaCha8Rng (and Miri-safe).
+        let corr_cfg = CorrelatedQuorumConfig {
+            channel: RangingChannelConfig {
+                profile: RangingProfile::BaselineHrp,
+                nlos_attenuation_db: 0.0,
+                leading_edge_threshold_db: NOMINAL_LEADING_EDGE_THRESHOLD_DB,
+                radius_cm: 300,
+                override_single_link_far: None,
+            },
+            correlation_rho: 0.75,
+            quorum_k: 2,
+            quorum_n: 3,
+        };
+        let mut rng_a = ChaCha8Rng::seed_from_u64(4242);
+        let mut rng_b = ChaCha8Rng::seed_from_u64(4242);
+        let draws = if cfg!(miri) { 8 } else { 400 };
+        let mut hits = 0usize;
+        for _ in 0..draws {
+            let a = sample_correlated_quorum(4_500, &corr_cfg, &mut rng_a);
+            let b = sample_correlated_quorum(4_500, &corr_cfg, &mut rng_b);
+            assert_eq!(a.accepted_witnesses, b.accepted_witnesses);
+            assert_eq!(a.quorum_met, b.quorum_met);
+            assert!((a.shared_factor_z - b.shared_factor_z).abs() < 1e-12);
+            if a.quorum_met {
+                hits += 1;
+            }
+        }
+        if !cfg!(miri) {
+            let emp = hits as f64 / draws as f64;
+            let ana = analytical_correlated_quorum_far(2, 3, BASELINE_HRP_NOMINAL_FAR, 0.75);
+            assert!(
+                (emp - ana).abs() < 0.03,
+                "empirical correlated FAR {emp:.4} diverged from analytical {ana:.4}"
+            );
+        }
     }
 }

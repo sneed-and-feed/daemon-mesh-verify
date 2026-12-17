@@ -17,10 +17,10 @@
 use std::path::PathBuf;
 
 use sim_core::{
-    CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
-    DenyReason, EpochHeader, IntentRequest, KeyRegistry, NodeState, ScopeEntry, Sig,
-    SignedDelegation, SignedWitnessReceipt, Tier, WitnessReceiptBody, blake3_cid,
-    epoch_payload_hash, evaluate_intent,
+    CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DOMAIN_USER_PRESENCE, DaemonKeypair,
+    DecisionKind, DelegationBody, DenyReason, EpochHeader, IntentRequest, KeyRegistry, NodeState,
+    ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation, SignedWitnessReceipt, Tier,
+    UserPresenceBody, WitnessReceiptBody, blake3_cid, epoch_payload_hash, evaluate_intent,
 };
 use sim_eval::{
     EMBEDDED_CEDAR_POLICY, EMBEDDED_CEDAR_SCHEMA, load_vector_suite, verify_vector_suite,
@@ -56,9 +56,19 @@ fn gate_5a_lean_rust_cedar_differential_parity() {
     let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
         .expect("policies/daemon.cedarschema and policies/daemon.cedar must validate strictly");
 
-    let report = verify_vector_suite(&suite, &engine, 500).unwrap_or_else(|err| {
+    let report = verify_vector_suite(&suite, &engine, 560).unwrap_or_else(|err| {
         panic!("Gate 5a differential parity check failed: {err}");
     });
+    assert_eq!(
+        report.total_vectors, 570,
+        "expected 570 v0.0.4 Lean golden vectors, got {}",
+        report.total_vectors
+    );
+    assert_eq!(
+        report.distinct_deny_reasons, 19,
+        "expected all 19 canonical DenyReason variants in golden vectors, got {}",
+        report.distinct_deny_reasons
+    );
 
     println!(
         "Gate 5a PASS: verified {} Lean golden vectors (permit={}, deny={}, distinct_deny_reasons={}) with 100% parity across sim-core and sim-policy",
@@ -71,22 +81,31 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
     let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
         .expect("embedded Cedar schema and policy must validate");
 
-    // Deterministic real Ed25519 keys for root (1), delegate (2), invoker (3), and witnesses (101, 102).
+    // Deterministic real Ed25519 keys for root (1), delegate (2), witnesses (101, 102),
+    // enrolled authenticator (301), and unenrolled authenticator (399).
     let seed = 2026_1215u64;
     let kp_root = DaemonKeypair::from_u64_seed(1, seed);
     let kp_mid = DaemonKeypair::from_u64_seed(2, seed);
     let kp_w1 = DaemonKeypair::from_u64_seed(101, seed);
     let kp_w2 = DaemonKeypair::from_u64_seed(102, seed);
+    let kp_auth = DaemonKeypair::from_u64_seed(301, seed);
+    let kp_unenrolled_auth = DaemonKeypair::from_u64_seed(399, seed);
 
     let mut registry = KeyRegistry::new();
     registry.register_keypair(&kp_root);
     registry.register_keypair(&kp_mid);
     registry.register_keypair(&kp_w1);
     registry.register_keypair(&kp_w2);
+    registry.register_keypair(&kp_auth);
+    registry.register_keypair(&kp_unenrolled_auth);
 
-    let now = 50_000u64;
+    let now = 1_000_000u64;
     let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"daemon-mesh/gate-5a/crypto-bridge-anchor");
     let anchor_hash = epoch_cid.to_hash53();
+    let intent_challenge_cid = blake3_cid(
+        DOMAIN_USER_PRESENCE,
+        b"daemon-mesh/gate-5a/intent-challenge",
+    );
 
     let mut genesis = EpochHeader {
         author: 1,
@@ -173,34 +192,71 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
     )
     .expect("sign witness 2");
 
-    let valid_bundle = CapabilityBundle {
+    let valid_presence = SignedUserPresenceAttestation::sign(
+        &kp_auth,
+        UserPresenceBody {
+            authenticator: 301,
+            subject: 3,
+            challenge_cid: intent_challenge_cid,
+            attested_at: now - 1,
+            user_verified: true,
+        },
+    )
+    .expect("sign enrolled user presence");
+
+    let bundle_without_presence = CapabilityBundle {
         chain: vec![d1.clone(), d2.clone()],
         witnesses: vec![w1, w2],
         history_merkle_root: Some(epoch_cid),
         presence: None,
     };
 
-    // Verify wire round-trips (both self-contained DAG-CBOR and < 480 B CompactCborBundle).
+    let valid_bundle = CapabilityBundle {
+        presence: Some(valid_presence),
+        ..bundle_without_presence.clone()
+    };
+
+    // Verify wire round-trips (self-contained DAG-CBOR + warm CompactCborBundle without & with presence).
     let dag_cbor_bytes = valid_bundle.encode_dag_cbor().expect("encode DAG-CBOR");
     let decoded_full = CapabilityBundle::decode_dag_cbor(&dag_cbor_bytes).expect("decode DAG-CBOR");
     assert_eq!(decoded_full, valid_bundle);
 
-    let compact = CompactCborBundle::from_bundle_with_registry(&valid_bundle, &registry)
-        .expect("build CompactCborBundle");
-    let compact_bytes = compact.encode_compact_cbor().expect("encode CompactCbor");
+    let compact_no_presence =
+        CompactCborBundle::from_bundle_with_registry(&bundle_without_presence, &registry)
+            .expect("build CompactCborBundle without presence");
+    let compact_bytes = compact_no_presence
+        .encode_compact_cbor()
+        .expect("encode CompactCbor");
     assert!(
         compact_bytes.len() < 480,
-        "CompactCborBundle exceeded 480 B: {} B",
+        "warm CompactCborBundle without presence exceeded 480 B: {} B",
         compact_bytes.len()
     );
     let expanded_compact = CompactCborBundle::decode_compact_cbor(&compact_bytes)
         .expect("decode CompactCbor")
         .verify_with_registry(&registry)
         .expect("verify CompactCbor");
-    assert_eq!(expanded_compact, valid_bundle);
+    assert_eq!(expanded_compact, bundle_without_presence);
 
-    // Helper running a real CapabilityBundle through verify_to_symbolic -> sim-core -> Cedar 4.15.0
-    // WITHOUT skipping digest verification or re-signing tampered payloads.
+    let compact_with_presence =
+        CompactCborBundle::from_bundle_with_registry(&valid_bundle, &registry)
+            .expect("build CompactCborBundle with presence");
+    let compact_with_presence_bytes = compact_with_presence
+        .encode_compact_cbor()
+        .expect("encode CompactCbor with presence");
+    assert!(
+        compact_with_presence_bytes.len() < 600,
+        "warm CompactCborBundle with signed presence exceeded 600 B: {} B",
+        compact_with_presence_bytes.len()
+    );
+    let expanded_compact_wp = CompactCborBundle::decode_compact_cbor(&compact_with_presence_bytes)
+        .expect("decode CompactCbor with presence")
+        .verify_with_registry(&registry)
+        .expect("verify CompactCbor with presence");
+    assert_eq!(expanded_compact_wp, valid_bundle);
+
+    // Helper running a real CapabilityBundle through verify_to_symbolic_with_presence -> sim-core ->
+    // Cedar 4.15.0 WITHOUT skipping digest verification or re-signing tampered payloads.
     let assert_bridge_parity =
         |label: &str,
          bundle: &CapabilityBundle,
@@ -208,7 +264,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
          eval_now: u64,
          expected_decision: DecisionKind,
          expected_reason: Option<DenyReason>| {
-            let (sym_chain, sym_witnesses, oracle) = bundle.verify_to_symbolic(&registry);
+            let (sym_chain, sym_witnesses, sym_presence, oracle) =
+                bundle.verify_to_symbolic_with_presence(&registry);
             let req = IntentRequest {
                 request_id: 9001,
                 invoker: 3,
@@ -221,8 +278,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
                 chain: sym_chain,
                 witnesses: sym_witnesses,
                 causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
-                intent_challenge_hash: 0,
-                presence: None,
+                intent_challenge_hash: intent_challenge_cid.to_hash53(),
+                presence: sym_presence,
                 policy_forbid_flag: false,
             };
 
@@ -358,7 +415,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         chain: vec![d1, d2],
         witnesses: vec![w1],
         history_merkle_root: Some(epoch_cid),
-        presence: None,
+        presence: Some(valid_presence),
     };
     assert_bridge_parity(
         "insufficient-witness-quorum",
@@ -369,8 +426,88 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         Some(DenyReason::InsufficientWitnessQuorum),
     );
 
+    // Case 10: Missing user-presence attestation on Tier::High -> MissingUserPresence
+    assert_bridge_parity(
+        "missing-user-presence",
+        &bundle_without_presence,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::MissingUserPresence),
+    );
+
+    // Case 11: Stale real Ed25519-signed user-presence attestation -> StaleUserPresence
+    let stale_presence = SignedUserPresenceAttestation::sign(
+        &kp_auth,
+        UserPresenceBody {
+            authenticator: 301,
+            subject: 3,
+            challenge_cid: intent_challenge_cid,
+            attested_at: now - 120,
+            user_verified: true,
+        },
+    )
+    .expect("sign stale user presence");
+    let stale_presence_bundle = CapabilityBundle {
+        presence: Some(stale_presence),
+        ..bundle_without_presence.clone()
+    };
+    assert!(stale_presence_bundle.verify_all(&registry).is_ok());
+    assert_bridge_parity(
+        "stale-user-presence",
+        &stale_presence_bundle,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::StaleUserPresence),
+    );
+
+    // Case 12: Tampered Ed25519 signature on user-presence attestation (1 bit flipped, NOT re-signed)
+    let mut tampered_presence_sig = valid_bundle.clone();
+    tampered_presence_sig
+        .presence
+        .as_mut()
+        .expect("presence")
+        .signature[11] ^= 0x20;
+    assert!(tampered_presence_sig.verify_all(&registry).is_err());
+    assert_bridge_parity(
+        "tampered-user-presence-ed25519-sig",
+        &tampered_presence_sig,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidUserPresence),
+    );
+
+    // Case 13: Real Ed25519-signed presence from an unenrolled authenticator (DID 399 not in trusted_authenticators)
+    let unenrolled_presence = SignedUserPresenceAttestation::sign(
+        &kp_unenrolled_auth,
+        UserPresenceBody {
+            authenticator: 399,
+            subject: 3,
+            challenge_cid: intent_challenge_cid,
+            attested_at: now - 1,
+            user_verified: true,
+        },
+    )
+    .expect("sign unenrolled user presence");
+    let unenrolled_presence_bundle = CapabilityBundle {
+        presence: Some(unenrolled_presence),
+        ..bundle_without_presence
+    };
+    assert!(unenrolled_presence_bundle.verify_all(&registry).is_ok());
+    assert_bridge_parity(
+        "unenrolled-authenticator-user-presence",
+        &unenrolled_presence_bundle,
+        &base_state,
+        now,
+        DecisionKind::Deny,
+        Some(DenyReason::InvalidUserPresence),
+    );
+
     println!(
-        "Gate 5a Crypto Bridge PASS: 9/9 real Ed25519 + BLAKE3 + CompactCborBundle ({} B) scenarios achieved 100% Decision & DenyReason parity across sim-core and cedar-policy 4.15.0",
-        compact_bytes.len()
+        "Gate 5a Crypto Bridge PASS: 13/13 real Ed25519 + BLAKE3 + CompactCborBundle ({} B no-presence / {} B with-presence) scenarios achieved 100% Decision & DenyReason parity across sim-core and cedar-policy 4.15.0",
+        compact_bytes.len(),
+        compact_with_presence_bytes.len()
     );
 }

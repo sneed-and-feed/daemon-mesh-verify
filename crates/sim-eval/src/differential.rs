@@ -7,8 +7,8 @@ use std::path::Path;
 use sim_core::{
     DecisionKind, Delegation, DenyReason, EpochHeader, GoldenVector, GoldenVectorSuite,
     IntentRequest, ListOracle, NodeState, OracleEntry, PolicyReceipt, ScopeEntry, Sig, Tier,
-    VerifyOracle, WitnessReceipt, admit, delegation_payload_hash, epoch_payload_hash,
-    evaluate_intent, witness_payload_hash,
+    UserPresenceAttestation, VerifyOracle, WitnessReceipt, admit, delegation_payload_hash,
+    epoch_payload_hash, evaluate_intent, presence_payload_hash, witness_payload_hash,
 };
 use sim_policy::{PolicyEngine, PolicySummary, summarize_intent};
 use thiserror::Error;
@@ -194,7 +194,7 @@ pub fn verify_vector_suite(
 }
 
 /// Construct a deterministic synthetic golden vector fixture suite covering `Permit`
-/// and all 16 canonical `DenyReason` variants for Phase 1 `cargo test -p sim-eval --lib`.
+/// and all 19 canonical `DenyReason` variants for `cargo test -p sim-eval --lib`.
 #[must_use]
 pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     let now = 5_000;
@@ -260,6 +260,27 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         w
     };
 
+    let make_presence = |authenticator: u64,
+                         subject: u64,
+                         challenge_hash: u64,
+                         attested_at: u64,
+                         user_verified: bool| {
+        let mut att = UserPresenceAttestation {
+            authenticator,
+            subject,
+            challenge_hash,
+            attested_at,
+            user_verified,
+            sig: Sig {
+                signer: authenticator,
+                payload_hash: 0,
+                tag: 1,
+            },
+        };
+        att.sig.payload_hash = presence_payload_hash(&att);
+        att
+    };
+
     let base_state = || NodeState {
         local_clock: now,
         revoked_cids: vec![],
@@ -278,26 +299,36 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     let valid_del = make_del(10, 1, 2, 0x0F, now - 100, now + 100, None);
     let w1 = make_wit(101, 2, 120, now - 5);
     let w2 = make_wit(102, 2, 140, now - 4);
+    let valid_presence = make_presence(301, 2, 7777, now - 2, true);
 
-    let base_oracle_entries = |dels: &[Delegation], wits: &[WitnessReceipt]| {
-        let mut entries = vec![OracleEntry {
-            signer: base_epoch.author,
-            payload_hash: base_epoch.sig.payload_hash,
-        }];
-        for d in dels {
-            entries.push(OracleEntry {
-                signer: d.issuer,
-                payload_hash: d.sig.payload_hash,
-            });
-        }
-        for w in wits {
-            entries.push(OracleEntry {
-                signer: w.witness,
-                payload_hash: w.sig.payload_hash,
-            });
-        }
-        entries
-    };
+    let base_oracle_entries =
+        |dels: &[Delegation],
+         wits: &[WitnessReceipt],
+         presence: Option<&UserPresenceAttestation>| {
+            let mut entries = vec![OracleEntry {
+                signer: base_epoch.author,
+                payload_hash: base_epoch.sig.payload_hash,
+            }];
+            for d in dels {
+                entries.push(OracleEntry {
+                    signer: d.issuer,
+                    payload_hash: d.sig.payload_hash,
+                });
+            }
+            for w in wits {
+                entries.push(OracleEntry {
+                    signer: w.witness,
+                    payload_hash: w.sig.payload_hash,
+                });
+            }
+            if let Some(att) = presence {
+                entries.push(OracleEntry {
+                    signer: att.authenticator,
+                    payload_hash: att.sig.payload_hash,
+                });
+            }
+            entries
+        };
 
     let base_req = || IntentRequest {
         request_id: 1,
@@ -312,7 +343,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         witnesses: vec![w1, w2],
         causal_anchor: Some(anchor_hash),
         intent_challenge_hash: 7777,
-        presence: None,
+        presence: Some(valid_presence),
         policy_forbid_flag: false,
     };
 
@@ -322,7 +353,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     {
         let st = base_state();
         let req = base_req();
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-permit-high",
             "valid high-tier quorum permit",
@@ -345,7 +376,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let d1 = make_del(10, 1, 2, 0x0F, now - 100, now + 100, None);
         let d2 = make_del(10, 2, 2, 0x0F, now - 100, now + 100, Some(10));
         req.chain = vec![d1, d2];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-cyclic-chain", "duplicate CID cycle", or, st, req));
     }
     // 3. ChainDepthExceeded
@@ -353,7 +384,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut st = base_state();
         st.max_chain_depth = 0;
         let req = base_req();
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-depth-exceeded",
             "depth exceeds max_chain_depth",
@@ -379,7 +410,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut st = base_state();
         st.revoked_cids.push(10);
         let req = base_req();
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-revoked-cid", "revoked delegation CID", or, st, req));
     }
     // 6. RevokedIssuer
@@ -387,7 +418,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut st = base_state();
         st.revoked_dids.push(1);
         let req = base_req();
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-revoked-issuer", "revoked root issuer", or, st, req));
     }
     // 7. EquivocatingActor
@@ -395,7 +426,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut st = base_state();
         st.equivocators.push(2);
         let req = base_req();
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-equivocator", "equivocating invoker", or, st, req));
     }
     // 8. NotYetValid
@@ -403,7 +434,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let st = base_state();
         let mut req = base_req();
         req.chain = vec![make_del(11, 1, 2, 0x0F, now + 10, now + 100, None)];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-not-yet-valid", "not_before in the future", or, st, req));
     }
     // 9. ExpiredDelegation
@@ -411,7 +442,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let st = base_state();
         let mut req = base_req();
         req.chain = vec![make_del(12, 1, 2, 0x0F, now - 100, now - 1, None)];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-expired", "delegation expired", or, st, req));
     }
     // 10. ScopeEscalation
@@ -422,7 +453,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
             action: 1,
             resource_mask: 0xFF,
         }];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-scope-escalation",
             "requested scope widens leaf",
@@ -436,7 +467,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let st = base_state();
         let mut req = base_req();
         req.causal_anchor = Some(999_999);
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-missing-anchor",
             "unknown causal anchor hash",
@@ -450,7 +481,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut st = base_state();
         st.revoked_dids.push(101);
         let req = base_req();
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-revoked-witness", "revoked witness DID", or, st, req));
     }
     // 13. WitnessOutOfRange
@@ -459,7 +490,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut req = base_req();
         let far_w = make_wit(102, 2, 450, now - 4);
         req.witnesses = vec![w1, far_w];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-witness-oor",
             "witness distance exceeds radius_cm",
@@ -474,7 +505,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let mut req = base_req();
         let stale_w = make_wit(102, 2, 140, now - 90);
         req.witnesses = vec![w1, stale_w];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-witness-stale",
             "witness timestamp exceeds max age",
@@ -488,7 +519,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         let st = base_state();
         let mut req = base_req();
         req.witnesses = vec![w1];
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-insufficient-quorum",
             "only 1 of 2 required witnesses",
@@ -497,12 +528,54 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
             req,
         ));
     }
-    // 16. PolicyForbid
+    // 16. MissingUserPresence
+    {
+        let st = base_state();
+        let mut req = base_req();
+        req.presence = None;
+        let or = base_oracle_entries(&req.chain, &req.witnesses, None);
+        cases.push((
+            "syn-missing-presence",
+            "missing user presence attestation on high tier",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 17. InvalidUserPresence
+    {
+        let st = base_state();
+        let mut req = base_req();
+        req.presence = Some(make_presence(301, 2, 7777, now - 2, false));
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
+        cases.push((
+            "syn-invalid-presence",
+            "user_verified flag false on presence attestation",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 18. StaleUserPresence
+    {
+        let st = base_state();
+        let mut req = base_req();
+        req.presence = Some(make_presence(301, 2, 7777, now - 120, true));
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
+        cases.push((
+            "syn-stale-presence",
+            "presence attestation exceeds max_presence_age_sec",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 19. PolicyForbid
     {
         let st = base_state();
         let mut req = base_req();
         req.policy_forbid_flag = true;
-        let or = base_oracle_entries(&req.chain, &req.witnesses);
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-policy-forbid",
             "explicit policy forbid flag",

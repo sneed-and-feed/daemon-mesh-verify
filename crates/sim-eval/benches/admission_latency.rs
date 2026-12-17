@@ -1,5 +1,6 @@
 //! Criterion microbenchmark measuring full end-to-end admission latency:
-//! A2A JSON-RPC decode, DAG-CBOR decode, BLAKE3 CID & Ed25519 signature verification,
+//! A2A JSON-RPC decode, DAG-CBOR decode, BLAKE3 CID & Ed25519 signature verification
+//! (delegation chain, proximity witnesses, and signed `UserPresenceAttestation`),
 //! `sim-core` causal DAG & 2-of-3 witness quorum evaluation, and `cedar-policy` evaluation
 //! across delegation depths `1, 3, 5, 10, 20`.
 //!

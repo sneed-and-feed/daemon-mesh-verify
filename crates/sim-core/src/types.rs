@@ -60,7 +60,7 @@ impl Tier {
     }
 }
 
-/// Canonical 19-variant `DenyReason` enum shared 1:1 with Lean 4 `DaemonSpec.DenyReason`,
+/// Canonical 23-variant `DenyReason` enum shared 1:1 with Lean 4 `DaemonSpec.DenyReason`,
 /// `vectors/vector_schema.json`, and Cedar `PolicyReceipt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DenyReason {
@@ -83,10 +83,14 @@ pub enum DenyReason {
     InvalidUserPresence,
     StaleUserPresence,
     PolicyForbid,
+    RootEpochRollback,
+    RootEquivocation,
+    RecoveryPending,
+    StaleRootManifest,
 }
 
 impl DenyReason {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 23] = [
         Self::InvalidSignature,
         Self::EmptyOrMalformedChain,
         Self::CyclicChain,
@@ -106,6 +110,10 @@ impl DenyReason {
         Self::InvalidUserPresence,
         Self::StaleUserPresence,
         Self::PolicyForbid,
+        Self::RootEpochRollback,
+        Self::RootEquivocation,
+        Self::RecoveryPending,
+        Self::StaleRootManifest,
     ];
 
     /// Canonical string identifier matching `DaemonSpec.DenyReason.toCanonicalString`
@@ -132,6 +140,10 @@ impl DenyReason {
             Self::InvalidUserPresence => "InvalidUserPresence",
             Self::StaleUserPresence => "StaleUserPresence",
             Self::PolicyForbid => "PolicyForbid",
+            Self::RootEpochRollback => "RootEpochRollback",
+            Self::RootEquivocation => "RootEquivocation",
+            Self::RecoveryPending => "RecoveryPending",
+            Self::StaleRootManifest => "StaleRootManifest",
         }
     }
 }
@@ -243,6 +255,152 @@ pub struct UserPresenceAttestation {
     pub sig: Sig,
 }
 
+/// Default checkpoint-epoch recovery challenge window (~3 days of hourly epochs).
+pub const DEFAULT_RECOVERY_DELAY_EPOCHS: u64 = 72;
+
+/// Default checkpoint-epoch cooldown enforced after a root-signed recovery veto.
+pub const DEFAULT_VETO_COOLDOWN_EPOCHS: u64 = 24;
+
+/// Guardian class enforcing mixed `Human` + `Device` recovery quorums.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum GuardianClass {
+    Human,
+    Device,
+}
+
+impl GuardianClass {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "Human",
+            Self::Device => "Device",
+        }
+    }
+}
+
+/// Enrolled recovery guardian entry pairing a guardian DID with its `GuardianClass`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardianEntry {
+    pub did: Did,
+    pub gclass: GuardianClass,
+}
+
+/// Signed owner-root manifest pinning the active root key, mandatory non-zero
+/// pre-committed successor commitment, explicit carried-forward device DIDs,
+/// enrolled guardian set, and checkpoint-based recovery parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootManifest {
+    pub epoch: u64,
+    pub root_did: Did,
+    pub manifest_hash: Hash,
+    pub prev_manifest_hash: Option<Hash>,
+    pub successor_commitment: Hash,
+    pub guardians: Vec<GuardianEntry>,
+    pub guardian_threshold: u64,
+    pub carried_devices: Vec<Did>,
+    pub recovery_delay_epochs: u64,
+    pub veto_cooldown_epochs: u64,
+    pub sig: Sig,
+}
+
+/// Signed guardian approval binding a guardian DID to a target recovery manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardianApproval {
+    pub guardian: Did,
+    pub target_epoch: u64,
+    pub target_manifest_hash: Hash,
+    pub sig: Sig,
+}
+
+/// Owner-root rotation transition mirroring `DaemonSpec.RootTransition`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RootTransition {
+    SuccessorReveal {
+        prev_epoch: u64,
+        new_manifest: RootManifest,
+        revealed_key: Did,
+        prev_root_sig: Sig,
+    },
+    GuardianRecovery {
+        prev_epoch: u64,
+        new_manifest: RootManifest,
+        approvals: Vec<GuardianApproval>,
+        initiated_at_epoch: u64,
+        completed_at_epoch: u64,
+        vetoed: bool,
+    },
+}
+
+impl RootTransition {
+    #[must_use]
+    pub const fn target_manifest(&self) -> &RootManifest {
+        match self {
+            Self::SuccessorReveal { new_manifest, .. }
+            | Self::GuardianRecovery { new_manifest, .. } => new_manifest,
+        }
+    }
+}
+
+/// Signed veto from the active owner-root cancelling a pending guardian recovery attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryVeto {
+    pub root_did: Did,
+    pub epoch: u64,
+    pub target_manifest_hash: Hash,
+    pub veto_checkpoint_epoch: u64,
+    pub sig: Sig,
+}
+
+/// Cryptographic fault evidence of root manifest equivocation or a vetoed recovery event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootFaultEvidence {
+    pub epoch: u64,
+    pub manifest_hash1: Hash,
+    pub manifest_hash2: Hash,
+    pub root_did: Did,
+}
+
+/// Owner-root verification state projection mirroring `DaemonSpec.RootState`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootState {
+    pub active_root_epoch: u64,
+    pub active_manifest_hash: Hash,
+    pub active_successor_commitment: Hash,
+    pub root_equivocated: bool,
+    pub recovery_pending: bool,
+    pub recovery_start_epoch: u64,
+    pub recovery_delay_epochs: u64,
+    pub current_checkpoint_epoch: u64,
+    pub last_veto_epoch: Option<u64>,
+    pub veto_cooldown_epochs: u64,
+    pub known_root_manifests: Vec<RootManifest>,
+}
+
+impl Default for RootState {
+    fn default() -> Self {
+        Self {
+            active_root_epoch: 0,
+            active_manifest_hash: 0,
+            active_successor_commitment: 0,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            current_checkpoint_epoch: 0,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            known_root_manifests: Vec::new(),
+        }
+    }
+}
+
 /// Incoming authorization intent request evaluated by `admit`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +416,8 @@ pub struct IntentRequest {
     pub intent_challenge_hash: Hash,
     pub presence: Option<UserPresenceAttestation>,
     pub policy_forbid_flag: bool,
+    pub intent_root_epoch: u64,
+    pub manifest_epoch: u64,
 }
 
 /// Local daemon verification state replicated via CRDT anti-entropy gossip.
@@ -276,6 +436,52 @@ pub struct NodeState {
     pub radius_cm: DistanceCm,
     pub max_witness_age_sec: Timestamp,
     pub max_presence_age_sec: Timestamp,
+    pub active_root_epoch: u64,
+    pub active_manifest_hash: Hash,
+    pub active_successor_commitment: Hash,
+    pub root_equivocated: bool,
+    pub recovery_pending: bool,
+    pub recovery_start_epoch: u64,
+    pub recovery_delay_epochs: u64,
+    pub current_checkpoint_epoch: u64,
+    pub last_veto_epoch: Option<u64>,
+    pub veto_cooldown_epochs: u64,
+    pub known_root_manifests: Vec<RootManifest>,
+}
+
+impl NodeState {
+    /// Project the owner-root fields of this `NodeState` into a `RootState`.
+    #[must_use]
+    pub fn root_state(&self) -> RootState {
+        RootState {
+            active_root_epoch: self.active_root_epoch,
+            active_manifest_hash: self.active_manifest_hash,
+            active_successor_commitment: self.active_successor_commitment,
+            root_equivocated: self.root_equivocated,
+            recovery_pending: self.recovery_pending,
+            recovery_start_epoch: self.recovery_start_epoch,
+            recovery_delay_epochs: self.recovery_delay_epochs,
+            current_checkpoint_epoch: self.current_checkpoint_epoch,
+            last_veto_epoch: self.last_veto_epoch,
+            veto_cooldown_epochs: self.veto_cooldown_epochs,
+            known_root_manifests: self.known_root_manifests.clone(),
+        }
+    }
+
+    /// Overwrite the owner-root fields of this `NodeState` from a `RootState`.
+    pub fn apply_root_state(&mut self, rs: RootState) {
+        self.active_root_epoch = rs.active_root_epoch;
+        self.active_manifest_hash = rs.active_manifest_hash;
+        self.active_successor_commitment = rs.active_successor_commitment;
+        self.root_equivocated = rs.root_equivocated;
+        self.recovery_pending = rs.recovery_pending;
+        self.recovery_start_epoch = rs.recovery_start_epoch;
+        self.recovery_delay_epochs = rs.recovery_delay_epochs;
+        self.current_checkpoint_epoch = rs.current_checkpoint_epoch;
+        self.last_veto_epoch = rs.last_veto_epoch;
+        self.veto_cooldown_epochs = rs.veto_cooldown_epochs;
+        self.known_root_manifests = rs.known_root_manifests;
+    }
 }
 
 /// Structured deterministic audit receipt matching `vectors/vector_schema.json`.
@@ -326,7 +532,7 @@ pub struct GoldenVectorSuite {
 }
 
 /// Expected golden vector contract schema version from `vectors/vector_schema.json`.
-pub const VECTOR_SCHEMA_VERSION: &str = "2.0.0";
+pub const VECTOR_SCHEMA_VERSION: &str = "3.0.0";
 
 /// Expected Lean 4 toolchain string from `vectors/vector_schema.json`.
 pub const EXPECTED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";

@@ -8,7 +8,7 @@ import DaemonSpec.CoPresenceDAG
 
 Frozen Phase 0 decision contract mirrored 1:1 by Rust `sim-core` and `policies/daemon.cedar`.
 
-Canonical `DenyReason` precedence order (1 -> 14):
+Canonical `DenyReason` precedence order (1 -> 15):
 1. `EmptyOrMalformedChain`  2. `CyclicChain`  3. `ChainDepthExceeded`  4. `InvalidSignature` (chain)
 5. `RevokedCid`  6. `RevokedIssuer`  7. `EquivocatingActor` (chain)  8. `NotYetValid`
 9. `ExpiredDelegation`  10. `ScopeEscalation`  11. `MissingCausalAnchor` (`Medium`/`High`)
@@ -17,7 +17,12 @@ Canonical `DenyReason` precedence order (1 -> 14):
     12g `InsufficientWitnessQuorum` (`qualified.length < quorumK`).
 13. User presence attestation (`High`): 13a `MissingUserPresence`, 13b `InvalidUserPresence`,
     13c `StaleUserPresence`.
-14. `PolicyForbid` (`policyForbidFlag`).
+14. Owner-root epoch & recovery checks: 14a `RootEpochRollback` (`manifestEpoch < activeRootEpoch`),
+    14b `StaleRootManifest` (`manifestEpoch > activeRootEpoch`), 14c `RootEquivocation` (`High`),
+    14d `RecoveryPending` (`High` with unelapsed recovery challenge window),
+    14e `StaleRootManifest` (`High`: `intentRootEpoch != activeRootEpoch`; `Low`/`Medium`: `intentRootEpoch > activeRootEpoch`,
+    grandfathering `intentRootEpoch <= activeRootEpoch` until natural expiry).
+15. `PolicyForbid` (`policyForbidFlag`).
 -/
 
 namespace DaemonSpec
@@ -72,17 +77,43 @@ def validatePresence
       else
         none
 
+/-- Returns `true` iff a guardian recovery challenge window is currently active and unelapsed
+in checkpoint epochs (`st.currentCheckpointEpoch < st.recoveryStartEpoch + st.recoveryDelayEpochs`). -/
+def recoveryWindowActive (st : NodeState) : Bool :=
+  st.recoveryPending && decide (st.currentCheckpointEpoch < st.recoveryStartEpoch + st.recoveryDelayEpochs)
+
+/-- Validate owner-root epoch consistency, equivocation lock, recovery challenge window,
+and tier-specific carry-forward grandfathering (canonical precedence 14a–14e). -/
+def validateRootState (st : NodeState) (req : IntentRequest) : Option DenyReason :=
+  if req.manifestEpoch < st.activeRootEpoch then some .RootEpochRollback
+  else if req.manifestEpoch > st.activeRootEpoch then some .StaleRootManifest
+  else
+    match req.tier with
+    | .High =>
+        if st.rootEquivocated then some .RootEquivocation
+        else if recoveryWindowActive st then some .RecoveryPending
+        else if req.intentRootEpoch != st.activeRootEpoch then some .StaleRootManifest
+        else none
+    | .Low | .Medium =>
+        if req.intentRootEpoch > st.activeRootEpoch then some .StaleRootManifest
+        else none
+
 /-- Pure total authorization kernel returning `Decision.Permit` or `Decision.Deny reason`. -/
 def admit (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : Decision :=
   match validateChain oracle st req.chain req.invoker req.requiredScope req.now with
   | some reason => .Deny reason
   | none =>
       match req.tier with
-      | .Low => if req.policyForbidFlag then .Deny .PolicyForbid else .Permit
+      | .Low =>
+          match validateRootState st req with
+          | some reason => .Deny reason
+          | none => if req.policyForbidFlag then .Deny .PolicyForbid else .Permit
       | .Medium =>
           if !causalAnchorResolved st req then .Deny .MissingCausalAnchor
-          else if req.policyForbidFlag then .Deny .PolicyForbid
-          else .Permit
+          else
+            match validateRootState st req with
+            | some reason => .Deny reason
+            | none => if req.policyForbidFlag then .Deny .PolicyForbid else .Permit
       | .High =>
           match req.causalAnchor with
           | none => .Deny .MissingCausalAnchor
@@ -95,8 +126,11 @@ def admit (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : Decis
                     match validatePresence oracle st req with
                     | some reason => .Deny reason
                     | none =>
-                        if req.policyForbidFlag then .Deny .PolicyForbid
-                        else .Permit
+                        match validateRootState st req with
+                        | some reason => .Deny reason
+                        | none =>
+                            if req.policyForbidFlag then .Deny .PolicyForbid
+                            else .Permit
 
 /-- Evaluate `req` and produce a structured `PolicyReceipt`. -/
 def evaluateIntent (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : PolicyReceipt :=
@@ -185,6 +219,43 @@ theorem validatePresence_none_elim
       · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotRev; cases hNotRev
       · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotEq; cases hNotEq
 
+theorem validateRootState_high_none_elim
+    {st : NodeState} {req : IntentRequest}
+    (hTier : req.tier = .High) (h : validateRootState st req = none) :
+    req.intentRootEpoch = st.activeRootEpoch ∧
+    req.manifestEpoch = st.activeRootEpoch ∧
+    st.rootEquivocated = false ∧
+    (st.recoveryPending = true →
+      st.recoveryStartEpoch + st.recoveryDelayEpochs ≤ st.currentCheckpointEpoch) := by
+  unfold validateRootState at h
+  let ⟨hNotLt, h⟩ := ite_some_eq_none h
+  let ⟨hNotGt, h⟩ := ite_some_eq_none h
+  have hManEq : req.manifestEpoch = st.activeRootEpoch :=
+    Nat.le_antisymm (Nat.le_of_not_lt hNotGt) (Nat.le_of_not_lt hNotLt)
+  rw [hTier] at h
+  dsimp only at h
+  let ⟨hNotEq, h⟩ := ite_some_eq_none h
+  let ⟨hNotRec, h⟩ := ite_some_eq_none h
+  let ⟨hNotIntNe, _⟩ := ite_some_eq_none h
+  have hEqFalse : st.rootEquivocated = false := by
+    cases hb : st.rootEquivocated with
+    | false => rfl
+    | true => exact absurd hb hNotEq
+  have hIntEq : req.intentRootEpoch = st.activeRootEpoch := by
+    cases hb : (req.intentRootEpoch != st.activeRootEpoch) with
+    | false => exact eq_of_bne_eq_false hb
+    | true => exact absurd hb hNotIntNe
+  have hRecDone : st.recoveryPending = true →
+      st.recoveryStartEpoch + st.recoveryDelayEpochs ≤ st.currentCheckpointEpoch := by
+    intro hPend
+    apply Nat.le_of_not_lt
+    intro hLt
+    apply hNotRec
+    unfold recoveryWindowActive
+    rw [hPend, decide_eq_true hLt]
+    rfl
+  exact ⟨hIntEq, hManEq, hEqFalse, hRecDone⟩
+
 theorem admit_high_permit_elim
     {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest}
     (hTier : req.tier = .High) (hPermit : admit oracle st req = .Permit) :
@@ -194,6 +265,7 @@ theorem admit_high_permit_elim
       hasKnownEpoch st anchorHash = true ∧
       validateWitnesses oracle st req anchorHash = none ∧
       validatePresence oracle st req = none ∧
+      validateRootState st req = none ∧
       req.policyForbidFlag = false := by
   unfold admit at hPermit
   cases hVal : validateChain oracle st req.chain req.invoker req.requiredScope req.now with
@@ -216,10 +288,14 @@ theorem admit_high_permit_elim
                   | some _ => simp only [hPres] at hPermit; cases hPermit
                   | none =>
                       simp only [hPres] at hPermit
-                      cases hForbid : req.policyForbidFlag with
-                      | true => simp only [hForbid, ↓reduceIte] at hPermit; cases hPermit
-                      | false =>
-                          exact ⟨(validChain_iff_validateChain_none ..).mpr hVal,
-                            anchorHash, rfl, hKnown, hWit, rfl, rfl⟩
+                      cases hRoot : validateRootState st req with
+                      | some _ => simp only [hRoot] at hPermit; cases hPermit
+                      | none =>
+                          simp only [hRoot] at hPermit
+                          cases hForbid : req.policyForbidFlag with
+                          | true => simp only [hForbid, ↓reduceIte] at hPermit; cases hPermit
+                          | false =>
+                              exact ⟨(validChain_iff_validateChain_none ..).mpr hVal,
+                                anchorHash, rfl, hKnown, hWit, rfl, rfl, rfl⟩
 
 end DaemonSpec

@@ -45,7 +45,7 @@ inductive Tier where
   | High
   deriving Repr, DecidableEq
 
-/-- Canonical 19-variant DenyReason enum shared 1:1 with Rust `sim-core`,
+/-- Canonical 23-variant DenyReason enum shared 1:1 with Rust `sim-core`,
 `vectors/vector_schema.json`, and Cedar `PolicyReceipt`. -/
 inductive DenyReason where
   | InvalidSignature
@@ -67,6 +67,10 @@ inductive DenyReason where
   | InvalidUserPresence
   | StaleUserPresence
   | PolicyForbid
+  | RootEpochRollback
+  | RootEquivocation
+  | RecoveryPending
+  | StaleRootManifest
   deriving Repr, DecidableEq
 
 /-- Total authorization decision returned by `PolicyKernel.admit`. -/
@@ -135,6 +139,97 @@ structure UserPresenceAttestation where
   sig : Sig
   deriving Repr, DecidableEq
 
+/-- Guardian class enforcing mixed `Human` + `Device` recovery quorums. -/
+inductive GuardianClass where
+  | Human
+  | Device
+  deriving Repr, DecidableEq
+
+/-- Canonical JSON string encoding for `GuardianClass`. -/
+def GuardianClass.toCanonicalString : GuardianClass → String
+  | .Human => "Human"
+  | .Device => "Device"
+
+/-- Enrolled recovery guardian entry pairing a guardian DID with its class. -/
+structure GuardianEntry where
+  did : Did
+  gclass : GuardianClass
+  deriving Repr, DecidableEq
+
+/-- Signed owner-root manifest pinning the active root key, mandatory non-zero
+pre-committed successor commitment, explicit carry-forward device list, guardian set,
+and checkpoint-based recovery delay / veto cooldown parameters. -/
+structure RootManifest where
+  epoch : Nat
+  rootDid : Did
+  manifestHash : Hash
+  prevManifestHash : Option Hash
+  successorCommitment : Hash
+  guardians : List GuardianEntry
+  guardianThreshold : Nat
+  carriedDevices : List Did
+  recoveryDelayEpochs : Nat
+  vetoCooldownEpochs : Nat
+  sig : Sig
+  deriving Repr, DecidableEq
+
+/-- Signed guardian approval binding a guardian DID to a target recovery manifest. -/
+structure GuardianApproval where
+  guardian : Did
+  targetEpoch : Nat
+  targetManifestHash : Hash
+  sig : Sig
+  deriving Repr, DecidableEq
+
+/-- Owner-root rotation transition: either pre-committed `successorReveal` or
+mixed-class checkpoint-delayed `guardianRecovery`. -/
+inductive RootTransition where
+  | successorReveal
+      (prevEpoch : Nat)
+      (newManifest : RootManifest)
+      (revealedKey : Did)
+      (prevRootSig : Sig)
+  | guardianRecovery
+      (prevEpoch : Nat)
+      (newManifest : RootManifest)
+      (approvals : List GuardianApproval)
+      (initiatedAtEpoch : Nat)
+      (completedAtEpoch : Nat)
+      (vetoed : Bool)
+  deriving Repr, DecidableEq
+
+/-- Signed veto from the active owner-root cancelling a pending guardian recovery attempt. -/
+structure RecoveryVeto where
+  rootDid : Did
+  epoch : Nat
+  targetManifestHash : Hash
+  vetoCheckpointEpoch : Nat
+  sig : Sig
+  deriving Repr, DecidableEq
+
+/-- Cryptographic fault evidence of root manifest equivocation or a vetoed recovery event. -/
+structure RootFaultEvidence where
+  epoch : Nat
+  manifestHash1 : Hash
+  manifestHash2 : Hash
+  rootDid : Did
+  deriving Repr, DecidableEq
+
+/-- Owner-root verification state projection mirroring the root fields on `NodeState`. -/
+structure RootState where
+  activeRootEpoch : Nat
+  activeManifestHash : Hash
+  activeSuccessorCommitment : Hash
+  rootEquivocated : Bool
+  recoveryPending : Bool
+  recoveryStartEpoch : Nat
+  recoveryDelayEpochs : Nat
+  currentCheckpointEpoch : Nat
+  lastVetoEpoch : Option Nat
+  vetoCooldownEpochs : Nat
+  knownRootManifests : List RootManifest
+  deriving Repr, DecidableEq
+
 /-- Incoming authorization intent request evaluated by `PolicyKernel.admit`. -/
 structure IntentRequest where
   requestId : Nat
@@ -148,6 +243,8 @@ structure IntentRequest where
   intentChallengeHash : Hash
   presence : Option UserPresenceAttestation
   policyForbidFlag : Bool
+  intentRootEpoch : Nat
+  manifestEpoch : Nat
   deriving Repr, DecidableEq
 
 /-- Local daemon node verification state (CRDT-merged during opportunistic gossip). -/
@@ -164,7 +261,32 @@ structure NodeState where
   radiusCm : DistanceCm
   maxWitnessAgeSec : Timestamp
   maxPresenceAgeSec : Nat
+  activeRootEpoch : Nat
+  activeManifestHash : Hash
+  activeSuccessorCommitment : Hash
+  rootEquivocated : Bool
+  recoveryPending : Bool
+  recoveryStartEpoch : Nat
+  recoveryDelayEpochs : Nat
+  currentCheckpointEpoch : Nat
+  lastVetoEpoch : Option Nat
+  vetoCooldownEpochs : Nat
+  knownRootManifests : List RootManifest
   deriving Repr, DecidableEq
+
+/-- Project the owner-root fields of a `NodeState` into a `RootState`. -/
+def NodeState.rootState (st : NodeState) : RootState :=
+  { activeRootEpoch := st.activeRootEpoch
+    activeManifestHash := st.activeManifestHash
+    activeSuccessorCommitment := st.activeSuccessorCommitment
+    rootEquivocated := st.rootEquivocated
+    recoveryPending := st.recoveryPending
+    recoveryStartEpoch := st.recoveryStartEpoch
+    recoveryDelayEpochs := st.recoveryDelayEpochs
+    currentCheckpointEpoch := st.currentCheckpointEpoch
+    lastVetoEpoch := st.lastVetoEpoch
+    vetoCooldownEpochs := st.vetoCooldownEpochs
+    knownRootManifests := st.knownRootManifests }
 
 /-- Structured deterministic audit receipt emitted alongside every authorization decision. -/
 structure PolicyReceipt where
@@ -203,5 +325,9 @@ def DenyReason.toCanonicalString : DenyReason → String
   | .InvalidUserPresence => "InvalidUserPresence"
   | .StaleUserPresence => "StaleUserPresence"
   | .PolicyForbid => "PolicyForbid"
+  | .RootEpochRollback => "RootEpochRollback"
+  | .RootEquivocation => "RootEquivocation"
+  | .RecoveryPending => "RecoveryPending"
+  | .StaleRootManifest => "StaleRootManifest"
 
 end DaemonSpec

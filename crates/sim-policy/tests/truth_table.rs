@@ -7,15 +7,16 @@
 //!    and policy forbid flag.
 //! 2. Exact boundary numeric combinations (depth == maxDepth vs +1, now == notBefore/expiry vs +/-1,
 //!    distance == radius vs +1, age == maxAge vs +1 & future skew, localClock - attestedAt == maxAge vs +1).
-//! 3. All 19 canonical `DenyReason`s + all 570 Lean 4 golden vectors (`vectors/lean_golden_vectors.json`).
+//! 3. All 23 canonical `DenyReason`s + all >= 620 Lean 4 golden vectors (`vectors/lean_golden_vectors.json`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use sim_core::{
-    DecisionKind, Delegation, DenyReason, EpochHeader, GoldenVectorSuite, IntentRequest,
-    ListOracle, NodeState, ScopeEntry, Sig, Tier, UserPresenceAttestation, WitnessReceipt,
-    delegation_payload_hash, epoch_payload_hash, evaluate_intent, presence_payload_hash,
+    DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DecisionKind, Delegation,
+    DenyReason, EpochHeader, GoldenVectorSuite, IntentRequest, ListOracle, NodeState, ScopeEntry,
+    Sig, Tier, UserPresenceAttestation, WitnessReceipt, delegation_payload_hash,
+    epoch_payload_hash, evaluate_intent, presence_payload_hash, successor_commitment_hash,
     witness_payload_hash,
 };
 use sim_policy::{PolicyEngine, PolicySummary, summarize_intent};
@@ -124,6 +125,17 @@ fn build_concrete_case(
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 30,
+        active_root_epoch: 2,
+        active_manifest_hash: 50002,
+        active_successor_commitment: successor_commitment_hash(101),
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+        current_checkpoint_epoch: 200,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+        known_root_manifests: vec![],
     };
 
     let chain = if chain_valid {
@@ -312,6 +324,8 @@ fn build_concrete_case(
         intent_challenge_hash: challenge_hash,
         presence,
         policy_forbid_flag,
+        intent_root_epoch: 2,
+        manifest_epoch: 2,
     };
 
     (oracle, state, req)
@@ -580,7 +594,7 @@ fn numeric_boundary_combinations_cedar_matches_sim_core() {
 }
 
 #[test]
-fn all_19_deny_reasons_exact_cedar_parity() {
+fn all_23_deny_reasons_exact_cedar_parity() {
     let engine = PolicyEngine::default_embedded().expect("engine");
     let (base_oracle, base_st, base_req) = build_concrete_case(
         1,
@@ -801,21 +815,75 @@ fn all_19_deny_reasons_exact_cedar_parity() {
     );
     check_reason(&o_stale, &st_stale, &r_stale, DenyReason::StaleUserPresence);
 
-    // 14. PolicyForbid
+    // 14a. RootEpochRollback
+    let mut r_rb = base_req.clone();
+    r_rb.manifest_epoch = 1;
+    check_reason(&base_oracle, &base_st, &r_rb, DenyReason::RootEpochRollback);
+
+    // 14b. StaleRootManifest (manifest ahead)
+    let mut r_ahead = base_req.clone();
+    r_ahead.manifest_epoch = 3;
+    check_reason(
+        &base_oracle,
+        &base_st,
+        &r_ahead,
+        DenyReason::StaleRootManifest,
+    );
+
+    // 14c. RootEquivocation (High)
+    let mut st_req = base_st.clone();
+    st_req.root_equivocated = true;
+    check_reason(
+        &base_oracle,
+        &st_req,
+        &base_req,
+        DenyReason::RootEquivocation,
+    );
+
+    // 14d. RecoveryPending (High unelapsed challenge window)
+    let mut st_rec = base_st.clone();
+    st_rec.recovery_pending = true;
+    st_rec.recovery_start_epoch = 180;
+    check_reason(
+        &base_oracle,
+        &st_rec,
+        &base_req,
+        DenyReason::RecoveryPending,
+    );
+
+    // 14e. StaleRootManifest (old intent_root_epoch on High; grandfathered on Low/Medium)
+    let mut r_old_root = base_req.clone();
+    r_old_root.intent_root_epoch = 1;
+    check_reason(
+        &base_oracle,
+        &base_st,
+        &r_old_root,
+        DenyReason::StaleRootManifest,
+    );
+    let mut r_low_gf = r_old_root;
+    r_low_gf.tier = Tier::Low;
+    let k_gf = evaluate_intent(&base_oracle, &base_st, &r_low_gf);
+    let c_gf = engine
+        .evaluate_intent(&base_oracle, &base_st, &r_low_gf, 1)
+        .expect("cedar eval grandfather");
+    assert_eq!(k_gf.decision, DecisionKind::Permit);
+    assert_eq!(c_gf.receipt, k_gf);
+
+    // 15. PolicyForbid
     let mut r = base_req;
     r.policy_forbid_flag = true;
     check_reason(&base_oracle, &base_st, &r, DenyReason::PolicyForbid);
 }
 
 #[test]
-fn lean_golden_vectors_570_exact_sim_core_and_cedar_parity() {
+fn lean_golden_vectors_exact_sim_core_and_cedar_parity() {
     let engine = PolicyEngine::default_embedded().expect("engine");
     let vec_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/lean_golden_vectors.json");
     let suite = GoldenVectorSuite::from_file(&vec_path).expect("load lean_golden_vectors.json");
     assert!(
-        suite.vector_count >= 560,
-        "expected >= 560 Lean golden vectors, got {}",
+        suite.vector_count >= 620,
+        "expected >= 620 Lean golden vectors, got {}",
         suite.vector_count
     );
 
@@ -854,6 +922,6 @@ fn lean_golden_vectors_570_exact_sim_core_and_cedar_parity() {
     assert_eq!(
         seen_reasons.len(),
         DenyReason::ALL.len(),
-        "expected all 19 DenyReason variants covered in lean_golden_vectors.json, got {seen_reasons:?}"
+        "expected all 23 DenyReason variants covered in lean_golden_vectors.json, got {seen_reasons:?}"
     );
 }

@@ -7,9 +7,9 @@ import DaemonSpec.PolicyKernel
 /-!
 # DaemonSpec.ExportVectors — Deterministic Golden Vector Generator
 
-Generates >= 560 deterministic golden vectors (~305 structured boundary cases +
+Generates >= 620 deterministic golden vectors (~365 structured boundary cases +
 270 seeded SplitMix64 PRNG fuzz cases with seed `20261214`) conforming strictly
-to `vectors/vector_schema.json` (`schemaVersion: "2.0.0"`).
+to `vectors/vector_schema.json` (`schemaVersion: "3.0.0"`).
 -/
 
 namespace DaemonSpec.Export
@@ -84,6 +84,32 @@ def signPresence (a : UserPresenceAttestation) (tag : Nat := 4) :
   let h := presencePayloadHash a
   let a' := { a with sig := { signer := a.authenticator, payloadHash := h, tag := tag } }
   (a', (a.authenticator, h))
+
+def signRootManifest (m : RootManifest) (tag : Nat := 5) :
+    RootManifest × (Did × Hash) :=
+  let h := rootManifestPayloadHash m
+  let m' := { m with sig := { signer := m.rootDid, payloadHash := h, tag := tag } }
+  (m', (m.rootDid, h))
+
+def baseRootManifest (epoch : Nat := 2) (rootDid : Did := 100) (manifestHash : Hash := 50002) :
+    RootManifest × (Did × Hash) :=
+  signRootManifest {
+    epoch := epoch
+    rootDid := rootDid
+    manifestHash := manifestHash
+    prevManifestHash := if epoch == 0 then none else some (manifestHash - 1)
+    successorCommitment := successorCommitmentHash (rootDid + 1)
+    guardians := [
+      { did := 401, gclass := .Human },
+      { did := 402, gclass := .Device },
+      { did := 403, gclass := .Human }
+    ]
+    guardianThreshold := 2
+    carriedDevices := [100, 101, 102, 500]
+    recoveryDelayEpochs := 72
+    vetoCooldownEpochs := 24
+    sig := { signer := 0, payloadHash := 0, tag := 0 }
+  } 50
 
 def buildPresence
     (authenticator subject : Did)
@@ -165,7 +191,7 @@ def defaultScope : Scope :=
 def reqScope : Scope :=
   [{ action := 1, resourceMask := 0x05 }]
 
-def defaultState (ep : EpochHeader) : NodeState :=
+def defaultState (ep : EpochHeader) (rm : RootManifest) : NodeState :=
   {
     localClock := 1000
     revokedCids := []
@@ -179,13 +205,25 @@ def defaultState (ep : EpochHeader) : NodeState :=
     radiusCm := 300
     maxWitnessAgeSec := 60
     maxPresenceAgeSec := 60
+    activeRootEpoch := rm.epoch
+    activeManifestHash := rm.manifestHash
+    activeSuccessorCommitment := rm.successorCommitment
+    rootEquivocated := false
+    recoveryPending := false
+    recoveryStartEpoch := 0
+    recoveryDelayEpochs := 72
+    currentCheckpointEpoch := 200
+    lastVetoEpoch := none
+    vetoCooldownEpochs := 24
+    knownRootManifests := [rm]
   }
 
 def makeBaseValid (reqId : Nat) (depth : Nat) (tier : Tier) (now : Timestamp := 1000) :
     NodeState × IntentRequest × List (Did × Hash) :=
   let invoker : Did := 500
   let (ep, epSig) := baseEpoch 9001 10 0 900
-  let st := { defaultState ep with localClock := now }
+  let (rm, rmSig) := baseRootManifest 2 100 50002
+  let st := { defaultState ep rm with localClock := now }
   let (chain, chainSigs) := buildValidChain depth invoker defaultScope 500 2000 1000
   let (w1, wSig1) := buildWitness 201 invoker 9001 120 (now - 20) 21
   let (w2, wSig2) := buildWitness 202 invoker 9001 180 (now - 10) 22
@@ -203,8 +241,10 @@ def makeBaseValid (reqId : Nat) (depth : Nat) (tier : Tier) (now : Timestamp := 
     intentChallengeHash := challenge
     presence := some att
     policyForbidFlag := false
+    intentRootEpoch := rm.epoch
+    manifestEpoch := rm.epoch
   }
-  (st, req, epSig :: chainSigs ++ [wSig1, wSig2, attSig])
+  (st, req, epSig :: rmSig :: chainSigs ++ [wSig1, wSig2, attSig])
 
 /-- Replace element at index `idx` in `xs` using `f`. -/
 def modifyAt {α : Type} (xs : List α) (idx : Nat) (f : α → α) : List α :=
@@ -289,7 +329,8 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
       sigsM stM { reqM with witnesses := [], presence := none } acc idx
     -- Valid strictly attenuated multi-hop chain (scope, notBefore, expiry tightening at every hop)
     let (ep, epSig) := baseEpoch 9001 10 0 900
-    let stA := defaultState ep
+    let (rm, rmSig) := baseRootManifest 2 100 50002
+    let stA := defaultState ep rm
     let d0 : Delegation := {
       cid := 3001, issuer := 100, audience := 101,
       scope := [{ action := 1, resourceMask := 0xFF }, { action := 2, resourceMask := 0x0F }],
@@ -314,13 +355,14 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
       requiredScope := [{ action := 1, resourceMask := 0x05 }],
       now := 1000, chain := chA, witnesses := [wa1, wa2],
       causalAnchor := some 9001, intentChallengeHash := 7999,
-      presence := some attA, policyForbidFlag := false
+      presence := some attA, policyForbidFlag := false,
+      intentRootEpoch := rm.epoch, manifestEpoch := rm.epoch
     }
     (acc, idx) := addVec "Valid High 3-hop strictly attenuated scope, notBefore, and expiry"
-      (epSig :: chSigsA ++ [wsa1, wsa2, attSigA]) stA reqA acc idx
+      (epSig :: rmSig :: chSigsA ++ [wsa1, wsa2, attSigA]) stA reqA acc idx
     -- Valid empty requiredScope covered by any non-empty or empty leaf scope
     (acc, idx) := addVec "Valid Low with empty requiredScope"
-      (epSig :: chSigsA) stA { reqA with tier := .Low, requiredScope := [] } acc idx
+      (epSig :: rmSig :: chSigsA) stA { reqA with tier := .Low, requiredScope := [] } acc idx
 
   -- 4. Rule 1: EmptyOrMalformedChain (20 cases)
   for tier in [Tier.Low, Tier.Medium, Tier.High] do
@@ -766,10 +808,109 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
     let (attInvStale, sigInvStale) := buildPresence 301 req.invoker (req.intentChallengeHash + 99) 800 false 92
     (acc, idx) := addVec "Precedence 13b>13c InvalidUserPresence beats StaleUserPresence"
       (sigInvStale :: sigs) st { req with presence := some attInvStale } acc idx
-    -- 13c beats 14
+    -- 13c beats 14/15
     let (attStale, sigStale) := buildPresence 301 req.invoker req.intentChallengeHash 800 true 93
-    (acc, idx) := addVec "Precedence 13c>14 StaleUserPresence beats PolicyForbid"
+    (acc, idx) := addVec "Precedence 13c>15 StaleUserPresence beats PolicyForbid"
       (sigStale :: sigs) st { req with presence := some attStale, policyForbidFlag := true } acc idx
+
+  return acc.reverse
+
+/-- Wave 5 owner-root recovery & rotation structured boundary vectors (62 cases). -/
+def buildRootRotationBoundaryVectors (startIdx : Nat) : List GoldenVector := Id.run do
+  let mut acc : List GoldenVector := []
+  let mut idx : Nat := startIdx
+  let addVec (desc : String) (sigs : List (Did × Hash)) (st : NodeState) (req : IntentRequest)
+      (acc : List GoldenVector) (idx : Nat) : List GoldenVector × Nat :=
+    let v := mkVector s!"boundary-{pad3 idx}" "boundary" desc sigs st { req with requestId := idx }
+    (v :: acc, idx + 1)
+
+  -- 14a: RootEpochRollback (manifestEpoch < activeRootEpoch) across all 3 tiers (9 cases)
+  for tier in [Tier.Low, Tier.Medium, Tier.High] do
+    for (activeEp, manEp, label) in [(2, 1, "active-1"), (2, 0, "zero"), (5, 2, "behind-by-3")] do
+      let (st, req, sigs) := makeBaseValid idx 2 tier 1000
+      (acc, idx) := addVec s!"Rule 14a RootEpochRollback ({label}) active={activeEp} manifest={manEp} on {tier.toCanonicalString}"
+        sigs { st with activeRootEpoch := activeEp } { req with manifestEpoch := manEp, intentRootEpoch := activeEp } acc idx
+
+  -- 14b: StaleRootManifest (manifestEpoch > activeRootEpoch) across all 3 tiers (9 cases)
+  for tier in [Tier.Low, Tier.Medium, Tier.High] do
+    for (activeEp, manEp, label) in [(2, 3, "active+1"), (0, 1, "genesis+1"), (2, 10, "ahead-by-8")] do
+      let (st, req, sigs) := makeBaseValid idx 2 tier 1000
+      (acc, idx) := addVec s!"Rule 14b StaleRootManifest manifest ahead ({label}) active={activeEp} manifest={manEp} on {tier.toCanonicalString}"
+        sigs { st with activeRootEpoch := activeEp } { req with manifestEpoch := manEp, intentRootEpoch := activeEp } acc idx
+
+  -- 14c: RootEquivocation on High vs unaffected Low/Medium (6 cases)
+  for tier in [Tier.Low, Tier.Medium, Tier.High] do
+    for depth in [1, 3] do
+      let (st, req, sigs) := makeBaseValid idx depth tier 1000
+      (acc, idx) := addVec s!"Rule 14c rootEquivocated=true on {tier.toCanonicalString} depth={depth}"
+        sigs { st with rootEquivocated := true } req acc idx
+
+  -- 14d: RecoveryPending challenge window boundaries in checkpoint epochs (14 cases)
+  for (pend, startEp, delayEp, curEp, label) in [
+    (true, 100, 72, 100, "start-exact-deny"),
+    (true, 100, 72, 171, "delay-minus-1-deny"),
+    (true, 100, 72, 99, "checkpoint-before-start-deny"),
+    (true, 100, 72, 172, "exact-delay-elapsed-permit"),
+    (true, 100, 72, 200, "past-delay-permit"),
+    (true, 100, 1, 100, "delay-1-start-deny"),
+    (true, 100, 1, 101, "delay-1-elapsed-permit"),
+    (true, 100, 0, 100, "delay-0-start-permit"),
+    (true, 100, 0, 99, "delay-0-before-start-deny"),
+    (false, 100, 72, 100, "not-pending-permit")
+  ] do
+    let (st, req, sigs) := makeBaseValid idx 2 .High 1000
+    (acc, idx) := addVec s!"Rule 14d RecoveryPending High ({label}) start={startEp} delay={delayEp} cur={curEp}"
+      sigs { st with recoveryPending := pend, recoveryStartEpoch := startEp, recoveryDelayEpochs := delayEp, currentCheckpointEpoch := curEp } req acc idx
+  for tier in [Tier.Low, Tier.Medium] do
+    for depth in [1, 2] do
+      let (st, req, sigs) := makeBaseValid idx depth tier 1000
+      (acc, idx) := addVec s!"Rule 14d pending recovery unaffected on {tier.toCanonicalString} depth={depth}"
+        sigs { st with recoveryPending := true, recoveryStartEpoch := 180, recoveryDelayEpochs := 72, currentCheckpointEpoch := 200 } req acc idx
+
+  -- 14e: Tier.High requires active intentRootEpoch; Tier.Low/Medium grandfather old-root chains until expiry (14 cases)
+  for (tier, activeEp, intentEp, now, label) in [
+    (Tier.High, 2, 1, 1000, "high-old-root-deny"),
+    (Tier.High, 2, 0, 1000, "high-genesis-root-deny"),
+    (Tier.High, 2, 3, 1000, "high-future-root-deny"),
+    (Tier.High, 3, 3, 1000, "high-active-root-permit"),
+    (Tier.Low, 2, 1, 1000, "low-grandfathered-prev-permit"),
+    (Tier.Low, 2, 0, 1000, "low-grandfathered-genesis-permit"),
+    (Tier.Low, 2, 1, 2001, "low-grandfathered-expired-deny"),
+    (Tier.Low, 2, 3, 1000, "low-future-intent-root-deny"),
+    (Tier.Medium, 2, 1, 1000, "medium-grandfathered-prev-permit"),
+    (Tier.Medium, 2, 0, 1000, "medium-grandfathered-genesis-permit"),
+    (Tier.Medium, 2, 1, 2001, "medium-grandfathered-expired-deny"),
+    (Tier.Medium, 2, 3, 1000, "medium-future-intent-root-deny"),
+    (Tier.High, 0, 0, 1000, "high-genesis-active-permit"),
+    (Tier.Low, 5, 1, 1000, "low-grandfathered-multi-epoch-permit")
+  ] do
+    let (st, req, sigs) := makeBaseValid idx 2 tier now
+    (acc, idx) := addVec s!"Rule 14e carry-forward ({label}) active={activeEp} intent={intentEp}"
+      sigs { st with activeRootEpoch := activeEp } { req with manifestEpoch := activeEp, intentRootEpoch := intentEp } acc idx
+
+  -- Precedence pairs for Wave 5 rules (10 cases: 13c > 14a > 14b > 14c > 14d > 14e > 15)
+  let (stP, reqP, sigsP) := makeBaseValid idx 2 .High 1000
+  let (attStaleP, sigStaleP) := buildPresence 301 reqP.invoker reqP.intentChallengeHash 800 true 94
+  (acc, idx) := addVec "Precedence 13c>14a StaleUserPresence beats RootEpochRollback"
+    (sigStaleP :: sigsP) stP { reqP with presence := some attStaleP, manifestEpoch := 1 } acc idx
+  (acc, idx) := addVec "Precedence 14a>14c RootEpochRollback beats RootEquivocation"
+    sigsP { stP with rootEquivocated := true } { reqP with manifestEpoch := 1 } acc idx
+  (acc, idx) := addVec "Precedence 14a>14d RootEpochRollback beats RecoveryPending"
+    sigsP { stP with recoveryPending := true, recoveryStartEpoch := 180, currentCheckpointEpoch := 200 } { reqP with manifestEpoch := 1 } acc idx
+  (acc, idx) := addVec "Precedence 14a>15 RootEpochRollback beats PolicyForbid"
+    sigsP stP { reqP with manifestEpoch := 1, policyForbidFlag := true } acc idx
+  (acc, idx) := addVec "Precedence 14b>14c StaleRootManifest (manifest ahead) beats RootEquivocation"
+    sigsP { stP with rootEquivocated := true } { reqP with manifestEpoch := 3 } acc idx
+  (acc, idx) := addVec "Precedence 14c>14d RootEquivocation beats RecoveryPending"
+    sigsP { stP with rootEquivocated := true, recoveryPending := true, recoveryStartEpoch := 180, currentCheckpointEpoch := 200 } reqP acc idx
+  (acc, idx) := addVec "Precedence 14c>14e RootEquivocation beats StaleRootManifest (intentRootEpoch)"
+    sigsP { stP with rootEquivocated := true } { reqP with intentRootEpoch := 1 } acc idx
+  (acc, idx) := addVec "Precedence 14d>14e RecoveryPending beats StaleRootManifest (intentRootEpoch)"
+    sigsP { stP with recoveryPending := true, recoveryStartEpoch := 180, currentCheckpointEpoch := 200 } { reqP with intentRootEpoch := 1 } acc idx
+  (acc, idx) := addVec "Precedence 14d>15 RecoveryPending beats PolicyForbid"
+    sigsP { stP with recoveryPending := true, recoveryStartEpoch := 180, currentCheckpointEpoch := 200 } { reqP with policyForbidFlag := true } acc idx
+  (acc, idx) := addVec "Precedence 14e>15 StaleRootManifest (intentRootEpoch) beats PolicyForbid"
+    sigsP stP { reqP with intentRootEpoch := 1, policyForbidFlag := true } acc idx
 
   return acc.reverse
 
@@ -907,6 +1048,22 @@ def buildFuzzVectors (count : Nat) (seed : UInt64) (startReqId : Nat) : List Gol
         presence := some pSigned
         sigs := pSigEntry :: sigs
     let (forbidFlag, r21) := rng.nextBool 1 10; rng := r21
+    let (rm, rmSig) := baseRootManifest 2 100 50002
+    sigs := rmSig :: sigs
+    let (rootMode, r22) := rng.nextNat 20; rng := r22
+    let activeRootEpoch : Nat := 2
+    let manifestEpoch : Nat :=
+      if rootMode == 0 then 1
+      else if rootMode == 1 then 3
+      else 2
+    let intentRootEpoch : Nat :=
+      if rootMode == 2 then 1
+      else if rootMode == 3 then 3
+      else 2
+    let rootEquivocated : Bool := rootMode == 4
+    let recoveryPending : Bool := rootMode == 5 || rootMode == 6
+    let recoveryStartEpoch : Nat := if recoveryPending then 180 else 0
+    let currentCheckpointEpoch : Nat := if rootMode == 6 then 260 else 200
 
     let st : NodeState := {
       localClock := now
@@ -921,6 +1078,17 @@ def buildFuzzVectors (count : Nat) (seed : UInt64) (startReqId : Nat) : List Gol
       radiusCm := 300
       maxWitnessAgeSec := 60
       maxPresenceAgeSec := 60
+      activeRootEpoch := activeRootEpoch
+      activeManifestHash := rm.manifestHash
+      activeSuccessorCommitment := rm.successorCommitment
+      rootEquivocated := rootEquivocated
+      recoveryPending := recoveryPending
+      recoveryStartEpoch := recoveryStartEpoch
+      recoveryDelayEpochs := 72
+      currentCheckpointEpoch := currentCheckpointEpoch
+      lastVetoEpoch := none
+      vetoCooldownEpochs := 24
+      knownRootManifests := [rm]
     }
     let req : IntentRequest := {
       requestId := reqId
@@ -934,6 +1102,8 @@ def buildFuzzVectors (count : Nat) (seed : UInt64) (startReqId : Nat) : List Gol
       intentChallengeHash := challenge
       presence := presence
       policyForbidFlag := forbidFlag
+      intentRootEpoch := intentRootEpoch
+      manifestEpoch := manifestEpoch
     }
     let vec := mkVector
       s!"fuzz-{pad3 (i + 1)}"
@@ -1016,6 +1186,22 @@ def jOptUserPresence : Option UserPresenceAttestation → String
   | none => "null"
   | some a => jUserPresence a
 
+def jGuardianEntry (g : GuardianEntry) : String :=
+  "{\"did\":" ++ jNat g.did ++ ",\"gclass\":" ++ jStr g.gclass.toCanonicalString ++ "}"
+
+def jRootManifest (m : RootManifest) : String :=
+  "{\"epoch\":" ++ jNat m.epoch ++
+  ",\"rootDid\":" ++ jNat m.rootDid ++
+  ",\"manifestHash\":" ++ jNat m.manifestHash ++
+  ",\"prevManifestHash\":" ++ jOptNat m.prevManifestHash ++
+  ",\"successorCommitment\":" ++ jNat m.successorCommitment ++
+  ",\"guardians\":" ++ jArr (m.guardians.map jGuardianEntry) ++
+  ",\"guardianThreshold\":" ++ jNat m.guardianThreshold ++
+  ",\"carriedDevices\":" ++ jArr (m.carriedDevices.map jNat) ++
+  ",\"recoveryDelayEpochs\":" ++ jNat m.recoveryDelayEpochs ++
+  ",\"vetoCooldownEpochs\":" ++ jNat m.vetoCooldownEpochs ++
+  ",\"sig\":" ++ jSig m.sig ++ "}"
+
 def jNodeState (st : NodeState) : String :=
   "{\"localClock\":" ++ jNat st.localClock ++
   ",\"revokedCids\":" ++ jArr (st.revokedCids.map jNat) ++
@@ -1028,7 +1214,18 @@ def jNodeState (st : NodeState) : String :=
   ",\"maxChainDepth\":" ++ jNat st.maxChainDepth ++
   ",\"radiusCm\":" ++ jNat st.radiusCm ++
   ",\"maxWitnessAgeSec\":" ++ jNat st.maxWitnessAgeSec ++
-  ",\"maxPresenceAgeSec\":" ++ jNat st.maxPresenceAgeSec ++ "}"
+  ",\"maxPresenceAgeSec\":" ++ jNat st.maxPresenceAgeSec ++
+  ",\"activeRootEpoch\":" ++ jNat st.activeRootEpoch ++
+  ",\"activeManifestHash\":" ++ jNat st.activeManifestHash ++
+  ",\"activeSuccessorCommitment\":" ++ jNat st.activeSuccessorCommitment ++
+  ",\"rootEquivocated\":" ++ jBool st.rootEquivocated ++
+  ",\"recoveryPending\":" ++ jBool st.recoveryPending ++
+  ",\"recoveryStartEpoch\":" ++ jNat st.recoveryStartEpoch ++
+  ",\"recoveryDelayEpochs\":" ++ jNat st.recoveryDelayEpochs ++
+  ",\"currentCheckpointEpoch\":" ++ jNat st.currentCheckpointEpoch ++
+  ",\"lastVetoEpoch\":" ++ jOptNat st.lastVetoEpoch ++
+  ",\"vetoCooldownEpochs\":" ++ jNat st.vetoCooldownEpochs ++
+  ",\"knownRootManifests\":" ++ jArr (st.knownRootManifests.map jRootManifest) ++ "}"
 
 def jIntentRequest (req : IntentRequest) : String :=
   "{\"requestId\":" ++ jNat req.requestId ++
@@ -1041,7 +1238,9 @@ def jIntentRequest (req : IntentRequest) : String :=
   ",\"causalAnchor\":" ++ jOptNat req.causalAnchor ++
   ",\"intentChallengeHash\":" ++ jNat req.intentChallengeHash ++
   ",\"presence\":" ++ jOptUserPresence req.presence ++
-  ",\"policyForbidFlag\":" ++ jBool req.policyForbidFlag ++ "}"
+  ",\"policyForbidFlag\":" ++ jBool req.policyForbidFlag ++
+  ",\"intentRootEpoch\":" ++ jNat req.intentRootEpoch ++
+  ",\"manifestEpoch\":" ++ jNat req.manifestEpoch ++ "}"
 
 def decisionKindString : Decision → String
   | .Permit => "Permit"
@@ -1074,7 +1273,7 @@ def jGoldenVector (v : GoldenVector) : String :=
 def renderSuiteJson (seed : Nat) (vectors : List GoldenVector) : String :=
   let header :=
     "{\n" ++
-    "  \"schemaVersion\": \"2.0.0\",\n" ++
+    "  \"schemaVersion\": \"3.0.0\",\n" ++
     "  \"leanToolchain\": \"leanprover/lean4:v4.36.0\",\n" ++
     "  \"seed\": " ++ jNat seed ++ ",\n" ++
     "  \"vectorCount\": " ++ jNat vectors.length ++ ",\n" ++
@@ -1088,7 +1287,9 @@ open DaemonSpec.Export in
 def main (args : List String) : IO Unit := do
   let outPath := args.head?.getD "../vectors/lean_golden_vectors.json"
   let seed : UInt64 := 20261214
-  let boundary := buildBoundaryVectors
+  let boundary0 := buildBoundaryVectors
+  let boundaryRoot := buildRootRotationBoundaryVectors (boundary0.length + 1)
+  let boundary := boundary0 ++ boundaryRoot
   let fuzz := buildFuzzVectors 270 seed (boundary.length + 1)
   let all := boundary ++ fuzz
   let json := renderSuiteJson seed.toNat all

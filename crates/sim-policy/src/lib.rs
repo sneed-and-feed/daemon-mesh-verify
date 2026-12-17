@@ -73,6 +73,15 @@ pub struct PolicySummary {
     pub presence_user_verified: bool,
     pub presence_attested_at: Timestamp,
     pub max_presence_age_sec: Timestamp,
+    pub root_epoch: u64,
+    pub manifest_epoch: u64,
+    pub intent_root_epoch: u64,
+    pub root_equivocated: bool,
+    pub recovery_pending: bool,
+    pub recovery_delay_epochs: u64,
+    /// Signed checkpoint epochs elapsed since `recovery_start_epoch`; negative if
+    /// `current_checkpoint_epoch < recovery_start_epoch`.
+    pub epochs_since_recovery_start: i64,
     pub policy_forbid_flag: bool,
     /// Canonical `DenyReason` derived from `sim-core` pre-checks when denied.
     pub kernel_deny_reason: Option<DenyReason>,
@@ -158,6 +167,40 @@ const fn clamp_presence_window(
     } else {
         (0, age_i, max_age_i)
     }
+}
+
+/// Clamp `(root_epoch, manifest_epoch, intent_root_epoch)` into non-negative `i64` values while
+/// strictly preserving `<`, `==`, and `>` relative to `root_epoch` across the full `u64` domain.
+#[inline]
+const fn clamp_root_epochs(
+    root_epoch: u64,
+    manifest_epoch: u64,
+    intent_root_epoch: u64,
+) -> (i64, i64, i64) {
+    let max_i = i64::MAX as u64;
+    if root_epoch <= max_i && manifest_epoch <= max_i && intent_root_epoch <= max_i {
+        return (
+            root_epoch as i64,
+            manifest_epoch as i64,
+            intent_root_epoch as i64,
+        );
+    }
+    let root_i = 1_000_000_i64;
+    let man_i = if manifest_epoch < root_epoch {
+        root_i - 1
+    } else if manifest_epoch > root_epoch {
+        root_i + 1
+    } else {
+        root_i
+    };
+    let int_i = if intent_root_epoch < root_epoch {
+        root_i - 1
+    } else if intent_root_epoch > root_epoch {
+        root_i + 1
+    } else {
+        root_i
+    };
+    (root_i, man_i, int_i)
 }
 
 /// Map a concrete `(oracle, state, request)` tuple from `sim-core` into raw numeric &
@@ -264,6 +307,17 @@ pub fn summarize_intent<O: VerifyOracle + ?Sized>(
     let has_equivocator = chain_equivocator || witness_equivocator;
     let chain_sigs_and_scope_valid = chain_struct_ok && !witness_bad_sig;
 
+    let epochs_since_recovery_start = match st
+        .current_checkpoint_epoch
+        .checked_sub(st.recovery_start_epoch)
+    {
+        None => -clamp_i64(st.recovery_start_epoch - st.current_checkpoint_epoch).max(1),
+        Some(elapsed) => {
+            let (elapsed_i, _) = clamp_ordered_pair(elapsed, st.recovery_delay_epochs);
+            elapsed_i
+        }
+    };
+
     PolicySummary {
         request_id: req.request_id,
         invoker: req.invoker,
@@ -292,13 +346,20 @@ pub fn summarize_intent<O: VerifyOracle + ?Sized>(
         presence_user_verified,
         presence_attested_at,
         max_presence_age_sec: st.max_presence_age_sec,
+        root_epoch: st.active_root_epoch,
+        manifest_epoch: req.manifest_epoch,
+        intent_root_epoch: req.intent_root_epoch,
+        root_equivocated: st.root_equivocated,
+        recovery_pending: st.recovery_pending,
+        recovery_delay_epochs: st.recovery_delay_epochs,
+        epochs_since_recovery_start,
         policy_forbid_flag: req.policy_forbid_flag,
         kernel_deny_reason: kernel_decision.deny_reason(),
     }
 }
 
 /// Derive the canonical `DenyReason` purely from raw `PolicySummary` attributes
-/// following `PolicyKernel.lean`'s exact precedence order (1 -> 14).
+/// following `PolicyKernel.lean`'s exact precedence order (1 -> 15).
 #[must_use]
 pub const fn canonical_abstract_deny_reason(
     summary: &PolicySummary,
@@ -330,9 +391,42 @@ pub const fn canonical_abstract_deny_reason(
         return Some(DenyReason::ExpiredDelegation);
     }
 
+    let root_check = if summary.manifest_epoch < summary.root_epoch {
+        Some(DenyReason::RootEpochRollback)
+    } else if summary.manifest_epoch > summary.root_epoch {
+        Some(DenyReason::StaleRootManifest)
+    } else {
+        match summary.tier {
+            Tier::High => {
+                if summary.root_equivocated {
+                    Some(DenyReason::RootEquivocation)
+                } else if summary.recovery_pending
+                    && (summary.epochs_since_recovery_start < 0
+                        || (summary.epochs_since_recovery_start as u64)
+                            < summary.recovery_delay_epochs)
+                {
+                    Some(DenyReason::RecoveryPending)
+                } else if summary.intent_root_epoch != summary.root_epoch {
+                    Some(DenyReason::StaleRootManifest)
+                } else {
+                    None
+                }
+            }
+            Tier::Low | Tier::Medium => {
+                if summary.intent_root_epoch > summary.root_epoch {
+                    Some(DenyReason::StaleRootManifest)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
     match summary.tier {
         Tier::Low => {
-            if summary.policy_forbid_flag {
+            if let Some(r) = root_check {
+                Some(r)
+            } else if summary.policy_forbid_flag {
                 Some(DenyReason::PolicyForbid)
             } else {
                 None
@@ -341,6 +435,8 @@ pub const fn canonical_abstract_deny_reason(
         Tier::Medium => {
             if !summary.causal_anchored {
                 Some(DenyReason::MissingCausalAnchor)
+            } else if let Some(r) = root_check {
+                Some(r)
             } else if summary.policy_forbid_flag {
                 Some(DenyReason::PolicyForbid)
             } else {
@@ -373,6 +469,8 @@ pub const fn canonical_abstract_deny_reason(
                     > summary.max_presence_age_sec
             {
                 Some(DenyReason::StaleUserPresence)
+            } else if let Some(r) = root_check {
+                Some(r)
             } else if summary.policy_forbid_flag {
                 Some(DenyReason::PolicyForbid)
             } else {
@@ -541,6 +639,22 @@ impl PolicyEngine {
             summary.local_clock_sec,
             summary.max_presence_age_sec,
         );
+        let (root_ep_i64, man_ep_i64, intent_root_ep_i64) = clamp_root_epochs(
+            summary.root_epoch,
+            summary.manifest_epoch,
+            summary.intent_root_epoch,
+        );
+        let (epochs_since_rec_i64, rec_delay_i64) = if summary.epochs_since_recovery_start < 0 {
+            (
+                summary.epochs_since_recovery_start,
+                clamp_i64(summary.recovery_delay_epochs),
+            )
+        } else {
+            clamp_ordered_pair(
+                summary.epochs_since_recovery_start as u64,
+                summary.recovery_delay_epochs,
+            )
+        };
 
         let context = Context::from_pairs([
             ("nowSec".to_owned(), RestrictedExpression::new_long(now_i64)),
@@ -631,6 +745,34 @@ impl PolicyEngine {
             (
                 "maxPresenceAgeSec".to_owned(),
                 RestrictedExpression::new_long(max_pres_age_i64),
+            ),
+            (
+                "rootEpoch".to_owned(),
+                RestrictedExpression::new_long(root_ep_i64),
+            ),
+            (
+                "manifestEpoch".to_owned(),
+                RestrictedExpression::new_long(man_ep_i64),
+            ),
+            (
+                "intentRootEpoch".to_owned(),
+                RestrictedExpression::new_long(intent_root_ep_i64),
+            ),
+            (
+                "rootEquivocated".to_owned(),
+                RestrictedExpression::new_bool(summary.root_equivocated),
+            ),
+            (
+                "recoveryPending".to_owned(),
+                RestrictedExpression::new_bool(summary.recovery_pending),
+            ),
+            (
+                "recoveryDelayEpochs".to_owned(),
+                RestrictedExpression::new_long(rec_delay_i64),
+            ),
+            (
+                "epochsSinceRecoveryStart".to_owned(),
+                RestrictedExpression::new_long(epochs_since_rec_i64),
             ),
             (
                 "policyForbidFlag".to_owned(),
@@ -805,6 +947,13 @@ mod tests {
             presence_user_verified: true,
             presence_attested_at: 95,
             max_presence_age_sec: 60,
+            root_epoch: 2,
+            manifest_epoch: 2,
+            intent_root_epoch: 2,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_delay_epochs: 72,
+            epochs_since_recovery_start: 0,
             policy_forbid_flag: false,
             kernel_deny_reason: None,
         }
@@ -814,7 +963,7 @@ mod tests {
     fn schema_and_policy_validate_strictly() {
         let engine = PolicyEngine::default_embedded()
             .expect("Cedar schema and policy set must pass strict validation");
-        assert_eq!(engine.policies().policies().count(), 14);
+        assert_eq!(engine.policies().policies().count(), 19);
     }
 
     #[test]

@@ -5,7 +5,7 @@ import DaemonSpec.Soundness
 # DaemonSpec Axiom & Theorem Signature Audit Script
 
 Verifies:
-1. All 9 required theorems in `DaemonSpec.Soundness` exist with their exact locked types
+1. All 10 required theorems in `DaemonSpec.Soundness` exist with their exact locked types
    (prevents accidental signature weakening during proof golfing).
 2. Every theorem's transitive axiom footprint is strictly a subset of
    `{propext, Quot.sound}` (100% constructive: zero `Classical.choice`, zero `sorryAx`,
@@ -166,6 +166,60 @@ example :
         admit oracle st req ≠ Decision.Permit) :=
   @DaemonSpec.user_presence_attested
 
+example :
+    ∀ (oracle : VerifyOracle) (commitFn : Did → Hash)
+      (st : NodeState) (req : IntentRequest),
+      (req.tier = Tier.High →
+        admit oracle st req = Decision.Permit →
+        req.intentRootEpoch = st.activeRootEpoch ∧
+        req.manifestEpoch = st.activeRootEpoch ∧
+        st.rootEquivocated = false ∧
+        (st.recoveryPending = true →
+          st.recoveryStartEpoch + st.recoveryDelayEpochs ≤ st.currentCheckpointEpoch)) ∧
+      (∀ (g active : RootManifest),
+        ValidRootChain oracle commitFn g active →
+        g.epoch = 0 ∧
+        g.successorCommitment ≠ 0 ∧
+        active.successorCommitment ≠ 0 ∧
+        rootManifestSigValid oracle active = true ∧
+        (active = g ∨
+          ∃ (prev : RootManifest) (lastVetoEpoch : Option Nat),
+            ValidRootChain oracle commitFn g prev ∧
+            active.epoch = prev.epoch + 1 ∧
+            active.prevManifestHash = some prev.manifestHash ∧
+            ((commitFn active.rootDid = prev.successorCommitment ∧
+              ∃ prevRootSig : Sig,
+                prevRootSig.signer = prev.rootDid ∧
+                verifySig oracle prevRootSig
+                  (rootTransitionPayloadHash prev.epoch active.epoch active.rootDid active.manifestHash) = true) ∨
+             (∃ (approvals : List GuardianApproval) (initiatedAt completedAt : Nat),
+               (∀ v, lastVetoEpoch = some v → v + prev.vetoCooldownEpochs ≤ initiatedAt) ∧
+               initiatedAt + prev.recoveryDelayEpochs ≤ completedAt ∧
+               prev.guardianThreshold ≥ 1 ∧
+               ∃ gs : List Did,
+                 gs.length ≥ prev.guardianThreshold ∧
+                 gs.Nodup ∧
+                 (∃ gH ∈ prev.guardians, gH.did ∈ gs ∧ gH.gclass = .Human) ∧
+                 (∃ gD ∈ prev.guardians, gD.did ∈ gs ∧ gD.gclass = .Device) ∧
+                 (∀ d ∈ gs, ∃ a ∈ approvals,
+                   a.guardian = d ∧
+                   a.targetEpoch = active.epoch ∧
+                   a.targetManifestHash = active.manifestHash ∧
+                   guardianApprovalSigValid oracle a = true))))) ∧
+      (∀ (m1 m2 : RootManifest) (epoch : Nat),
+        m1 ∈ st.knownRootManifests →
+        rootManifestSigValid oracle m2 = true →
+        m1.epoch = epoch →
+        m2.epoch = epoch →
+        m1.manifestHash ≠ m2.manifestHash →
+        ∃ ev : RootFaultEvidence,
+          (ingestRootManifest oracle st m2).2 = some ev ∧
+          (ingestRootManifest oracle st m2).1.rootEquivocated = true ∧
+          ev.epoch = epoch ∧
+          ev.manifestHash2 = m2.manifestHash ∧
+          ev.manifestHash1 ≠ m2.manifestHash) :=
+  @DaemonSpec.root_rotation_soundness
+
 end SignatureLock
 
 section AxiomAudit
@@ -182,7 +236,8 @@ open Lean in
     `DaemonSpec.causal_anchoring_required,
     `DaemonSpec.revocation_crdt_semilattice,
     `DaemonSpec.decision_soundness_and_fail_closed,
-    `DaemonSpec.user_presence_attested
+    `DaemonSpec.user_presence_attested,
+    `DaemonSpec.root_rotation_soundness
   ]
   let env ← getEnv
   for name in targets do
@@ -193,7 +248,7 @@ open Lean in
     if !forbidden.isEmpty then
       throwError "Theorem {name} uses disallowed axioms: {forbidden}"
     IO.println s!"[OK] {name}: axioms = {axioms.toList}"
-  IO.println "AUDIT PASSED: all 9 theorems exist with locked signatures and 0 Classical.choice."
+  IO.println "AUDIT PASSED: all 10 theorems exist with locked signatures and 0 Classical.choice."
 
 #print axioms DaemonSpec.attenuation_monotonic
 #print axioms DaemonSpec.revocation_irreversible
@@ -204,5 +259,6 @@ open Lean in
 #print axioms DaemonSpec.revocation_crdt_semilattice
 #print axioms DaemonSpec.decision_soundness_and_fail_closed
 #print axioms DaemonSpec.user_presence_attested
+#print axioms DaemonSpec.root_rotation_soundness
 
 end AxiomAudit

@@ -21,6 +21,14 @@ inductive SignedPayload where
       (issuer : Did) (timestamp : Timestamp)
   | userPresence (authenticator subject : Did) (challengeHash : Hash)
       (attestedAt : Timestamp) (userVerified : Bool)
+  | rootManifest (epoch : Nat) (rootDid : Did) (manifestHash : Hash)
+      (prevManifestHash : Option Hash) (successorCommitment : Hash)
+      (guardians : List GuardianEntry) (guardianThreshold : Nat)
+      (carriedDevices : List Did) (recoveryDelayEpochs vetoCooldownEpochs : Nat)
+  | rootTransition (prevEpoch nextEpoch : Nat) (newRootDid : Did) (newManifestHash : Hash)
+  | guardianApproval (guardian : Did) (targetEpoch : Nat) (targetManifestHash : Hash)
+  | recoveryVeto (rootDid : Did) (epoch : Nat) (targetManifestHash : Hash)
+      (vetoCheckpointEpoch : Nat)
   deriving Repr, DecidableEq
 
 private def fnvOffsetBasis : UInt64 := 14695981039346656037
@@ -45,6 +53,11 @@ def fnvMixScope (acc : UInt64) (s : Scope) : UInt64 :=
 def fnvMixNatList (acc : UInt64) (xs : List Nat) : UInt64 :=
   xs.foldl fnvMixNat (fnvMixNat acc xs.length)
 
+def fnvMixGuardians (acc : UInt64) (gs : List GuardianEntry) : UInt64 :=
+  gs.foldl
+    (fun st g => fnvMixNat (fnvMixNat st g.did) (match g.gclass with | .Human => 1 | .Device => 2))
+    (fnvMixNat acc gs.length)
+
 /-- Deterministic domain-separated 53-bit-safe FNV-1a hash of a `SignedPayload`.
 Mirrored bit-for-bit in Rust `sim-core`. -/
 def payloadHash (p : SignedPayload) : Hash :=
@@ -64,6 +77,19 @@ def payloadHash (p : SignedPayload) : Hash :=
         fnvMixNat
           (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 5) authenticator) subject) challengeHash) attestedAt)
           (if userVerified then 1 else 0)
+    | .rootManifest epoch rootDid manifestHash prevManifestHash successorCommitment
+        guardians guardianThreshold carriedDevices recoveryDelayEpochs vetoCooldownEpochs =>
+        let h := fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 6) epoch) rootDid) manifestHash
+        let h := fnvMixNat (fnvMixOptionNat h prevManifestHash) successorCommitment
+        let h := fnvMixNat (fnvMixGuardians h guardians) guardianThreshold
+        let h := fnvMixNatList h carriedDevices
+        fnvMixNat (fnvMixNat h recoveryDelayEpochs) vetoCooldownEpochs
+    | .rootTransition prevEpoch nextEpoch newRootDid newManifestHash =>
+        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 7) prevEpoch) nextEpoch) newRootDid) newManifestHash
+    | .guardianApproval guardian targetEpoch targetManifestHash =>
+        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 8) guardian) targetEpoch) targetManifestHash
+    | .recoveryVeto rootDid epoch targetManifestHash vetoCheckpointEpoch =>
+        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 9) rootDid) epoch) targetManifestHash) vetoCheckpointEpoch
   raw.toNat % 0x20000000000000
 
 def delegationPayloadHash (d : Delegation) : Hash :=
@@ -77,6 +103,28 @@ def epochPayloadHash (e : EpochHeader) : Hash :=
 
 def presencePayloadHash (a : UserPresenceAttestation) : Hash :=
   payloadHash (.userPresence a.authenticator a.subject a.challengeHash a.attestedAt a.userVerified)
+
+def rootManifestPayloadHash (m : RootManifest) : Hash :=
+  payloadHash (.rootManifest m.epoch m.rootDid m.manifestHash m.prevManifestHash
+    m.successorCommitment m.guardians m.guardianThreshold m.carriedDevices
+    m.recoveryDelayEpochs m.vetoCooldownEpochs)
+
+def rootTransitionPayloadHash
+    (prevEpoch nextEpoch : Nat) (newRootDid : Did) (newManifestHash : Hash) : Hash :=
+  payloadHash (.rootTransition prevEpoch nextEpoch newRootDid newManifestHash)
+
+def guardianApprovalPayloadHash (a : GuardianApproval) : Hash :=
+  payloadHash (.guardianApproval a.guardian a.targetEpoch a.targetManifestHash)
+
+def recoveryVetoPayloadHash (v : RecoveryVeto) : Hash :=
+  payloadHash (.recoveryVeto v.rootDid v.epoch v.targetManifestHash v.vetoCheckpointEpoch)
+
+/-- Symbolic default successor commitment helper (mirrored in Rust `sim-core`).
+Theorem 10 is parameterized over an abstract `commitFn : Did → Hash` and never relies
+on FNV-1a collision resistance. -/
+def successorCommitmentHash (successorDid : Did) : Hash :=
+  let h := (fnvMixNat (fnvMixNat fnvOffsetBasis 10) successorDid).toNat % 0x20000000000000
+  if h == 0 then 1 else h
 
 /-- Executable symbolic signature verification oracle. -/
 abbrev VerifyOracle := Did → Hash → Bool

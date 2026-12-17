@@ -233,6 +233,8 @@ impl DaemonAuthHandler {
             intent_challenge_hash: expected_challenge_cid.to_hash53(),
             presence: sym_presence,
             policy_forbid_flag: meta.policy_forbid_flag,
+            intent_root_epoch: 0,
+            manifest_epoch: 0,
         };
 
         // Snapshot NodeState under a short read lock (monotonically reflecting the node's clock),

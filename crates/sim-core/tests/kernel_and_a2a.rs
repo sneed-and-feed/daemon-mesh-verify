@@ -10,14 +10,15 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use sim_core::{
     A2A_PROTOCOL_VERSION, A2aError, AgentCard, CapabilityBundle, Cid, CompactCborBundle,
-    DOMAIN_EPOCH, DOMAIN_USER_PRESENCE, DaemonKeypair, Decision, DecisionKind, Delegation,
-    DelegationBody, DenyReason, Did, EpochHeader, FaultEvidence, GoldenVectorSuite, Hash,
-    IntentRequest, JsonRpcIntentFrame, KeyRegistry, ListOracle, MethodCapability, NodeState,
-    NumericBound, ParamSchema, PolicyReceipt, ScopeEntry, Sig, SignedDelegation,
-    SignedUserPresenceAttestation, SignedWitnessReceipt, Tier, UserPresenceAttestation,
-    UserPresenceBody, WitnessReceipt, WitnessReceiptBody, admit, blake3_cid,
-    delegation_payload_hash, epoch_payload_hash, evaluate_intent, ingest_epoch,
-    presence_payload_hash, valid_epoch_checkpoint, witness_payload_hash,
+    DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_EPOCH,
+    DOMAIN_USER_PRESENCE, DaemonKeypair, Decision, DecisionKind, Delegation, DelegationBody,
+    DenyReason, Did, EpochHeader, FaultEvidence, GoldenVectorSuite, Hash, IntentRequest,
+    JsonRpcIntentFrame, KeyRegistry, ListOracle, MethodCapability, NodeState, NumericBound,
+    ParamSchema, PolicyReceipt, ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation,
+    SignedWitnessReceipt, Tier, UserPresenceAttestation, UserPresenceBody, WitnessReceipt,
+    WitnessReceiptBody, admit, blake3_cid, delegation_payload_hash, epoch_payload_hash,
+    evaluate_intent, ingest_epoch, presence_payload_hash, successor_commitment_hash,
+    valid_epoch_checkpoint, witness_payload_hash,
 };
 
 fn sign_delegation_sym(oracle: &mut ListOracle, mut d: Delegation) -> Delegation {
@@ -99,6 +100,17 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 30,
+        active_root_epoch: 2,
+        active_manifest_hash: 50002,
+        active_successor_commitment: successor_commitment_hash(101),
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+        current_checkpoint_epoch: 200,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+        known_root_manifests: vec![],
     };
 
     let d1 = sign_delegation_sym(
@@ -206,13 +218,15 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         intent_challenge_hash: 7777,
         presence: Some(presence),
         policy_forbid_flag: false,
+        intent_root_epoch: 2,
+        manifest_epoch: 2,
     };
 
     (oracle, state, req)
 }
 
 #[test]
-fn all_19_deny_reasons_and_canonical_precedence() {
+fn all_23_deny_reasons_and_canonical_precedence() {
     let (oracle, base_st, base_req) = valid_high_fixture();
     assert_eq!(admit(&oracle, &base_st, &base_req), Decision::Permit);
 
@@ -516,7 +530,56 @@ fn all_19_deny_reasons_and_canonical_precedence() {
         Decision::Deny(DenyReason::StaleUserPresence)
     );
 
-    // 14. PolicyForbid on High (with valid presence) and Low (ignoring missing presence)
+    // 14a. RootEpochRollback beats RootEquivocation & PolicyForbid
+    let mut st_rb = base_st.clone();
+    st_rb.root_equivocated = true;
+    let mut req_rb = base_req.clone();
+    req_rb.manifest_epoch = 1;
+    req_rb.policy_forbid_flag = true;
+    assert_eq!(
+        admit(&oracle, &st_rb, &req_rb),
+        Decision::Deny(DenyReason::RootEpochRollback)
+    );
+
+    // 14b. StaleRootManifest (manifest ahead) beats RootEquivocation
+    let mut req_ahead = base_req.clone();
+    req_ahead.manifest_epoch = 3;
+    assert_eq!(
+        admit(&oracle, &st_rb, &req_ahead),
+        Decision::Deny(DenyReason::StaleRootManifest)
+    );
+
+    // 14c. RootEquivocation beats RecoveryPending on High
+    let mut st_eq = base_st.clone();
+    st_eq.root_equivocated = true;
+    st_eq.recovery_pending = true;
+    st_eq.recovery_start_epoch = 180;
+    assert_eq!(
+        admit(&oracle, &st_eq, &base_req),
+        Decision::Deny(DenyReason::RootEquivocation)
+    );
+
+    // 14d. RecoveryPending beats StaleRootManifest (intent_root_epoch) on High
+    let mut st_rec = base_st.clone();
+    st_rec.recovery_pending = true;
+    st_rec.recovery_start_epoch = 180;
+    let mut req_old_root = base_req.clone();
+    req_old_root.intent_root_epoch = 1;
+    assert_eq!(
+        admit(&oracle, &st_rec, &req_old_root),
+        Decision::Deny(DenyReason::RecoveryPending)
+    );
+
+    // 14e. StaleRootManifest (old intent_root_epoch on High) vs grandfathering on Low/Medium
+    assert_eq!(
+        admit(&oracle, &base_st, &req_old_root),
+        Decision::Deny(DenyReason::StaleRootManifest)
+    );
+    let mut req_med_gf = req_old_root.clone();
+    req_med_gf.tier = Tier::Medium;
+    assert_eq!(admit(&oracle, &base_st, &req_med_gf), Decision::Permit);
+
+    // 15. PolicyForbid on High (with valid presence) and Low (ignoring missing presence)
     let mut req = base_req.clone();
     req.policy_forbid_flag = true;
     assert_eq!(
@@ -793,6 +856,17 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 30,
+        active_root_epoch: 2,
+        active_manifest_hash: 50002,
+        active_successor_commitment: successor_commitment_hash(101),
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+        current_checkpoint_epoch: 200,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+        known_root_manifests: vec![],
     };
 
     let req = IntentRequest {
@@ -810,6 +884,8 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
         intent_challenge_hash: challenge_cid.to_hash53(),
         presence: sym_presence,
         policy_forbid_flag: false,
+        intent_root_epoch: 2,
+        manifest_epoch: 2,
     };
 
     let receipt = evaluate_intent(&oracle, &state, &req);
@@ -921,7 +997,7 @@ fn golden_vector_suite_schema_deserialization_and_evaluation() {
     let (oracle, state, req) = valid_high_fixture();
     let expected_receipt = evaluate_intent(&oracle, &state, &req);
     let suite_json = serde_json::to_string_pretty(&json!({
-        "schemaVersion": "2.0.0",
+        "schemaVersion": "3.0.0",
         "leanToolchain": "leanprover/lean4:v4.36.0",
         "seed": 20261214u64,
         "vectorCount": 1,

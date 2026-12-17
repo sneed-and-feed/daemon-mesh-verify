@@ -16,12 +16,14 @@ use thiserror::Error;
 
 use crate::cbor::{WireError, cbor_bytes32, cbor_bytes64, from_dag_cbor, to_dag_cbor};
 use crate::dolev_yao::{
-    ListOracle, delegation_payload_hash, epoch_payload_hash, presence_payload_hash,
+    ListOracle, delegation_payload_hash, epoch_payload_hash, guardian_approval_payload_hash,
+    presence_payload_hash, recovery_veto_payload_hash, root_manifest_payload_hash,
     witness_payload_hash,
 };
 use crate::types::{
-    Delegation, Did, DistanceCm, EpochHeader, Hash, OracleEntry, Scope, SeqNo, Sig, Timestamp,
-    UserPresenceAttestation, WitnessReceipt,
+    Delegation, Did, DistanceCm, EpochHeader, GuardianApproval, GuardianEntry, Hash, OracleEntry,
+    RecoveryVeto, RootManifest, Scope, SeqNo, Sig, Timestamp, UserPresenceAttestation,
+    WitnessReceipt,
 };
 
 const HASH_MASK_53: u64 = 0x001F_FFFF_FFFF_FFFF;
@@ -34,6 +36,11 @@ pub const DOMAIN_REVOCATION: &[u8] = b"daemon-mesh/v1/revocation";
 pub const DOMAIN_AGENT_CARD: &[u8] = b"daemon-mesh/v1/agent-card";
 pub const DOMAIN_WITNESS_SET: &[u8] = b"daemon-mesh/v1/witness-set";
 pub const DOMAIN_USER_PRESENCE: &[u8] = b"daemon-mesh/v1/user-presence";
+pub const DOMAIN_ROOT_SUCCESSOR: &[u8] = b"daemon-mesh/root-successor/v1";
+pub const DOMAIN_ROOT_MANIFEST: &[u8] = b"daemon-mesh/v1/root-manifest";
+pub const DOMAIN_ROOT_TRANSITION: &[u8] = b"daemon-mesh/v1/root-transition";
+pub const DOMAIN_GUARDIAN_APPROVAL: &[u8] = b"daemon-mesh/v1/guardian-approval";
+pub const DOMAIN_RECOVERY_VETO: &[u8] = b"daemon-mesh/v1/recovery-veto";
 
 /// Errors returned by cryptographic operations, CID verification, or key decoding.
 #[derive(Debug, Error)]
@@ -50,6 +57,8 @@ pub enum CryptoError {
     CidMismatch { expected: Cid, computed: Cid },
     #[error("Ed25519 signature verification failed for signer DID {0}")]
     InvalidSignature(Did),
+    #[error("owner-root manifest requires a non-zero pre-committed successorCommitment")]
+    EmptySuccessorCommitment,
 }
 
 /// Encode bytes as lowercase hexadecimal string.
@@ -1543,5 +1552,316 @@ impl CompactCborBundle {
         let bundle = self.to_capability_bundle()?;
         bundle.verify_all(registry)?;
         Ok(bundle)
+    }
+}
+
+/// Compute the mandatory BLAKE3 pre-committed successor digest:
+/// `blake3(b"daemon-mesh/root-successor/v1" || successor_pubkey)`.
+#[must_use]
+pub fn compute_successor_commitment(successor_pubkey: &[u8; 32]) -> Cid {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_ROOT_SUCCESSOR);
+    hasher.update(successor_pubkey);
+    Cid(*hasher.finalize().as_bytes())
+}
+
+/// Verify that `successor_pubkey` opens a non-zero pre-committed `commitment`.
+#[must_use]
+pub fn verify_successor_commitment(successor_pubkey: &[u8; 32], commitment: &Cid) -> bool {
+    commitment.0 != [0u8; 32] && compute_successor_commitment(successor_pubkey) == *commitment
+}
+
+/// Unsigned canonical body of a signed owner-root manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootManifestBody {
+    pub epoch: u64,
+    pub root_did: Did,
+    pub prev_manifest_cid: Option<Cid>,
+    pub successor_commitment: Cid,
+    pub guardians: Vec<GuardianEntry>,
+    pub guardian_threshold: u64,
+    pub carried_devices: Vec<Did>,
+    pub recovery_delay_epochs: u64,
+    pub veto_cooldown_epochs: u64,
+}
+
+/// Wire-format signed owner-root manifest carrying BLAKE3 CID and 64-byte Ed25519 signature.
+/// Enforces mandatory non-zero `successor_commitment` at signing and verification time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedRootManifest {
+    pub cid: Cid,
+    pub body: RootManifestBody,
+    #[serde(with = "cbor_bytes64")]
+    pub signature: [u8; 64],
+}
+
+impl SignedRootManifest {
+    pub fn sign(keypair: &DaemonKeypair, body: RootManifestBody) -> Result<Self, CryptoError> {
+        if body.successor_commitment.0 == [0u8; 32] {
+            return Err(CryptoError::EmptySuccessorCommitment);
+        }
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_ROOT_MANIFEST, &body_cbor);
+        let signature = keypair.sign_bytes(DOMAIN_ROOT_MANIFEST, &cid, &body_cbor);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+        })
+    }
+
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        if self.body.successor_commitment.0 == [0u8; 32] {
+            return Err(CryptoError::EmptySuccessorCommitment);
+        }
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_ROOT_MANIFEST, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        verify_ed25519(
+            verifying_key,
+            self.body.root_did,
+            DOMAIN_ROOT_MANIFEST,
+            &self.cid,
+            &body_cbor,
+            &self.signature,
+        )
+    }
+
+    pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let vk = registry
+            .get(self.body.root_did)
+            .ok_or(CryptoError::UnknownSigner(self.body.root_did))?;
+        self.verify(vk)
+    }
+
+    #[must_use]
+    pub fn to_symbolic(&self) -> RootManifest {
+        let mut sym = RootManifest {
+            epoch: self.body.epoch,
+            root_did: self.body.root_did,
+            manifest_hash: self.cid.to_hash53(),
+            prev_manifest_hash: self.body.prev_manifest_cid.map(|c| c.to_hash53()),
+            successor_commitment: self.body.successor_commitment.to_hash53().max(1),
+            guardians: self.body.guardians.clone(),
+            guardian_threshold: self.body.guardian_threshold,
+            carried_devices: self.body.carried_devices.clone(),
+            recovery_delay_epochs: self.body.recovery_delay_epochs,
+            veto_cooldown_epochs: self.body.veto_cooldown_epochs,
+            sig: Sig {
+                signer: self.body.root_did,
+                payload_hash: 0,
+                tag: u64::from_le_bytes([
+                    self.signature[0],
+                    self.signature[1],
+                    self.signature[2],
+                    self.signature[3],
+                    self.signature[4],
+                    self.signature[5],
+                    self.signature[6],
+                    self.signature[7],
+                ]),
+            },
+        };
+        sym.sig.payload_hash = root_manifest_payload_hash(&sym);
+        sym
+    }
+
+    pub fn encode_dag_cbor(&self) -> Result<Vec<u8>, WireError> {
+        to_dag_cbor(self)
+    }
+
+    pub fn decode_dag_cbor(bytes: &[u8]) -> Result<Self, WireError> {
+        from_dag_cbor(bytes)
+    }
+}
+
+/// Unsigned canonical body of a signed guardian recovery approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardianApprovalBody {
+    pub guardian: Did,
+    pub target_epoch: u64,
+    pub target_manifest_cid: Cid,
+}
+
+/// Wire-format signed guardian recovery approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedGuardianApproval {
+    pub cid: Cid,
+    pub body: GuardianApprovalBody,
+    #[serde(with = "cbor_bytes64")]
+    pub signature: [u8; 64],
+}
+
+impl SignedGuardianApproval {
+    pub fn sign(keypair: &DaemonKeypair, body: GuardianApprovalBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_GUARDIAN_APPROVAL, &body_cbor);
+        let signature = keypair.sign_bytes(DOMAIN_GUARDIAN_APPROVAL, &cid, &body_cbor);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+        })
+    }
+
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_GUARDIAN_APPROVAL, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        verify_ed25519(
+            verifying_key,
+            self.body.guardian,
+            DOMAIN_GUARDIAN_APPROVAL,
+            &self.cid,
+            &body_cbor,
+            &self.signature,
+        )
+    }
+
+    pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let vk = registry
+            .get(self.body.guardian)
+            .ok_or(CryptoError::UnknownSigner(self.body.guardian))?;
+        self.verify(vk)
+    }
+
+    #[must_use]
+    pub fn to_symbolic(&self) -> GuardianApproval {
+        let mut sym = GuardianApproval {
+            guardian: self.body.guardian,
+            target_epoch: self.body.target_epoch,
+            target_manifest_hash: self.body.target_manifest_cid.to_hash53(),
+            sig: Sig {
+                signer: self.body.guardian,
+                payload_hash: 0,
+                tag: u64::from_le_bytes([
+                    self.signature[0],
+                    self.signature[1],
+                    self.signature[2],
+                    self.signature[3],
+                    self.signature[4],
+                    self.signature[5],
+                    self.signature[6],
+                    self.signature[7],
+                ]),
+            },
+        };
+        sym.sig.payload_hash = guardian_approval_payload_hash(&sym);
+        sym
+    }
+
+    pub fn encode_dag_cbor(&self) -> Result<Vec<u8>, WireError> {
+        to_dag_cbor(self)
+    }
+
+    pub fn decode_dag_cbor(bytes: &[u8]) -> Result<Self, WireError> {
+        from_dag_cbor(bytes)
+    }
+}
+
+/// Unsigned canonical body of an active-root-signed recovery veto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryVetoBody {
+    pub root_did: Did,
+    pub epoch: u64,
+    pub target_manifest_cid: Cid,
+    pub veto_checkpoint_epoch: u64,
+}
+
+/// Wire-format signed recovery veto cancelling a pending recovery attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedRecoveryVeto {
+    pub cid: Cid,
+    pub body: RecoveryVetoBody,
+    #[serde(with = "cbor_bytes64")]
+    pub signature: [u8; 64],
+}
+
+impl SignedRecoveryVeto {
+    pub fn sign(keypair: &DaemonKeypair, body: RecoveryVetoBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
+        let signature = keypair.sign_bytes(DOMAIN_RECOVERY_VETO, &cid, &body_cbor);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+        })
+    }
+
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        verify_ed25519(
+            verifying_key,
+            self.body.root_did,
+            DOMAIN_RECOVERY_VETO,
+            &self.cid,
+            &body_cbor,
+            &self.signature,
+        )
+    }
+
+    pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let vk = registry
+            .get(self.body.root_did)
+            .ok_or(CryptoError::UnknownSigner(self.body.root_did))?;
+        self.verify(vk)
+    }
+
+    #[must_use]
+    pub fn to_symbolic(&self) -> RecoveryVeto {
+        let mut sym = RecoveryVeto {
+            root_did: self.body.root_did,
+            epoch: self.body.epoch,
+            target_manifest_hash: self.body.target_manifest_cid.to_hash53(),
+            veto_checkpoint_epoch: self.body.veto_checkpoint_epoch,
+            sig: Sig {
+                signer: self.body.root_did,
+                payload_hash: 0,
+                tag: u64::from_le_bytes([
+                    self.signature[0],
+                    self.signature[1],
+                    self.signature[2],
+                    self.signature[3],
+                    self.signature[4],
+                    self.signature[5],
+                    self.signature[6],
+                    self.signature[7],
+                ]),
+            },
+        };
+        sym.sig.payload_hash = recovery_veto_payload_hash(&sym);
+        sym
+    }
+
+    pub fn encode_dag_cbor(&self) -> Result<Vec<u8>, WireError> {
+        to_dag_cbor(self)
+    }
+
+    pub fn decode_dag_cbor(bytes: &[u8]) -> Result<Self, WireError> {
+        from_dag_cbor(bytes)
     }
 }

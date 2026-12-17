@@ -1,4 +1,4 @@
-// Cedar 4.15 Schema for DaemonMesh PolicyKernel (v0.0.4 — Shrunk TCB)
+// Cedar 4.15 Schema for DaemonMesh PolicyKernel (v0.0.5 — Owner-Root Recovery & Rotation)
 // Mirrors DaemonSpec.PolicyKernel and Rust sim-core / sim-policy using raw
 // numeric & structural evidence rather than pre-digested validity booleans.
 
@@ -41,6 +41,13 @@ namespace DaemonMesh {
       presenceUserVerified: Bool,
       presenceAttestedAt: Long,
       maxPresenceAgeSec: Long,
+      rootEpoch: Long,
+      manifestEpoch: Long,
+      intentRootEpoch: Long,
+      rootEquivocated: Bool,
+      recoveryPending: Bool,
+      recoveryDelayEpochs: Long,
+      epochsSinceRecoveryStart: Long,
       policyForbidFlag: Bool,
     }
   };

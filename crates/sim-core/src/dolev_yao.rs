@@ -2,7 +2,8 @@
 //! mirroring `lean/DaemonSpec/DolevYao.lean` bit-for-bit.
 
 use crate::types::{
-    Delegation, Did, DistanceCm, EpochHeader, Hash, OracleEntry, ScopeEntry, SeqNo, Sig, Timestamp,
+    Delegation, Did, DistanceCm, EpochHeader, GuardianApproval, GuardianClass, GuardianEntry, Hash,
+    OracleEntry, RecoveryVeto, RootManifest, ScopeEntry, SeqNo, Sig, Timestamp,
     UserPresenceAttestation, WitnessReceipt,
 };
 
@@ -49,6 +50,35 @@ pub enum SignedPayload<'a> {
         attested_at: Timestamp,
         user_verified: bool,
     },
+    RootManifest {
+        epoch: u64,
+        root_did: Did,
+        manifest_hash: Hash,
+        prev_manifest_hash: Option<Hash>,
+        successor_commitment: Hash,
+        guardians: &'a [GuardianEntry],
+        guardian_threshold: u64,
+        carried_devices: &'a [Did],
+        recovery_delay_epochs: u64,
+        veto_cooldown_epochs: u64,
+    },
+    RootTransition {
+        prev_epoch: u64,
+        next_epoch: u64,
+        new_root_did: Did,
+        new_manifest_hash: Hash,
+    },
+    GuardianApproval {
+        guardian: Did,
+        target_epoch: u64,
+        target_manifest_hash: Hash,
+    },
+    RecoveryVeto {
+        root_did: Did,
+        epoch: u64,
+        target_manifest_hash: Hash,
+        veto_checkpoint_epoch: u64,
+    },
 }
 
 #[inline]
@@ -88,6 +118,20 @@ fn fnv_mix_u64_slice(acc: u64, xs: &[u64]) -> u64 {
     let mut h = fnv_mix_u64(acc, xs.len() as u64);
     for &x in xs {
         h = fnv_mix_u64(h, x);
+    }
+    h
+}
+
+#[must_use]
+fn fnv_mix_guardians(acc: u64, gs: &[GuardianEntry]) -> u64 {
+    let mut h = fnv_mix_u64(acc, gs.len() as u64);
+    for g in gs {
+        h = fnv_mix_u64(h, g.did);
+        let tag = match g.gclass {
+            GuardianClass::Human => 1,
+            GuardianClass::Device => 2,
+        };
+        h = fnv_mix_u64(h, tag);
     }
     h
 }
@@ -168,6 +212,64 @@ pub fn payload_hash(payload: &SignedPayload<'_>) -> Hash {
             let h = fnv_mix_u64(h, attested_at);
             fnv_mix_u64(h, u64::from(user_verified))
         }
+        SignedPayload::RootManifest {
+            epoch,
+            root_did,
+            manifest_hash,
+            prev_manifest_hash,
+            successor_commitment,
+            guardians,
+            guardian_threshold,
+            carried_devices,
+            recovery_delay_epochs,
+            veto_cooldown_epochs,
+        } => {
+            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 6);
+            let h = fnv_mix_u64(h, epoch);
+            let h = fnv_mix_u64(h, root_did);
+            let h = fnv_mix_u64(h, manifest_hash);
+            let h = fnv_mix_option_u64(h, prev_manifest_hash);
+            let h = fnv_mix_u64(h, successor_commitment);
+            let h = fnv_mix_guardians(h, guardians);
+            let h = fnv_mix_u64(h, guardian_threshold);
+            let h = fnv_mix_u64_slice(h, carried_devices);
+            let h = fnv_mix_u64(h, recovery_delay_epochs);
+            fnv_mix_u64(h, veto_cooldown_epochs)
+        }
+        SignedPayload::RootTransition {
+            prev_epoch,
+            next_epoch,
+            new_root_did,
+            new_manifest_hash,
+        } => {
+            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 7);
+            let h = fnv_mix_u64(h, prev_epoch);
+            let h = fnv_mix_u64(h, next_epoch);
+            let h = fnv_mix_u64(h, new_root_did);
+            fnv_mix_u64(h, new_manifest_hash)
+        }
+        SignedPayload::GuardianApproval {
+            guardian,
+            target_epoch,
+            target_manifest_hash,
+        } => {
+            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 8);
+            let h = fnv_mix_u64(h, guardian);
+            let h = fnv_mix_u64(h, target_epoch);
+            fnv_mix_u64(h, target_manifest_hash)
+        }
+        SignedPayload::RecoveryVeto {
+            root_did,
+            epoch,
+            target_manifest_hash,
+            veto_checkpoint_epoch,
+        } => {
+            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 9);
+            let h = fnv_mix_u64(h, root_did);
+            let h = fnv_mix_u64(h, epoch);
+            let h = fnv_mix_u64(h, target_manifest_hash);
+            fnv_mix_u64(h, veto_checkpoint_epoch)
+        }
     };
     raw & HASH_MASK_53
 }
@@ -233,6 +335,67 @@ pub fn presence_payload_hash(a: &UserPresenceAttestation) -> Hash {
         attested_at: a.attested_at,
         user_verified: a.user_verified,
     })
+}
+
+/// Deterministic symbolic hash for a `RootManifest` mirroring `rootManifestPayloadHash`.
+#[must_use]
+pub fn root_manifest_payload_hash(m: &RootManifest) -> Hash {
+    payload_hash(&SignedPayload::RootManifest {
+        epoch: m.epoch,
+        root_did: m.root_did,
+        manifest_hash: m.manifest_hash,
+        prev_manifest_hash: m.prev_manifest_hash,
+        successor_commitment: m.successor_commitment,
+        guardians: &m.guardians,
+        guardian_threshold: m.guardian_threshold,
+        carried_devices: &m.carried_devices,
+        recovery_delay_epochs: m.recovery_delay_epochs,
+        veto_cooldown_epochs: m.veto_cooldown_epochs,
+    })
+}
+
+/// Deterministic symbolic hash for a root transition mirroring `rootTransitionPayloadHash`.
+#[must_use]
+pub fn root_transition_payload_hash(
+    prev_epoch: u64,
+    next_epoch: u64,
+    new_root_did: Did,
+    new_manifest_hash: Hash,
+) -> Hash {
+    payload_hash(&SignedPayload::RootTransition {
+        prev_epoch,
+        next_epoch,
+        new_root_did,
+        new_manifest_hash,
+    })
+}
+
+/// Deterministic symbolic hash for a `GuardianApproval` mirroring `guardianApprovalPayloadHash`.
+#[must_use]
+pub fn guardian_approval_payload_hash(a: &GuardianApproval) -> Hash {
+    payload_hash(&SignedPayload::GuardianApproval {
+        guardian: a.guardian,
+        target_epoch: a.target_epoch,
+        target_manifest_hash: a.target_manifest_hash,
+    })
+}
+
+/// Deterministic symbolic hash for a `RecoveryVeto` mirroring `recoveryVetoPayloadHash`.
+#[must_use]
+pub fn recovery_veto_payload_hash(v: &RecoveryVeto) -> Hash {
+    payload_hash(&SignedPayload::RecoveryVeto {
+        root_did: v.root_did,
+        epoch: v.epoch,
+        target_manifest_hash: v.target_manifest_hash,
+        veto_checkpoint_epoch: v.veto_checkpoint_epoch,
+    })
+}
+
+/// Symbolic default successor commitment helper mirroring `DaemonSpec.successorCommitmentHash`.
+#[must_use]
+pub const fn successor_commitment_hash(successor_did: Did) -> Hash {
+    let h = fnv_mix_u64(fnv_mix_u64(FNV_OFFSET_BASIS, 10), successor_did) & HASH_MASK_53;
+    if h == 0 { 1 } else { h }
 }
 
 /// Symbolic or cryptographic signature verification oracle.

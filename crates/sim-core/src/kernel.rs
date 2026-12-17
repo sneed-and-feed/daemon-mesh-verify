@@ -4,13 +4,15 @@
 //! `PolicyKernel.lean`, and `StateMachine.lean` with identical `DenyReason` precedence.
 
 use crate::dolev_yao::{
-    VerifyOracle, delegation_payload_hash, epoch_payload_hash, presence_payload_hash, verify_sig,
-    witness_payload_hash,
+    VerifyOracle, delegation_payload_hash, epoch_payload_hash, guardian_approval_payload_hash,
+    presence_payload_hash, recovery_veto_payload_hash, root_manifest_payload_hash,
+    root_transition_payload_hash, verify_sig, witness_payload_hash,
 };
 use crate::types::{
-    Decision, Delegation, DenyReason, Did, EpochHeader, FaultEvidence, Hash, IntentRequest,
-    NodeState, PolicyReceipt, ScopeEntry, Tier, Timestamp, UserPresenceAttestation, WitnessReceipt,
-    scope_sub,
+    Decision, Delegation, DenyReason, Did, EpochHeader, FaultEvidence, GuardianApproval,
+    GuardianClass, GuardianEntry, Hash, IntentRequest, NodeState, PolicyReceipt, RecoveryVeto,
+    RootFaultEvidence, RootManifest, RootTransition, ScopeEntry, Tier, Timestamp,
+    UserPresenceAttestation, WitnessReceipt, scope_sub,
 };
 
 fn chain_links_well_formed(chain: &[Delegation]) -> bool {
@@ -351,6 +353,55 @@ pub fn validate_presence<O: VerifyOracle + ?Sized>(
     }
 }
 
+/// Returns `true` iff a guardian recovery challenge window is currently active and unelapsed
+/// in checkpoint epochs (`st.current_checkpoint_epoch < st.recovery_start_epoch + st.recovery_delay_epochs`),
+/// using overflow-free subtraction matching Lean's mathematical `Nat` arithmetic.
+#[must_use]
+pub const fn recovery_window_active(st: &NodeState) -> bool {
+    if !st.recovery_pending {
+        return false;
+    }
+    match st
+        .current_checkpoint_epoch
+        .checked_sub(st.recovery_start_epoch)
+    {
+        None => true,
+        Some(elapsed) => elapsed < st.recovery_delay_epochs,
+    }
+}
+
+/// Validate owner-root epoch consistency, equivocation lock, recovery challenge window,
+/// and tier-specific carry-forward grandfathering (canonical precedence 14a–14e).
+#[must_use]
+pub const fn validate_root_state(st: &NodeState, req: &IntentRequest) -> Option<DenyReason> {
+    if req.manifest_epoch < st.active_root_epoch {
+        Some(DenyReason::RootEpochRollback)
+    } else if req.manifest_epoch > st.active_root_epoch {
+        Some(DenyReason::StaleRootManifest)
+    } else {
+        match req.tier {
+            Tier::High => {
+                if st.root_equivocated {
+                    Some(DenyReason::RootEquivocation)
+                } else if recovery_window_active(st) {
+                    Some(DenyReason::RecoveryPending)
+                } else if req.intent_root_epoch != st.active_root_epoch {
+                    Some(DenyReason::StaleRootManifest)
+                } else {
+                    None
+                }
+            }
+            Tier::Low | Tier::Medium => {
+                if req.intent_root_epoch > st.active_root_epoch {
+                    Some(DenyReason::StaleRootManifest)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Pure total authorization kernel mirroring `DaemonSpec.PolicyKernel.admit` 1:1.
 #[must_use]
 pub fn admit<O: VerifyOracle + ?Sized>(
@@ -371,7 +422,9 @@ pub fn admit<O: VerifyOracle + ?Sized>(
 
     match req.tier {
         Tier::Low => {
-            if req.policy_forbid_flag {
+            if let Some(reason) = validate_root_state(st, req) {
+                Decision::Deny(reason)
+            } else if req.policy_forbid_flag {
                 Decision::Deny(DenyReason::PolicyForbid)
             } else {
                 Decision::Permit
@@ -380,6 +433,8 @@ pub fn admit<O: VerifyOracle + ?Sized>(
         Tier::Medium => {
             if !causal_anchor_resolved(st, req) {
                 Decision::Deny(DenyReason::MissingCausalAnchor)
+            } else if let Some(reason) = validate_root_state(st, req) {
+                Decision::Deny(reason)
             } else if req.policy_forbid_flag {
                 Decision::Deny(DenyReason::PolicyForbid)
             } else {
@@ -397,6 +452,9 @@ pub fn admit<O: VerifyOracle + ?Sized>(
                 return Decision::Deny(reason);
             }
             if let Some(reason) = validate_presence(oracle, st, req) {
+                return Decision::Deny(reason);
+            }
+            if let Some(reason) = validate_root_state(st, req) {
                 return Decision::Deny(reason);
             }
             if req.policy_forbid_flag {
@@ -457,6 +515,17 @@ pub fn merge_state(a: &NodeState, b: &NodeState) -> NodeState {
         radius_cm: a.radius_cm,
         max_witness_age_sec: a.max_witness_age_sec,
         max_presence_age_sec: a.max_presence_age_sec,
+        active_root_epoch: a.active_root_epoch,
+        active_manifest_hash: a.active_manifest_hash,
+        active_successor_commitment: a.active_successor_commitment,
+        root_equivocated: a.root_equivocated || b.root_equivocated,
+        recovery_pending: a.recovery_pending,
+        recovery_start_epoch: a.recovery_start_epoch,
+        recovery_delay_epochs: a.recovery_delay_epochs,
+        current_checkpoint_epoch: a.current_checkpoint_epoch.max(b.current_checkpoint_epoch),
+        last_veto_epoch: a.last_veto_epoch,
+        veto_cooldown_epochs: a.veto_cooldown_epochs,
+        known_root_manifests: a.known_root_manifests.clone(),
     }
 }
 
@@ -518,6 +587,230 @@ pub fn ingest_epoch<O: VerifyOracle + ?Sized>(
         let mut next = st.clone();
         next.known_epochs.insert(0, e.clone());
         return (next, None);
+    }
+    (st.clone(), None)
+}
+
+/// Verify the cryptographic signature on a `RootManifest`.
+#[must_use]
+pub fn root_manifest_sig_valid<O: VerifyOracle + ?Sized>(oracle: &O, m: &RootManifest) -> bool {
+    m.sig.signer == m.root_did && verify_sig(oracle, &m.sig, root_manifest_payload_hash(m))
+}
+
+/// Verify the cryptographic signature on a `GuardianApproval`.
+#[must_use]
+pub fn guardian_approval_sig_valid<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    a: &GuardianApproval,
+) -> bool {
+    a.sig.signer == a.guardian && verify_sig(oracle, &a.sig, guardian_approval_payload_hash(a))
+}
+
+/// Verify the cryptographic signature on a `RecoveryVeto`.
+#[must_use]
+pub fn recovery_veto_sig_valid<O: VerifyOracle + ?Sized>(oracle: &O, v: &RecoveryVeto) -> bool {
+    v.sig.signer == v.root_did && verify_sig(oracle, &v.sig, recovery_veto_payload_hash(v))
+}
+
+/// Mirrors `DaemonSpec.validGenesisManifest`: epoch 0, no predecessor, mandatory non-zero
+/// `successor_commitment`, and valid self-signature.
+#[must_use]
+pub fn valid_genesis_manifest<O: VerifyOracle + ?Sized>(oracle: &O, m: &RootManifest) -> bool {
+    m.epoch == 0
+        && m.prev_manifest_hash.is_none()
+        && m.successor_commitment != 0
+        && root_manifest_sig_valid(oracle, m)
+}
+
+/// Returns `true` iff `a` is a validly signed approval from an enrolled guardian in
+/// `prev.guardians` targeting `(new_m.epoch, new_m.manifest_hash)`.
+#[must_use]
+pub fn is_qualified_guardian_approval<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    prev: &RootManifest,
+    new_m: &RootManifest,
+    a: &GuardianApproval,
+) -> bool {
+    guardian_approval_sig_valid(oracle, a)
+        && a.target_epoch == new_m.epoch
+        && a.target_manifest_hash == new_m.manifest_hash
+        && prev.guardians.iter().any(|g| g.did == a.guardian)
+}
+
+/// Deduplicated list of verified guardian DIDs approving `new_m`.
+#[must_use]
+pub fn qualified_recovery_guardian_dids<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    prev: &RootManifest,
+    new_m: &RootManifest,
+    approvals: &[GuardianApproval],
+) -> Vec<Did> {
+    let mut out = Vec::new();
+    for a in approvals {
+        if is_qualified_guardian_approval(oracle, prev, new_m, a) && !out.contains(&a.guardian) {
+            out.push(a.guardian);
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `verified_dids` contains at least one enrolled `Human` guardian
+/// AND at least one enrolled `Device` guardian in `guardians`.
+#[must_use]
+pub fn has_mixed_guardian_classes(guardians: &[GuardianEntry], verified_dids: &[Did]) -> bool {
+    let has_human = verified_dids.iter().any(|&d| {
+        guardians
+            .iter()
+            .any(|g| g.did == d && g.gclass == GuardianClass::Human)
+    });
+    let has_device = verified_dids.iter().any(|&d| {
+        guardians
+            .iter()
+            .any(|g| g.did == d && g.gclass == GuardianClass::Device)
+    });
+    has_human && has_device
+}
+
+/// Mirrors `DaemonSpec.validRootTransition` 1:1 with overflow-free checkpoint arithmetic.
+#[must_use]
+pub fn valid_root_transition<O: VerifyOracle + ?Sized, F: Fn(Did) -> Hash>(
+    oracle: &O,
+    commit_fn: F,
+    prev: &RootManifest,
+    last_veto_epoch: Option<u64>,
+    tr: &RootTransition,
+) -> bool {
+    match tr {
+        RootTransition::SuccessorReveal {
+            prev_epoch,
+            new_manifest,
+            revealed_key,
+            prev_root_sig,
+        } => {
+            *prev_epoch == prev.epoch
+                && prev.successor_commitment != 0
+                && new_manifest.successor_commitment != 0
+                && prev.epoch.checked_add(1) == Some(new_manifest.epoch)
+                && new_manifest.prev_manifest_hash == Some(prev.manifest_hash)
+                && *revealed_key == new_manifest.root_did
+                && commit_fn(*revealed_key) == prev.successor_commitment
+                && prev_root_sig.signer == prev.root_did
+                && verify_sig(
+                    oracle,
+                    prev_root_sig,
+                    root_transition_payload_hash(
+                        prev.epoch,
+                        new_manifest.epoch,
+                        new_manifest.root_did,
+                        new_manifest.manifest_hash,
+                    ),
+                )
+                && root_manifest_sig_valid(oracle, new_manifest)
+        }
+        RootTransition::GuardianRecovery {
+            prev_epoch,
+            new_manifest,
+            approvals,
+            initiated_at_epoch,
+            completed_at_epoch,
+            vetoed,
+        } => {
+            let verified = qualified_recovery_guardian_dids(oracle, prev, new_manifest, approvals);
+            let cooldown_ok = match last_veto_epoch {
+                None => true,
+                Some(v) => initiated_at_epoch
+                    .checked_sub(v)
+                    .is_some_and(|elapsed| elapsed >= prev.veto_cooldown_epochs),
+            };
+            let challenge_elapsed = completed_at_epoch
+                .checked_sub(*initiated_at_epoch)
+                .is_some_and(|elapsed| elapsed >= prev.recovery_delay_epochs);
+            *prev_epoch == prev.epoch
+                && prev.successor_commitment != 0
+                && new_manifest.successor_commitment != 0
+                && prev.epoch.checked_add(1) == Some(new_manifest.epoch)
+                && new_manifest.prev_manifest_hash == Some(prev.manifest_hash)
+                && !*vetoed
+                && cooldown_ok
+                && challenge_elapsed
+                && prev.guardian_threshold >= 1
+                && (verified.len() as u64) >= prev.guardian_threshold
+                && has_mixed_guardian_classes(&prev.guardians, &verified)
+                && root_manifest_sig_valid(oracle, new_manifest)
+        }
+    }
+}
+
+/// Detect equal-epoch conflicting signed root manifests against `st.known_root_manifests`.
+#[must_use]
+pub fn detect_root_equivocation<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    st: &NodeState,
+    m: &RootManifest,
+) -> Option<RootFaultEvidence> {
+    if !root_manifest_sig_valid(oracle, m) {
+        return None;
+    }
+    st.known_root_manifests
+        .iter()
+        .find(|existing| existing.epoch == m.epoch && existing.manifest_hash != m.manifest_hash)
+        .map(|existing| RootFaultEvidence {
+            epoch: m.epoch,
+            manifest_hash1: existing.manifest_hash,
+            manifest_hash2: m.manifest_hash,
+            root_did: m.root_did,
+        })
+}
+
+/// Deterministic root manifest ingestion mirroring `DaemonSpec.ingestRootManifest`.
+#[must_use]
+pub fn ingest_root_manifest<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    st: &NodeState,
+    m: &RootManifest,
+) -> (NodeState, Option<RootFaultEvidence>) {
+    if let Some(ev) = detect_root_equivocation(oracle, st, m) {
+        let mut next = st.clone();
+        next.root_equivocated = true;
+        return (next, Some(ev));
+    }
+    if root_manifest_sig_valid(oracle, m) && m.successor_commitment != 0 {
+        let mut next = st.clone();
+        next.known_root_manifests.insert(0, m.clone());
+        if m.epoch > st.active_root_epoch {
+            next.active_root_epoch = m.epoch;
+            next.active_manifest_hash = m.manifest_hash;
+            next.active_successor_commitment = m.successor_commitment;
+            next.recovery_pending = false;
+        }
+        return (next, None);
+    }
+    (st.clone(), None)
+}
+
+/// Apply an active-root-signed recovery veto mirroring `DaemonSpec.applyRecoveryVeto`.
+#[must_use]
+pub fn apply_recovery_veto<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    st: &NodeState,
+    active_root_did: Did,
+    v: &RecoveryVeto,
+) -> (NodeState, Option<RootFaultEvidence>) {
+    if st.recovery_pending
+        && v.root_did == active_root_did
+        && v.epoch == st.active_root_epoch
+        && recovery_veto_sig_valid(oracle, v)
+    {
+        let ev = RootFaultEvidence {
+            epoch: v.epoch,
+            manifest_hash1: st.active_manifest_hash,
+            manifest_hash2: v.target_manifest_hash,
+            root_did: v.root_did,
+        };
+        let mut next = st.clone();
+        next.recovery_pending = false;
+        next.last_veto_epoch = Some(v.veto_checkpoint_epoch);
+        return (next, Some(ev));
     }
     (st.clone(), None)
 }

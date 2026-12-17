@@ -135,6 +135,17 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
+        active_root_epoch: 0,
+        active_manifest_hash: 0,
+        active_successor_commitment: 1,
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: 72,
+        current_checkpoint_epoch: 0,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: 24,
+        known_root_manifests: vec![],
     };
 
     // Real Ed25519 + BLAKE3 depth-2 attenuated chain: 1 -> 2 -> 3
@@ -281,6 +292,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
                 intent_challenge_hash: intent_challenge_cid.to_hash53(),
                 presence: sym_presence,
                 policy_forbid_flag: false,
+                intent_root_epoch: 0,
+                manifest_epoch: 0,
             };
 
             let core_receipt = evaluate_intent(&oracle, state, &req);

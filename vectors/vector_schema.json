@@ -15,7 +15,7 @@
   "properties": {
     "schemaVersion": {
       "type": "string",
-      "const": "2.0.0"
+      "const": "3.0.0"
     },
     "leanToolchain": {
       "type": "string",
@@ -59,7 +59,7 @@
     },
     "DenyReason": {
       "type": "string",
-      "description": "Canonical 19-variant DenyReason enum. Precedence order in PolicyKernel.admit: 1. EmptyOrMalformedChain, 2. CyclicChain, 3. ChainDepthExceeded, 4. InvalidSignature (chain), 5. RevokedCid, 6. RevokedIssuer, 7. EquivocatingActor (chain), 8. NotYetValid, 9. ExpiredDelegation, 10. ScopeEscalation, 11. MissingCausalAnchor (Medium/High), 12a. InsufficientWitnessQuorum (quorumK == 0 on High), 12b. InvalidSignature (witness), 12c. RevokedWitness, 12d. EquivocatingActor (witness), 12e. WitnessOutOfRange, 12f. WitnessStale, 12g. InsufficientWitnessQuorum (qualified < quorumK), 13a. MissingUserPresence, 13b. InvalidUserPresence, 13c. StaleUserPresence, 14. PolicyForbid.",
+      "description": "Canonical 23-variant DenyReason enum. Precedence order in PolicyKernel.admit: 1. EmptyOrMalformedChain, 2. CyclicChain, 3. ChainDepthExceeded, 4. InvalidSignature (chain), 5. RevokedCid, 6. RevokedIssuer, 7. EquivocatingActor (chain), 8. NotYetValid, 9. ExpiredDelegation, 10. ScopeEscalation, 11. MissingCausalAnchor (Medium/High), 12a. InsufficientWitnessQuorum (quorumK == 0 on High), 12b. InvalidSignature (witness), 12c. RevokedWitness, 12d. EquivocatingActor (witness), 12e. WitnessOutOfRange, 12f. WitnessStale, 12g. InsufficientWitnessQuorum (qualified < quorumK), 13a. MissingUserPresence, 13b. InvalidUserPresence, 13c. StaleUserPresence, 14a. RootEpochRollback (manifestEpoch < activeRootEpoch), 14b. StaleRootManifest (manifestEpoch > activeRootEpoch), 14c. RootEquivocation (High), 14d. RecoveryPending (High unelapsed recovery window), 14e. StaleRootManifest (High intentRootEpoch != activeRootEpoch or Low/Medium intentRootEpoch > activeRootEpoch), 15. PolicyForbid.",
       "enum": [
         "InvalidSignature",
         "EmptyOrMalformedChain",
@@ -79,8 +79,69 @@
         "MissingUserPresence",
         "InvalidUserPresence",
         "StaleUserPresence",
-        "PolicyForbid"
+        "PolicyForbid",
+        "RootEpochRollback",
+        "RootEquivocation",
+        "RecoveryPending",
+        "StaleRootManifest"
       ]
+    },
+    "GuardianClass": {
+      "type": "string",
+      "enum": [
+        "Human",
+        "Device"
+      ]
+    },
+    "GuardianEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["did", "gclass"],
+      "properties": {
+        "did": { "$ref": "#/$defs/UInt64" },
+        "gclass": { "$ref": "#/$defs/GuardianClass" }
+      }
+    },
+    "RootManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epoch",
+        "rootDid",
+        "manifestHash",
+        "prevManifestHash",
+        "successorCommitment",
+        "guardians",
+        "guardianThreshold",
+        "carriedDevices",
+        "recoveryDelayEpochs",
+        "vetoCooldownEpochs",
+        "sig"
+      ],
+      "properties": {
+        "epoch": { "$ref": "#/$defs/UInt64" },
+        "rootDid": { "$ref": "#/$defs/UInt64" },
+        "manifestHash": { "$ref": "#/$defs/UInt64" },
+        "prevManifestHash": {
+          "oneOf": [
+            { "$ref": "#/$defs/UInt64" },
+            { "type": "null" }
+          ]
+        },
+        "successorCommitment": { "$ref": "#/$defs/UInt64" },
+        "guardians": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GuardianEntry" }
+        },
+        "guardianThreshold": { "$ref": "#/$defs/UInt64" },
+        "carriedDevices": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
+        "recoveryDelayEpochs": { "$ref": "#/$defs/UInt64" },
+        "vetoCooldownEpochs": { "$ref": "#/$defs/UInt64" },
+        "sig": { "$ref": "#/$defs/Sig" }
+      }
     },
     "ScopeEntry": {
       "type": "object",
@@ -225,7 +286,18 @@
         "maxChainDepth",
         "radiusCm",
         "maxWitnessAgeSec",
-        "maxPresenceAgeSec"
+        "maxPresenceAgeSec",
+        "activeRootEpoch",
+        "activeManifestHash",
+        "activeSuccessorCommitment",
+        "rootEquivocated",
+        "recoveryPending",
+        "recoveryStartEpoch",
+        "recoveryDelayEpochs",
+        "currentCheckpointEpoch",
+        "lastVetoEpoch",
+        "vetoCooldownEpochs",
+        "knownRootManifests"
       ],
       "properties": {
         "localClock": { "$ref": "#/$defs/UInt64" },
@@ -257,7 +329,26 @@
         "maxChainDepth": { "$ref": "#/$defs/UInt64" },
         "radiusCm": { "$ref": "#/$defs/UInt64" },
         "maxWitnessAgeSec": { "$ref": "#/$defs/UInt64" },
-        "maxPresenceAgeSec": { "$ref": "#/$defs/UInt64" }
+        "maxPresenceAgeSec": { "$ref": "#/$defs/UInt64" },
+        "activeRootEpoch": { "$ref": "#/$defs/UInt64" },
+        "activeManifestHash": { "$ref": "#/$defs/UInt64" },
+        "activeSuccessorCommitment": { "$ref": "#/$defs/UInt64" },
+        "rootEquivocated": { "type": "boolean" },
+        "recoveryPending": { "type": "boolean" },
+        "recoveryStartEpoch": { "$ref": "#/$defs/UInt64" },
+        "recoveryDelayEpochs": { "$ref": "#/$defs/UInt64" },
+        "currentCheckpointEpoch": { "$ref": "#/$defs/UInt64" },
+        "lastVetoEpoch": {
+          "oneOf": [
+            { "$ref": "#/$defs/UInt64" },
+            { "type": "null" }
+          ]
+        },
+        "vetoCooldownEpochs": { "$ref": "#/$defs/UInt64" },
+        "knownRootManifests": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RootManifest" }
+        }
       }
     },
     "IntentRequest": {
@@ -274,7 +365,9 @@
         "causalAnchor",
         "intentChallengeHash",
         "presence",
-        "policyForbidFlag"
+        "policyForbidFlag",
+        "intentRootEpoch",
+        "manifestEpoch"
       ],
       "properties": {
         "requestId": { "$ref": "#/$defs/UInt64" },
@@ -306,7 +399,9 @@
             { "type": "null" }
           ]
         },
-        "policyForbidFlag": { "type": "boolean" }
+        "policyForbidFlag": { "type": "boolean" },
+        "intentRootEpoch": { "$ref": "#/$defs/UInt64" },
+        "manifestEpoch": { "$ref": "#/$defs/UInt64" }
       }
     },
     "PolicyReceipt": {

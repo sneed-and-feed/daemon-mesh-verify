@@ -111,7 +111,15 @@ fn build_safe_and_unsafe_high_specs() -> (PolicySet, PolicySet) {
           context.localClockSec >= 0 &&
           context.maxPresenceAgeSec >= 0 &&
           context.presenceAttestedAt <= context.localClockSec &&
-          (context.localClockSec - context.presenceAttestedAt) <= context.maxPresenceAgeSec
+          (context.localClockSec - context.presenceAttestedAt) <= context.maxPresenceAgeSec &&
+          context.rootEpoch >= 0 &&
+          context.manifestEpoch == context.rootEpoch &&
+          context.intentRootEpoch == context.rootEpoch &&
+          !context.rootEquivocated &&
+          (!context.recoveryPending ||
+            (context.recoveryDelayEpochs >= 0 &&
+             context.epochsSinceRecoveryStart >= 0 &&
+             context.epochsSinceRecoveryStart >= context.recoveryDelayEpochs))
         };
         "#,
     )
@@ -157,7 +165,17 @@ fn build_safe_and_unsafe_high_specs() -> (PolicySet, PolicySet) {
           context.localClockSec < 0 ||
           context.maxPresenceAgeSec < 0 ||
           context.presenceAttestedAt > context.localClockSec ||
-          (context.localClockSec - context.presenceAttestedAt) > context.maxPresenceAgeSec
+          (context.localClockSec - context.presenceAttestedAt) > context.maxPresenceAgeSec ||
+          context.rootEpoch < 0 ||
+          context.manifestEpoch < 0 ||
+          context.manifestEpoch != context.rootEpoch ||
+          context.intentRootEpoch < 0 ||
+          context.intentRootEpoch != context.rootEpoch ||
+          context.rootEquivocated ||
+          (context.recoveryPending &&
+            (context.recoveryDelayEpochs < 0 ||
+             context.epochsSinceRecoveryStart < 0 ||
+             context.epochsSinceRecoveryStart < context.recoveryDelayEpochs))
         };
         "#,
     )
@@ -217,8 +235,8 @@ fn symcc_invariant_1_no_dead_subsumed_or_redundant_forbid_rules() {
         .collect();
     assert_eq!(
         forbids.len(),
-        11,
-        "expected 11 explicit forbid guards in daemon.cedar"
+        16,
+        "expected 16 explicit forbid guards in daemon.cedar"
     );
 
     block_on(async {

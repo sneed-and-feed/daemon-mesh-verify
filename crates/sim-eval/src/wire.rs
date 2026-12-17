@@ -312,6 +312,17 @@ pub fn build_admission_fixture(
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
+        active_root_epoch: 0,
+        active_manifest_hash: 0,
+        active_successor_commitment: 1,
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: 72,
+        current_checkpoint_epoch: 0,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: 24,
+        known_root_manifests: Vec::new(),
     };
 
     let policy_engine = PolicyEngine::default_embedded()?;
@@ -381,6 +392,8 @@ pub fn execute_end_to_end_admission(
         intent_challenge_hash: fixture.intent_challenge_cid.to_hash53(),
         presence: sym_presence,
         policy_forbid_flag: false,
+        intent_root_epoch: 0,
+        manifest_epoch: 0,
     };
 
     let target_resource_id = fixture

@@ -5,12 +5,16 @@
 
 use proptest::prelude::*;
 use sim_core::{
-    CapabilityBundle, Cid, CompactCborBundle, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
-    DOMAIN_USER_PRESENCE, DOMAIN_WITNESS, DaemonKeypair, Delegation, DelegationBody, EpochHeader,
-    EpochHeaderBody, KeyRegistry, NodeState, RevocationBody, ScopeEntry, Sig, SignedDelegation,
-    SignedEpochHeader, SignedRevocation, SignedUserPresenceAttestation, SignedWitnessReceipt,
-    UserPresenceBody, WitnessReceipt, WitnessReceiptBody, blake3_cid, from_dag_cbor, merge_state,
-    security_sets_eq, to_dag_cbor, verify_cid,
+    CapabilityBundle, Cid, CompactCborBundle, DEFAULT_RECOVERY_DELAY_EPOCHS,
+    DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_GUARDIAN_APPROVAL,
+    DOMAIN_RECOVERY_VETO, DOMAIN_REVOCATION, DOMAIN_ROOT_MANIFEST, DOMAIN_USER_PRESENCE,
+    DOMAIN_WITNESS, DaemonKeypair, Delegation, DelegationBody, EpochHeader, EpochHeaderBody,
+    GuardianApprovalBody, GuardianClass, GuardianEntry, KeyRegistry, NodeState, RecoveryVetoBody,
+    RevocationBody, RootManifestBody, ScopeEntry, Sig, SignedDelegation, SignedEpochHeader,
+    SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedRootManifest,
+    SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody, WitnessReceipt,
+    WitnessReceiptBody, blake3_cid, compute_successor_commitment, from_dag_cbor, merge_state,
+    security_sets_eq, to_dag_cbor, verify_cid, verify_successor_commitment,
 };
 
 fn arb_cid() -> impl Strategy<Value = Cid> {
@@ -223,6 +227,70 @@ fn arb_node_state() -> impl Strategy<Value = NodeState> {
                 radius_cm: 300,
                 max_witness_age_sec: 30,
                 max_presence_age_sec: 60,
+                active_root_epoch: 0,
+                active_manifest_hash: 0,
+                active_successor_commitment: 1,
+                root_equivocated: false,
+                recovery_pending: false,
+                recovery_start_epoch: 0,
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                current_checkpoint_epoch: 0,
+                last_veto_epoch: None,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+                known_root_manifests: Vec::new(),
+            },
+        )
+}
+
+fn arb_guardian_entry() -> impl Strategy<Value = GuardianEntry> {
+    (1u64..1000, any::<bool>()).prop_map(|(did, is_human)| GuardianEntry {
+        did,
+        gclass: if is_human {
+            GuardianClass::Human
+        } else {
+            GuardianClass::Device
+        },
+    })
+}
+
+fn arb_root_manifest_body() -> impl Strategy<Value = RootManifestBody> {
+    (
+        0u64..1000,
+        1u64..1000,
+        proptest::option::of(arb_cid()),
+        any::<u64>(),
+        prop::collection::vec(arb_guardian_entry(), 1..6),
+        1u64..4,
+        prop::collection::vec(1u64..1000, 0..6),
+        1u64..200,
+        1u64..200,
+    )
+        .prop_map(
+            |(
+                epoch,
+                root_did,
+                prev_manifest_cid,
+                succ_seed,
+                guardians,
+                guardian_threshold,
+                carried_devices,
+                recovery_delay_epochs,
+                veto_cooldown_epochs,
+            )| {
+                let succ_kp = DaemonKeypair::from_u64_seed(root_did + 1, succ_seed);
+                let successor_commitment =
+                    compute_successor_commitment(&succ_kp.public_key_bytes());
+                RootManifestBody {
+                    epoch,
+                    root_did,
+                    prev_manifest_cid,
+                    successor_commitment,
+                    guardians,
+                    guardian_threshold,
+                    carried_devices,
+                    recovery_delay_epochs,
+                    veto_cooldown_epochs,
+                }
             },
         )
 }
@@ -625,5 +693,104 @@ proptest! {
         let idx = cbor_pos_seed % body_cbor.len();
         body_cbor[idx] ^= mask;
         prop_assert!(!verify_cid(DOMAIN_USER_PRESENCE, &body_cbor, &signed.cid));
+    }
+
+    #[test]
+    fn prop_root_manifest_approval_veto_roundtrip_and_tamper_rejected(
+        seed in any::<u64>(),
+        body in arb_root_manifest_body(),
+        guardian_did in 1u64..1000,
+        veto_ep in 0u64..100_000,
+        sig_byte_idx in 0usize..64,
+        cid_byte_idx in 0usize..32,
+        bit_idx in 0u8..8,
+        cbor_pos_seed in any::<usize>(),
+    ) {
+        let mask = 1u8 << bit_idx;
+        let root_kp = DaemonKeypair::from_u64_seed(body.root_did, seed);
+        let root_vk = root_kp.verifying_key();
+        let signed = SignedRootManifest::sign(&root_kp, body).expect("sign root manifest");
+        prop_assert!(signed.verify(&root_vk).is_ok());
+
+        // Mandatory BLAKE3 successor commitment single-bit tamper check.
+        let mut bad_pub = root_kp.public_key_bytes();
+        let comm = compute_successor_commitment(&bad_pub);
+        prop_assert!(verify_successor_commitment(&bad_pub, &comm));
+        bad_pub[cid_byte_idx] ^= mask;
+        prop_assert!(!verify_successor_commitment(&bad_pub, &comm));
+
+        // DAG-CBOR round-trip & trailing-byte rejection.
+        let bytes1 = signed.encode_dag_cbor().expect("encode root manifest");
+        let bytes2 = signed.encode_dag_cbor().expect("deterministic encode");
+        prop_assert_eq!(&bytes1, &bytes2);
+        let decoded = SignedRootManifest::decode_dag_cbor(&bytes1).expect("decode root manifest");
+        prop_assert_eq!(decoded, signed.clone());
+        let mut trailing = bytes1;
+        trailing.push(0x00);
+        prop_assert!(SignedRootManifest::decode_dag_cbor(&trailing).is_err());
+
+        // Single-bit tamper on signature, CID, and body bytes MUST fail.
+        let mut t_sig = signed.clone();
+        t_sig.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_sig.verify(&root_vk).is_err());
+
+        let mut t_cid = signed.clone();
+        t_cid.cid.0[cid_byte_idx] ^= mask;
+        prop_assert!(t_cid.verify(&root_vk).is_err());
+
+        let mut body_cbor = to_dag_cbor(&signed.body).expect("encode body");
+        let idx = cbor_pos_seed % body_cbor.len();
+        body_cbor[idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_ROOT_MANIFEST, &body_cbor, &signed.cid));
+
+        // SignedGuardianApproval round-trip & single-bit tamper check.
+        let g_kp = DaemonKeypair::from_u64_seed(guardian_did, seed.wrapping_add(11));
+        let approval = SignedGuardianApproval::sign(
+            &g_kp,
+            GuardianApprovalBody {
+                guardian: guardian_did,
+                target_epoch: signed.body.epoch.saturating_add(1),
+                target_manifest_cid: signed.cid,
+            },
+        )
+        .expect("sign approval");
+        prop_assert!(approval.verify(&g_kp.verifying_key()).is_ok());
+        let app_bytes = approval.encode_dag_cbor().expect("encode approval");
+        prop_assert_eq!(
+            SignedGuardianApproval::decode_dag_cbor(&app_bytes).expect("decode approval"),
+            approval
+        );
+        let mut t_app = approval;
+        t_app.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_app.verify(&g_kp.verifying_key()).is_err());
+        let mut app_cbor = to_dag_cbor(&approval.body).expect("app body");
+        let a_idx = cbor_pos_seed % app_cbor.len();
+        app_cbor[a_idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_GUARDIAN_APPROVAL, &app_cbor, &approval.cid));
+
+        // SignedRecoveryVeto round-trip & single-bit tamper check.
+        let veto = SignedRecoveryVeto::sign(
+            &root_kp,
+            RecoveryVetoBody {
+                root_did: signed.body.root_did,
+                epoch: signed.body.epoch,
+                target_manifest_cid: signed.cid,
+                veto_checkpoint_epoch: veto_ep,
+            },
+        )
+        .expect("sign veto");
+        prop_assert!(veto.verify(&root_vk).is_ok());
+        let veto_bytes = veto.encode_dag_cbor().expect("encode veto");
+        prop_assert_eq!(
+            SignedRecoveryVeto::decode_dag_cbor(&veto_bytes).expect("decode veto"),
+            veto
+        );
+        let mut t_veto = veto;
+        t_veto.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_veto.verify(&root_vk).is_err());
+        let mut veto_cbor = to_dag_cbor(&veto.body).expect("veto body");
+        let v_idx = cbor_pos_seed % veto_cbor.len();
+        veto_cbor[v_idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_RECOVERY_VETO, &veto_cbor, &veto.cid));
     }
 }

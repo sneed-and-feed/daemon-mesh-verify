@@ -17,31 +17,42 @@ pub use a2a::{
 pub use cbor::{WireError, from_dag_cbor, to_dag_cbor};
 pub use crypto::{
     CapabilityBundle, Cid, CompactCborBundle, CompactCborDelegation, CompactCborWitness,
-    CryptoError, DOMAIN_AGENT_CARD, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
-    DOMAIN_USER_PRESENCE, DOMAIN_WITNESS, DOMAIN_WITNESS_SET, DaemonKeypair, DelegationBody,
-    EpochHeaderBody, KeyRegistry, RevocationBody, SignedDelegation, SignedEpochHeader,
-    SignedRevocation, SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody,
-    WitnessReceiptBody, blake3_cid, decode_hex, decode_hex_32, encode_hex, verify_cid,
-    verify_ed25519, verifying_key_from_hex,
+    CryptoError, DOMAIN_AGENT_CARD, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_GUARDIAN_APPROVAL,
+    DOMAIN_RECOVERY_VETO, DOMAIN_REVOCATION, DOMAIN_ROOT_MANIFEST, DOMAIN_ROOT_SUCCESSOR,
+    DOMAIN_ROOT_TRANSITION, DOMAIN_USER_PRESENCE, DOMAIN_WITNESS, DOMAIN_WITNESS_SET,
+    DaemonKeypair, DelegationBody, EpochHeaderBody, GuardianApprovalBody, KeyRegistry,
+    RecoveryVetoBody, RevocationBody, RootManifestBody, SignedDelegation, SignedEpochHeader,
+    SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedRootManifest,
+    SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody, WitnessReceiptBody,
+    blake3_cid, compute_successor_commitment, decode_hex, decode_hex_32, encode_hex, verify_cid,
+    verify_ed25519, verify_successor_commitment, verifying_key_from_hex,
 };
 pub use dolev_yao::{
     ListOracle, SignedPayload, VerifyOracle, delegation_payload_hash, epoch_payload_hash,
-    payload_hash, presence_payload_hash, revocation_payload_hash, verify_sig, witness_payload_hash,
+    guardian_approval_payload_hash, payload_hash, presence_payload_hash,
+    recovery_veto_payload_hash, revocation_payload_hash, root_manifest_payload_hash,
+    root_transition_payload_hash, successor_commitment_hash, verify_sig, witness_payload_hash,
 };
 pub use kernel::{
-    admit, advance_clock, causal_anchor_resolved, chain_structural_sigs_and_scope_valid,
-    detect_equivocation, epoch_sig_valid, evaluate_intent, has_known_epoch, ingest_epoch,
+    admit, advance_clock, apply_recovery_veto, causal_anchor_resolved,
+    chain_structural_sigs_and_scope_valid, detect_equivocation, detect_root_equivocation,
+    epoch_sig_valid, evaluate_intent, guardian_approval_sig_valid, has_known_epoch,
+    has_mixed_guardian_classes, ingest_epoch, ingest_root_manifest, is_qualified_guardian_approval,
     is_qualified_witness, list_set_eq, merge_equivocators, merge_revocations, merge_state,
-    presence_fresh, presence_key_enrolled, presence_sig_valid, qualified_witness_dids,
-    security_sets_eq, valid_chain, valid_epoch_checkpoint, validate_chain, validate_presence,
-    validate_witnesses, witness_fresh, witness_in_range, witness_sig_valid,
+    presence_fresh, presence_key_enrolled, presence_sig_valid, qualified_recovery_guardian_dids,
+    qualified_witness_dids, recovery_veto_sig_valid, recovery_window_active,
+    root_manifest_sig_valid, security_sets_eq, valid_chain, valid_epoch_checkpoint,
+    valid_genesis_manifest, valid_root_transition, validate_chain, validate_presence,
+    validate_root_state, validate_witnesses, witness_fresh, witness_in_range, witness_sig_valid,
 };
 pub use types::{
-    Action, Decision, DecisionKind, Delegation, DenyReason, Did, DistanceCm,
-    EXPECTED_LEAN_TOOLCHAIN, EpochHeader, FaultEvidence, GoldenVector, GoldenVectorSuite, Hash,
-    IntentRequest, NodeState, OracleEntry, PolicyReceipt, ResourceMask, Scope, ScopeEntry, SeqNo,
-    Sig, Tier, Timestamp, UserPresenceAttestation, VECTOR_SCHEMA_VERSION, VectorError,
-    WitnessReceipt, scope_entry_sub, scope_sub,
+    Action, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, Decision, DecisionKind,
+    Delegation, DenyReason, Did, DistanceCm, EXPECTED_LEAN_TOOLCHAIN, EpochHeader, FaultEvidence,
+    GoldenVector, GoldenVectorSuite, GuardianApproval, GuardianClass, GuardianEntry, Hash,
+    IntentRequest, NodeState, OracleEntry, PolicyReceipt, RecoveryVeto, ResourceMask,
+    RootFaultEvidence, RootManifest, RootState, RootTransition, Scope, ScopeEntry, SeqNo, Sig,
+    Tier, Timestamp, UserPresenceAttestation, VECTOR_SCHEMA_VERSION, VectorError, WitnessReceipt,
+    scope_entry_sub, scope_sub,
 };
 
 #[cfg(test)]
@@ -148,6 +159,17 @@ mod tests {
             radius_cm: 300,
             max_witness_age_sec: 30,
             max_presence_age_sec: 30,
+            active_root_epoch: 1,
+            active_manifest_hash: 9001,
+            active_successor_commitment: successor_commitment_hash(2),
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            current_checkpoint_epoch: 100,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            known_root_manifests: vec![],
         };
 
         let req = IntentRequest {
@@ -165,6 +187,8 @@ mod tests {
             intent_challenge_hash: 7777,
             presence: Some(att),
             policy_forbid_flag: false,
+            intent_root_epoch: 1,
+            manifest_epoch: 1,
         };
         assert_eq!(admit(&oracle, &st, &req), Decision::Permit);
 
@@ -208,6 +232,17 @@ mod tests {
             radius_cm: 300,
             max_witness_age_sec: 30,
             max_presence_age_sec: 30,
+            active_root_epoch: 0,
+            active_manifest_hash: 0,
+            active_successor_commitment: 1,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            current_checkpoint_epoch: 10,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            known_root_manifests: vec![],
         };
         let peer_a = NodeState {
             local_clock: 12,
@@ -474,5 +509,219 @@ mod tests {
             "warm CompactCborBundle with signed user presence exceeded 600 B: {} B",
             compact_with_presence_cbor.len()
         );
+    }
+
+    #[test]
+    fn miri_deterministic_root_rotation_recovery_veto_and_equivocation() {
+        let kp_root0 = DaemonKeypair::from_u64_seed(100, 2026);
+        let kp_root1 = DaemonKeypair::from_u64_seed(101, 2026);
+        let kp_root2 = DaemonKeypair::from_u64_seed(102, 2026);
+        let kp_hum = DaemonKeypair::from_u64_seed(401, 2026);
+        let kp_dev = DaemonKeypair::from_u64_seed(402, 2026);
+        let mut reg = KeyRegistry::new();
+        reg.register_keypair(&kp_root0);
+        reg.register_keypair(&kp_root1);
+        reg.register_keypair(&kp_root2);
+        reg.register_keypair(&kp_hum);
+        reg.register_keypair(&kp_dev);
+
+        let comm1 = compute_successor_commitment(&kp_root1.public_key_bytes());
+        assert!(verify_successor_commitment(
+            &kp_root1.public_key_bytes(),
+            &comm1
+        ));
+        assert!(!verify_successor_commitment(
+            &kp_root2.public_key_bytes(),
+            &comm1
+        ));
+        assert!(!verify_successor_commitment(
+            &kp_root1.public_key_bytes(),
+            &Cid([0u8; 32])
+        ));
+
+        let guardians = vec![
+            GuardianEntry {
+                did: 401,
+                gclass: GuardianClass::Human,
+            },
+            GuardianEntry {
+                did: 402,
+                gclass: GuardianClass::Device,
+            },
+        ];
+
+        // Empty commitment MUST fail closed.
+        let empty_err = SignedRootManifest::sign(
+            &kp_root0,
+            RootManifestBody {
+                epoch: 0,
+                root_did: 100,
+                prev_manifest_cid: None,
+                successor_commitment: Cid([0u8; 32]),
+                guardians: guardians.clone(),
+                guardian_threshold: 2,
+                carried_devices: vec![500],
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            },
+        );
+        assert!(matches!(
+            empty_err,
+            Err(CryptoError::EmptySuccessorCommitment)
+        ));
+
+        let m0 = SignedRootManifest::sign(
+            &kp_root0,
+            RootManifestBody {
+                epoch: 0,
+                root_did: 100,
+                prev_manifest_cid: None,
+                successor_commitment: comm1,
+                guardians: guardians.clone(),
+                guardian_threshold: 2,
+                carried_devices: vec![500],
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            },
+        )
+        .expect("sign genesis manifest");
+        let m0_bytes = m0.encode_dag_cbor().expect("encode m0");
+        let m0_dec = SignedRootManifest::decode_dag_cbor(&m0_bytes).expect("decode m0");
+        assert_eq!(m0_dec, m0);
+        m0_dec.verify_with_registry(&reg).expect("verify m0");
+
+        let comm2 = compute_successor_commitment(&kp_root2.public_key_bytes());
+        let m1 = SignedRootManifest::sign(
+            &kp_root1,
+            RootManifestBody {
+                epoch: 1,
+                root_did: 101,
+                prev_manifest_cid: Some(m0.cid),
+                successor_commitment: comm2,
+                guardians,
+                guardian_threshold: 2,
+                carried_devices: vec![500],
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            },
+        )
+        .expect("sign epoch-1 manifest");
+        m1.verify_with_registry(&reg).expect("verify m1");
+
+        // Symbolic transition & mixed guardian recovery + veto + equivocation checks.
+        let mut oracle = ListOracle::default();
+        let mut sym_m0 = m0.to_symbolic();
+        sym_m0.successor_commitment = successor_commitment_hash(101);
+        sym_m0.sig.payload_hash = root_manifest_payload_hash(&sym_m0);
+        oracle.insert(sym_m0.root_did, sym_m0.sig.payload_hash);
+        assert!(valid_genesis_manifest(&oracle, &sym_m0));
+
+        let sym_m1 = m1.to_symbolic();
+        oracle.insert(sym_m1.root_did, sym_m1.sig.payload_hash);
+
+        let a_hum = SignedGuardianApproval::sign(
+            &kp_hum,
+            GuardianApprovalBody {
+                guardian: 401,
+                target_epoch: 1,
+                target_manifest_cid: m1.cid,
+            },
+        )
+        .expect("sign human approval");
+        let a_dev = SignedGuardianApproval::sign(
+            &kp_dev,
+            GuardianApprovalBody {
+                guardian: 402,
+                target_epoch: 1,
+                target_manifest_cid: m1.cid,
+            },
+        )
+        .expect("sign device approval");
+        a_hum.verify_with_registry(&reg).expect("verify hum");
+        a_dev.verify_with_registry(&reg).expect("verify dev");
+        let sym_ah = a_hum.to_symbolic();
+        let sym_ad = a_dev.to_symbolic();
+        oracle.insert(sym_ah.guardian, sym_ah.sig.payload_hash);
+        oracle.insert(sym_ad.guardian, sym_ad.sig.payload_hash);
+
+        let tr_rec = RootTransition::GuardianRecovery {
+            prev_epoch: 0,
+            new_manifest: sym_m1.clone(),
+            approvals: vec![sym_ah, sym_ad],
+            initiated_at_epoch: 100,
+            completed_at_epoch: 172,
+            vetoed: false,
+        };
+        assert!(valid_root_transition(
+            &oracle,
+            successor_commitment_hash,
+            &sym_m0,
+            None,
+            &tr_rec
+        ));
+        // Cooldown violation after veto at epoch 80 (80 + 24 = 104 > 100) MUST fail.
+        assert!(!valid_root_transition(
+            &oracle,
+            successor_commitment_hash,
+            &sym_m0,
+            Some(80),
+            &tr_rec
+        ));
+
+        // Veto cancels pending recovery and sets last_veto_epoch + emits RootFaultEvidence.
+        let veto = SignedRecoveryVeto::sign(
+            &kp_root0,
+            RecoveryVetoBody {
+                root_did: 100,
+                epoch: 0,
+                target_manifest_cid: m1.cid,
+                veto_checkpoint_epoch: 110,
+            },
+        )
+        .expect("sign veto");
+        veto.verify_with_registry(&reg).expect("verify veto");
+        let sym_veto = veto.to_symbolic();
+        oracle.insert(sym_veto.root_did, sym_veto.sig.payload_hash);
+
+        let mut st = NodeState {
+            local_clock: 100,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![10, 11],
+            trusted_authenticators: vec![301],
+            known_epochs: vec![],
+            equivocators: vec![],
+            quorum_k: 2,
+            max_chain_depth: 10,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 30,
+            active_root_epoch: 0,
+            active_manifest_hash: sym_m0.manifest_hash,
+            active_successor_commitment: sym_m0.successor_commitment,
+            root_equivocated: false,
+            recovery_pending: true,
+            recovery_start_epoch: 100,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            current_checkpoint_epoch: 110,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            known_root_manifests: vec![sym_m0],
+        };
+        let (st_vetoed, ev_veto) = apply_recovery_veto(&oracle, &st, 100, &sym_veto);
+        assert!(ev_veto.is_some());
+        assert!(!st_vetoed.recovery_pending);
+        assert_eq!(st_vetoed.last_veto_epoch, Some(110));
+
+        // Equal-epoch conflicting root manifest triggers root_equivocated + RootFaultEvidence.
+        let mut fork_m0 = st.known_root_manifests[0].clone();
+        fork_m0.manifest_hash ^= 0x55;
+        fork_m0.sig.payload_hash = root_manifest_payload_hash(&fork_m0);
+        oracle.insert(fork_m0.root_did, fork_m0.sig.payload_hash);
+        let (st_eq, ev_eq) = ingest_root_manifest(&oracle, &st, &fork_m0);
+        assert!(ev_eq.is_some());
+        assert!(st_eq.root_equivocated);
+        st.apply_root_state(st_eq.root_state());
+        assert!(st.root_equivocated);
     }
 }

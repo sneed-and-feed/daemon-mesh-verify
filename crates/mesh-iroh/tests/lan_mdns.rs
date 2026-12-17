@@ -292,6 +292,17 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
+        active_root_epoch: 0,
+        active_manifest_hash: 0,
+        active_successor_commitment: 1,
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: 72,
+        current_checkpoint_epoch: 0,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: 24,
+        known_root_manifests: vec![],
     };
 
     let mode = TransportMode::LanMdns {

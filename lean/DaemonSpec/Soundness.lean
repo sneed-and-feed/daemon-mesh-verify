@@ -6,7 +6,7 @@ import DaemonSpec.PolicyKernel
 import DaemonSpec.StateMachine
 
 /-!
-# DaemonSpec.Soundness — 9 Core Formal Soundness Theorems
+# DaemonSpec.Soundness — 10 Core Formal Soundness Theorems
 
 Zero Mathlib (`Init` / `Std` only). Constructive proofs with zero `Classical.choice`,
 zero unproved placeholders, zero compiler escapes, and locked theorem signatures.
@@ -83,7 +83,7 @@ theorem quorum_co_presence_required
             witnessSigValid oracle r = true ∧
             witnessInRange st r = true ∧
             witnessFresh st req.now r = true := by
-  obtain ⟨_, anchorHash, hAnc, hKnown, hWit, _, _⟩ := admit_high_permit_elim hTier hPermit
+  obtain ⟨_, anchorHash, hAnc, hKnown, hWit, _, _, _⟩ := admit_high_permit_elim hTier hPermit
   obtain ⟨hKPos, hLen⟩ := validateWitnesses_none_elim hWit
   refine ⟨hKPos, anchorHash, hAnc, hKnown,
     qualifiedWitnessDids oracle st req.invoker anchorHash req.now req.witnesses,
@@ -280,7 +280,7 @@ theorem user_presence_attested
         a.userVerified = true ∧
         presenceSigValid oracle a = true ∧
         presenceFresh st a = true := fun hPermit => by
-    obtain ⟨_, _, _, _, _, hPres, _⟩ := admit_high_permit_elim hTier hPermit
+    obtain ⟨_, _, _, _, _, hPres, _, _⟩ := admit_high_permit_elim hTier hPermit
     exact validatePresence_none_elim hPres
   refine ⟨hPart1, fun model hUnforge hSynth hNoByz hNoHonest hPermit => ?_⟩
   obtain ⟨a, hPresEq, hTrust, _, _, hSubj, hChal, hUv, hSig, hFresh⟩ := hPart1 hPermit
@@ -295,5 +295,87 @@ theorem user_presence_attested
       | .replayHonest _ _ _ _ =>
           exact absurd (hUnforge a.authenticator (presencePayloadHash a) a.sig hNotB hVer hSignerEq)
             (hNoHonest a hPresEq hTrust hSubj hChal hUv hFresh)
+
+/-- Theorem 10: Owner-root rotation and recovery soundness.
+(a) Any permitted `Tier.High` intent has `req.intentRootEpoch = st.activeRootEpoch`,
+    `req.manifestEpoch = st.activeRootEpoch`, `st.rootEquivocated = false`, and no
+    unelapsed pending recovery challenge window.
+(b) Any `ValidRootChain` from a valid genesis manifest `g` reaches `active` strictly via
+    mandatory-commitment `successorReveal` OR unvetoed, post-cooldown, challenge-elapsed
+    mixed `Human`+`Device` `guardianRecovery`.
+(c) Equal-epoch conflicting signed manifests deterministically set `rootEquivocated = true`
+    and emit `RootFaultEvidence`. -/
+theorem root_rotation_soundness
+    (oracle : VerifyOracle) (commitFn : Did → Hash)
+    (st : NodeState) (req : IntentRequest) :
+    (req.tier = Tier.High →
+      admit oracle st req = Decision.Permit →
+      req.intentRootEpoch = st.activeRootEpoch ∧
+      req.manifestEpoch = st.activeRootEpoch ∧
+      st.rootEquivocated = false ∧
+      (st.recoveryPending = true →
+        st.recoveryStartEpoch + st.recoveryDelayEpochs ≤ st.currentCheckpointEpoch)) ∧
+    (∀ (g active : RootManifest),
+      ValidRootChain oracle commitFn g active →
+      g.epoch = 0 ∧
+      g.successorCommitment ≠ 0 ∧
+      active.successorCommitment ≠ 0 ∧
+      rootManifestSigValid oracle active = true ∧
+      (active = g ∨
+        ∃ (prev : RootManifest) (lastVetoEpoch : Option Nat),
+          ValidRootChain oracle commitFn g prev ∧
+          active.epoch = prev.epoch + 1 ∧
+          active.prevManifestHash = some prev.manifestHash ∧
+          ((commitFn active.rootDid = prev.successorCommitment ∧
+            ∃ prevRootSig : Sig,
+              prevRootSig.signer = prev.rootDid ∧
+              verifySig oracle prevRootSig
+                (rootTransitionPayloadHash prev.epoch active.epoch active.rootDid active.manifestHash) = true) ∨
+           (∃ (approvals : List GuardianApproval) (initiatedAt completedAt : Nat),
+             (∀ v, lastVetoEpoch = some v → v + prev.vetoCooldownEpochs ≤ initiatedAt) ∧
+             initiatedAt + prev.recoveryDelayEpochs ≤ completedAt ∧
+             prev.guardianThreshold ≥ 1 ∧
+             ∃ gs : List Did,
+               gs.length ≥ prev.guardianThreshold ∧
+               gs.Nodup ∧
+               (∃ gH ∈ prev.guardians, gH.did ∈ gs ∧ gH.gclass = .Human) ∧
+               (∃ gD ∈ prev.guardians, gD.did ∈ gs ∧ gD.gclass = .Device) ∧
+               (∀ d ∈ gs, ∃ a ∈ approvals,
+                 a.guardian = d ∧
+                 a.targetEpoch = active.epoch ∧
+                 a.targetManifestHash = active.manifestHash ∧
+                 guardianApprovalSigValid oracle a = true))))) ∧
+    (∀ (m1 m2 : RootManifest) (epoch : Nat),
+      m1 ∈ st.knownRootManifests →
+      rootManifestSigValid oracle m2 = true →
+      m1.epoch = epoch →
+      m2.epoch = epoch →
+      m1.manifestHash ≠ m2.manifestHash →
+      ∃ ev : RootFaultEvidence,
+        (ingestRootManifest oracle st m2).2 = some ev ∧
+        (ingestRootManifest oracle st m2).1.rootEquivocated = true ∧
+        ev.epoch = epoch ∧
+        ev.manifestHash2 = m2.manifestHash ∧
+        ev.manifestHash1 ≠ m2.manifestHash) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hTier hPermit
+    obtain ⟨_, _, _, _, _, _, hRoot, _⟩ := admit_high_permit_elim hTier hPermit
+    exact validateRootState_high_none_elim hTier hRoot
+  · intro g active hChain
+    cases hChain with
+    | genesis hGen =>
+        obtain ⟨hEp, hComm, hSig⟩ := validGenesisManifest_elim hGen
+        exact ⟨hEp, hComm, hComm, hSig, .inl rfl⟩
+    | step prev lastVetoEpoch tr hPrev hTr =>
+        obtain ⟨hGenEp, hGenComm⟩ := validRootChain_genesis_props hPrev
+        obtain ⟨hNewComm, hNewSig, hNextEp, hPrevHash, hMode⟩ := validRootTransition_elim hTr
+        exact ⟨hGenEp, hGenComm, hNewComm, hNewSig,
+          .inr ⟨prev, lastVetoEpoch, hPrev, hNextEp, hPrevHash, hMode⟩⟩
+  · intro m1 m2 epoch hMem hSig hE1 hE2 hNe
+    obtain ⟨ev, hDet, hEp, hM2, hM1Ne⟩ :=
+      detectRootEquivocation_some_of_conflict hMem hSig hE1 hE2 hNe
+    refine ⟨ev, ?_, ?_, hEp, hM2, hM1Ne⟩
+    · unfold ingestRootManifest; rw [hDet]
+    · unfold ingestRootManifest; rw [hDet]
 
 end DaemonSpec

@@ -294,6 +294,17 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         radius_cm: 300,
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
+        active_root_epoch: 0,
+        active_manifest_hash: 0,
+        active_successor_commitment: 1,
+        root_equivocated: false,
+        recovery_pending: false,
+        recovery_start_epoch: 0,
+        recovery_delay_epochs: 72,
+        current_checkpoint_epoch: 0,
+        last_veto_epoch: None,
+        veto_cooldown_epochs: 24,
+        known_root_manifests: vec![],
     };
 
     let valid_del = make_del(10, 1, 2, 0x0F, now - 100, now + 100, None);
@@ -345,6 +356,8 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         intent_challenge_hash: 7777,
         presence: Some(valid_presence),
         policy_forbid_flag: false,
+        intent_root_epoch: 0,
+        manifest_epoch: 0,
     };
 
     let mut cases: Vec<(&str, &str, Vec<OracleEntry>, NodeState, IntentRequest)> = Vec::new();

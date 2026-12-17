@@ -503,6 +503,13 @@ impl ProtocolAdapter for SpiffeMtlsCedar {
             presence_user_verified: false,
             presence_attested_at: 0,
             max_presence_age_sec: 60,
+            root_epoch: 0,
+            manifest_epoch: 0,
+            intent_root_epoch: 0,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_delay_epochs: 72,
+            epochs_since_recovery_start: 0,
             policy_forbid_flag,
             kernel_deny_reason: if revoked {
                 Some(DenyReason::RevokedIssuer)
@@ -797,6 +804,17 @@ impl CandidateLocalMesh {
             radius_cm: self.radius_cm,
             max_witness_age_sec: 30,
             max_presence_age_sec: 60,
+            active_root_epoch: 0,
+            active_manifest_hash: 0,
+            active_successor_commitment: 1,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: 72,
+            current_checkpoint_epoch: 0,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: 24,
+            known_root_manifests: Vec::new(),
         }
     }
 
@@ -995,6 +1013,8 @@ impl ProtocolAdapter for CandidateLocalMesh {
             intent_challenge_hash,
             presence,
             policy_forbid_flag: req.is_out_of_bounds_params,
+            intent_root_epoch: 0,
+            manifest_epoch: 0,
         };
 
         let mut target_state = self

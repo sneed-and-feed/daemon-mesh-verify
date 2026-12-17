@@ -87,18 +87,10 @@ theorem mem_foldl_insertUnique {α : Type} [DecidableEq α] (xs init : List α) 
   induction xs generalizing init with
   | nil => exact ⟨Or.inl, fun h => h.elim id (fun hm => nomatch hm)⟩
   | cons x rest ih =>
-      simp only [List.foldl_cons]
-      refine (ih (insertUnique x init)).trans ⟨?_, ?_⟩
-      · intro h
-        exact h.elim
-          (fun h1 => ((mem_insertUnique x init z).mp h1).elim (fun heq => .inr (heq ▸ .head _)) .inl)
-          (fun h2 => .inr (.tail _ h2))
-      · intro h
-        exact h.elim
-          (fun h1 => .inl ((mem_insertUnique x init z).mpr (.inr h1)))
-          (fun h2 => by cases h2 with
-            | head => exact .inl ((mem_insertUnique z init z).mpr (.inl rfl))
-            | tail _ hr => exact .inr hr)
+      exact (ih (insertUnique x init)).trans
+        ⟨fun h => h.elim (fun h1 => ((mem_insertUnique x init z).mp h1).elim (fun e => .inr (e ▸ .head _)) .inl) (fun h2 => .inr (.tail _ h2)),
+         fun h => h.elim (fun h1 => .inl ((mem_insertUnique x init z).mpr (.inr h1)))
+           (fun h2 => by cases h2 with | head => exact .inl ((mem_insertUnique z init z).mpr (.inl rfl)) | tail _ hr => exact .inr hr)⟩
 
 theorem mem_unionUnique {α : Type} [DecidableEq α] (xs ys : List α) (z : α) :
     z ∈ unionUnique xs ys ↔ z ∈ xs ∨ z ∈ ys :=
@@ -332,16 +324,6 @@ def applyRecoveryVeto
 
 /-! ### Owner-Root Soundness & Equivocation Lemmas (100% Constructive) -/
 
-private theorem find?_eq_none_imp_root {α : Type} {p : α → Bool} :
-    ∀ {xs : List α}, xs.find? p = none → ∀ x ∈ xs, p x = false
-  | x :: xs, hFind, y, hy => by
-      simp only [List.find?] at hFind
-      cases hpx : p x <;> rw [hpx] at hFind
-      · cases hy with
-        | head => exact hpx
-        | tail _ hm => exact find?_eq_none_imp_root hFind y hm
-      · cases hFind
-
 theorem detectRootEquivocation_some_of_conflict
     {oracle : VerifyOracle} {st : NodeState} {m1 m2 : RootManifest} {epoch : Nat}
     (hMem : m1 ∈ st.knownRootManifests)
@@ -359,50 +341,51 @@ theorem detectRootEquivocation_some_of_conflict
     existing.epoch == m2.epoch && existing.manifestHash != m2.manifestHash
   cases hFind : st.knownRootManifests.find? pred with
   | none =>
-      have hFalse := find?_eq_none_imp_root hFind m1 hMem
+      have hFalse := find?_eq_none_imp hFind m1 hMem
       have hTrue : pred m1 = true := by
-        simp only [pred, Bool.and_eq_true, beq_iff_eq, bne_eq_true_iff]
-        exact ⟨hE1.trans hE2.symm, hNe⟩
+        dsimp only [pred]
+        rw [hE1.trans hE2.symm, nat_beq_refl, bne_eq_true_iff.mpr hNe]; rfl
       rw [hTrue] at hFalse; cases hFalse
   | some existing =>
-      have hPred := List.find?_some hFind
-      simp only [pred, Bool.and_eq_true, bne_eq_true_iff] at hPred
+      have hPred : pred existing = true := find?_some_eq_true hFind
       exact ⟨{ epoch := m2.epoch, manifestHash1 := existing.manifestHash,
                manifestHash2 := m2.manifestHash, rootDid := m2.rootDid },
-        rfl, hE2, rfl, hPred.2⟩
+        rfl, hE2, rfl, bne_eq_true_iff.mp (bool_and_eq_true (by exact hPred)).2⟩
 
 theorem mem_qualifiedRecoveryGuardianDids
     {oracle : VerifyOracle} {prev newM : RootManifest} {approvals : List GuardianApproval} {d : Did} :
     d ∈ qualifiedRecoveryGuardianDids oracle prev newM approvals ↔
-      ∃ a ∈ approvals, a.guardian = d ∧ isQualifiedGuardianApproval oracle prev newM a = true := by
-  unfold qualifiedRecoveryGuardianDids
-  rw [mem_dedupDids, mem_map_iff]
-  exact ⟨fun ⟨a, ha, hd⟩ => let ⟨hm, hq⟩ := List.mem_filter.mp ha; ⟨a, hm, hd, hq⟩,
-         fun ⟨a, hm, hd, hq⟩ => ⟨a, List.mem_filter.mpr ⟨hm, hq⟩, hd⟩⟩
+      ∃ a ∈ approvals, a.guardian = d ∧ isQualifiedGuardianApproval oracle prev newM a = true :=
+  (mem_dedupDids _ d).trans <| mem_map_iff.trans
+    ⟨fun ⟨a, ha, hd⟩ => let ⟨hm, hq⟩ := mem_filter_iff.mp ha; ⟨a, hm, hd, hq⟩,
+     fun ⟨a, hm, hd, hq⟩ => ⟨a, mem_filter_iff.mpr ⟨hm, hq⟩, hd⟩⟩
 
 theorem validGenesisManifest_elim {oracle : VerifyOracle} {g : RootManifest}
     (h : validGenesisManifest oracle g = true) :
     g.epoch = 0 ∧ g.successorCommitment ≠ 0 ∧ rootManifestSigValid oracle g = true := by
   unfold validGenesisManifest at h
-  simp only [Bool.and_eq_true] at h
-  obtain ⟨⟨⟨hEp, _⟩, hComm⟩, hSig⟩ := h
-  exact ⟨eq_of_beq hEp, bne_eq_true_iff.mp hComm, hSig⟩
+  let ⟨h, hSig⟩ := bool_and_eq_true h
+  let ⟨h, hComm⟩ := bool_and_eq_true h
+  exact ⟨eq_of_beq (bool_and_eq_true h).1, bne_eq_true_iff.mp hComm, hSig⟩
 
 theorem validRootChain_genesis_props
-    {oracle : VerifyOracle} {commitFn : Did → Hash} {g active : RootManifest}
-    (hChain : ValidRootChain oracle commitFn g active) :
-    g.epoch = 0 ∧ g.successorCommitment ≠ 0 := by
-  induction hChain with
-  | genesis hGen =>
-      obtain ⟨hEp, hComm, _⟩ := validGenesisManifest_elim hGen
-      exact ⟨hEp, hComm⟩
-  | step _ _ _ _ _ ih => exact ih
+    {oracle : VerifyOracle} {commitFn : Did → Hash} {g active : RootManifest} :
+    ValidRootChain oracle commitFn g active → g.epoch = 0 ∧ g.successorCommitment ≠ 0
+  | .genesis _ hGen => let ⟨hEp, hComm, _⟩ := validGenesisManifest_elim hGen; ⟨hEp, hComm⟩
+  | .step _ _ _ _ hPrev _ => validRootChain_genesis_props hPrev
 
-private theorem opt_hash_match_eq {o : Option Hash} {h : Hash}
-    (hm : (match o with | some x => x == h | none => false) = true) : o = some h := by
-  cases o with
-  | none => cases hm
-  | some x => exact congrArg some (eq_of_beq hm)
+private theorem opt_hash_match_eq : ∀ {o : Option Hash} {h : Hash},
+    (match o with | some x => x == h | none => false) = true → o = some h
+  | some _, _, hm => congrArg some (eq_of_beq hm)
+
+private theorem mem_guardian_of_any {guardians : List GuardianEntry} {dids : List Did}
+    {cls : GuardianClass} {p : GuardianClass → Bool} (hp : ∀ c, p c = true → c = cls)
+    (h : dids.any (fun d => guardians.any (fun g => g.did == d && p g.gclass)) = true) :
+    ∃ g ∈ guardians, g.did ∈ dids ∧ g.gclass = cls := by
+  obtain ⟨d, hd, hInner⟩ := any_eq_true_iff.mp h
+  obtain ⟨g, hg, hCond⟩ := any_eq_true_iff.mp hInner
+  obtain ⟨hDid, hCls⟩ := bool_and_eq_true hCond
+  exact ⟨g, hg, eq_of_beq hDid ▸ hd, hp g.gclass hCls⟩
 
 theorem validRootTransition_elim
     {oracle : VerifyOracle} {commitFn : Did → Hash}
@@ -437,39 +420,28 @@ theorem validRootTransition_elim
       unfold validRootTransition at h
       simp only [Bool.and_eq_true] at h
       obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hNewComm⟩, hEp⟩, hPrevH⟩, hRevEq⟩, hCommit⟩, hSigner⟩, hVer⟩, hSig⟩ := h
-      have hRevRoot : revealedKey = newM.rootDid := eq_of_beq hRevEq
-      refine ⟨bne_eq_true_iff.mp hNewComm, hSig, eq_of_beq hEp, opt_hash_match_eq hPrevH,
-        .inl ⟨hRevRoot ▸ eq_of_beq hCommit, prevRootSig, eq_of_beq hSigner, hVer⟩⟩
+      exact ⟨bne_eq_true_iff.mp hNewComm, hSig, eq_of_beq hEp, opt_hash_match_eq hPrevH,
+        .inl ⟨eq_of_beq hRevEq ▸ eq_of_beq hCommit, prevRootSig, eq_of_beq hSigner, hVer⟩⟩
   | guardianRecovery prevEpoch newM approvals initiatedAt completedAt vetoed =>
       unfold validRootTransition at h
       dsimp only at h
       simp only [Bool.and_eq_true] at h
       obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hNewComm⟩, hEp⟩, hPrevH⟩, _⟩, hCool⟩, hDelay⟩, hThrPos⟩, hLen⟩, hMixed⟩, hSig⟩ := h
-      unfold hasMixedGuardianClasses at hMixed
-      obtain ⟨hHumAny, hDevAny⟩ := (Bool.and_eq_true _ _).mp hMixed
-      obtain ⟨dH, hdHMem, hHumInner⟩ := any_eq_true_iff.mp hHumAny
-      obtain ⟨gH, hgHMem, hgHCond⟩ := any_eq_true_iff.mp hHumInner
-      obtain ⟨hgHDid, hgHCls⟩ := (Bool.and_eq_true _ _).mp hgHCond
-      have hgHClass : gH.gclass = .Human := by cases hc : gH.gclass <;> simp [hc, isHumanClass] at hgHCls; rfl
-      obtain ⟨dD, hdDMem, hDevInner⟩ := any_eq_true_iff.mp hDevAny
-      obtain ⟨gD, hgDMem, hgDCond⟩ := any_eq_true_iff.mp hDevInner
-      obtain ⟨hgDDid, hgDCls⟩ := (Bool.and_eq_true _ _).mp hgDCond
-      have hgDClass : gD.gclass = .Device := by cases hc : gD.gclass <;> simp [hc, isDeviceClass] at hgDCls; rfl
+      obtain ⟨hHumAny, hDevAny⟩ := bool_and_eq_true hMixed
       refine ⟨bne_eq_true_iff.mp hNewComm, hSig, eq_of_beq hEp, opt_hash_match_eq hPrevH,
-        .inr ⟨approvals, initiatedAt, completedAt, ?_, of_decide_eq_true hDelay,
-          of_decide_eq_true hThrPos,
+        .inr ⟨approvals, initiatedAt, completedAt,
+          fun v hv => by rw [hv] at hCool; exact of_decide_eq_true hCool,
+          of_decide_eq_true hDelay, of_decide_eq_true hThrPos,
           qualifiedRecoveryGuardianDids oracle prev newM approvals,
           of_decide_eq_true hLen, nodup_dedupDids _,
-          ⟨gH, hgHMem, eq_of_beq hgHDid ▸ hdHMem, hgHClass⟩,
-          ⟨gD, hgDMem, eq_of_beq hgDDid ▸ hdDMem, hgDClass⟩,
+          mem_guardian_of_any (fun c hc => by cases c <;> cases hc; rfl) hHumAny,
+          mem_guardian_of_any (fun c hc => by cases c <;> cases hc; rfl) hDevAny,
           fun d hd => ?_⟩⟩
-      · intro v hv
-        rw [hv] at hCool
-        exact of_decide_eq_true hCool
-      · obtain ⟨a, haMem, haG, haQual⟩ := mem_qualifiedRecoveryGuardianDids.mp hd
-        unfold isQualifiedGuardianApproval at haQual
-        simp only [Bool.and_eq_true] at haQual
-        obtain ⟨⟨⟨haSig, haEp⟩, haHash⟩, _⟩ := haQual
-        exact ⟨a, haMem, haG, eq_of_beq haEp, eq_of_beq haHash, haSig⟩
+      obtain ⟨a, haMem, haG, haQual⟩ := mem_qualifiedRecoveryGuardianDids.mp hd
+      unfold isQualifiedGuardianApproval at haQual
+      let ⟨h, _⟩ := bool_and_eq_true haQual
+      let ⟨h, haHash⟩ := bool_and_eq_true h
+      let ⟨haSig, haEp⟩ := bool_and_eq_true h
+      exact ⟨a, haMem, haG, eq_of_beq haEp, eq_of_beq haHash, haSig⟩
 
 end DaemonSpec

@@ -44,18 +44,15 @@ theorem revocation_irreversible
     (hReach : StepStar oracle st st') :
     ∃ r, admit oracle st' req = Decision.Deny r := by
   rcases hRev with ⟨cid, hCidMem, d, hdMem, hdCid⟩ | ⟨issuer, hIssMem, hIssRef⟩
-  · have hHasCid : chainHasRevokedCid st' req.chain = true :=
-      any_eq_true_iff.mpr ⟨d, hdMem,
-        contains_eq_true_iff.mpr (hdCid.symm ▸ stepStar_revokedCids_mono hReach cid hCidMem)⟩
-    obtain ⟨r, hr⟩ := validateChain_isSome_of_revokedCid
-      (oracle := oracle) (invoker := req.invoker) (requiredScope := req.requiredScope) (now := req.now) hHasCid
+  · obtain ⟨r, hr⟩ := validateChain_isSome_of_revokedCid
+      (oracle := oracle) (invoker := req.invoker) (requiredScope := req.requiredScope) (now := req.now)
+      (any_eq_true_iff.mpr ⟨d, hdMem, contains_eq_true_iff.mpr (hdCid.symm ▸ stepStar_revokedCids_mono hReach cid hCidMem)⟩)
     exact ⟨r, by unfold admit; rw [hr]⟩
   · have hIssMem' := stepStar_revokedDids_mono hReach issuer hIssMem
-    have hHasIss : chainHasRevokedIssuer st' req.chain req.invoker = true := by
-      unfold chainHasRevokedIssuer
-      rcases hIssRef with hInv | ⟨d, hdMem, hdIss⟩
-      · exact Bool.or_eq_true _ _ |>.mpr (.inl (contains_eq_true_iff.mpr (hInv.symm ▸ hIssMem')))
-      · exact Bool.or_eq_true _ _ |>.mpr (.inr (any_eq_true_iff.mpr ⟨d, hdMem, contains_eq_true_iff.mpr (hdIss.symm ▸ hIssMem')⟩))
+    have hHasIss : chainHasRevokedIssuer st' req.chain req.invoker = true :=
+      (Bool.or_eq_true _ _).mpr <| hIssRef.elim
+        (fun hInv => .inl (contains_eq_true_iff.mpr (hInv.symm ▸ hIssMem')))
+        (fun ⟨d, hdMem, hdIss⟩ => .inr (any_eq_true_iff.mpr ⟨d, hdMem, contains_eq_true_iff.mpr (hdIss.symm ▸ hIssMem')⟩))
     obtain ⟨r, hr⟩ := validateChain_isSome_of_revokedIssuer
       (oracle := oracle) (invoker := req.invoker) (requiredScope := req.requiredScope) (now := req.now) hHasIss
     exact ⟨r, by unfold admit; rw [hr]⟩
@@ -111,10 +108,9 @@ theorem equivocation_detectable
       d ∈ (ingestEpochFn oracle st h2).1.equivocators := by
   obtain ⟨ev, hDet, hActor, hSeq, hR2, hR1Ne⟩ :=
     detectEquivocation_some_of_conflict hMem hSig hA1 hA2 hS1 hS2 hNe
-  refine ⟨ev, ?_, hActor, hSeq, hR2, hR1Ne, ?_⟩
-  · unfold ingestEpochFn; rw [hDet]
-  · unfold ingestEpochFn; rw [hDet]
-    exact (mem_insertUnique h2.author st.equivocators d).mpr (.inl hA2.symm)
+  exact ⟨ev, by unfold ingestEpochFn; rw [hDet], hActor, hSeq, hR2, hR1Ne, by
+    unfold ingestEpochFn; rw [hDet]
+    exact (mem_insertUnique h2.author st.equivocators d).mpr (.inl hA2.symm)⟩
 
 /-- Theorem 5: Non-vacuous Byzantine quorum isolation under the symbolic Dolev-Yao adversary model. -/
 theorem byzantine_quorum_isolation
@@ -139,7 +135,7 @@ theorem byzantine_quorum_isolation
     quorum_co_presence_required oracle st req hTier hPermit
   have hSubByz : ∀ w ∈ ws, w ∈ st.trustedWitnesses.filter (fun w => decide (model.B w)) := fun w hw => by
     obtain ⟨hTrust, _, _, r, hrMem, hrWit, hSubj, _, hSig, hRange, hFresh⟩ := hWsAll w hw
-    have ⟨hSigner, hVer⟩ := Bool.and_eq_true _ _ |>.mp hSig
+    have ⟨hSigner, hVer⟩ := bool_and_eq_true hSig
     have hSignerEq : r.sig.signer = r.witness := eq_of_beq hSigner
     have hByzW : model.B w :=
       match canSynthesizeWitnesses_mem hSynth hrMem with
@@ -168,12 +164,13 @@ theorem causal_anchoring_required
       witnessSigValid oracle w = true := by
   unfold validEpochCheckpoint at hValid
   have hSeqNe : (e.seq == 0) = false := by
-    cases h : (e.seq == 0)
-    · rfl
-    · exact absurd (eq_of_beq h) (Nat.ne_of_gt hSeq)
-  simp only [hSeqNe, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at hValid
-  obtain ⟨⟨⟨_, _⟩, _⟩, ⟨hParentsNe, hParentsKnown⟩, hWitNe⟩ := hValid
-  refine ⟨List.isEmpty_eq_false_iff.mp hParentsNe, all_eq_true_iff.mp hParentsKnown, ?_⟩
+    cases h : (e.seq == 0) with | false => rfl | true => exact absurd (eq_of_beq h) (Nat.ne_of_gt hSeq)
+  rw [hSeqNe, ite_false_eq (fun h => nomatch h)] at hValid
+  let ⟨_, hRest⟩ := bool_and_eq_true hValid
+  let ⟨hP, hWitNe⟩ := bool_and_eq_true hRest
+  let ⟨hParentsNe, hParentsKnown⟩ := bool_and_eq_true hP
+  refine ⟨(fun hEmp => by rw [hEmp] at hParentsNe; cases hParentsNe),
+    all_eq_true_iff.mp hParentsKnown, ?_⟩
   cases hQ : qualifiedWitnessDids oracle st e.author e.rootHash e.timestamp e.witnessCountersigs with
   | nil => rw [hQ] at hWitNe; cases hWitNe
   | cons d _ =>
@@ -269,32 +266,22 @@ theorem user_presence_attested
         presenceFresh st a = true →
         (a.authenticator, presencePayloadHash a) ∉ model.honestLog) →
       admit oracle st req ≠ Decision.Permit) := by
-  have hPart1 : admit oracle st req = Decision.Permit →
-      ∃ a : UserPresenceAttestation,
-        req.presence = some a ∧
-        a.authenticator ∈ st.trustedAuthenticators ∧
-        a.authenticator ∉ st.revokedDids ∧
-        a.authenticator ∉ st.equivocators ∧
-        a.subject = req.invoker ∧
-        a.challengeHash = req.intentChallengeHash ∧
-        a.userVerified = true ∧
-        presenceSigValid oracle a = true ∧
-        presenceFresh st a = true := fun hPermit => by
-    obtain ⟨_, _, _, _, _, hPres, _, _⟩ := admit_high_permit_elim hTier hPermit
-    exact validatePresence_none_elim hPres
+  have hPart1 (hPermit : admit oracle st req = .Permit) :=
+    let ⟨_, _, _, _, _, hPres, _, _⟩ := admit_high_permit_elim hTier hPermit
+    validatePresence_none_elim hPres
   refine ⟨hPart1, fun model hUnforge hSynth hNoByz hNoHonest hPermit => ?_⟩
   obtain ⟨a, hPresEq, hTrust, _, _, hSubj, hChal, hUv, hSig, hFresh⟩ := hPart1 hPermit
-  have ⟨hSigner, hVer⟩ := (Bool.and_eq_true _ _).mp hSig
-  have hSignerEq : a.sig.signer = a.authenticator := eq_of_beq hSigner
-  have hNotB : ¬ model.B a.authenticator := hNoByz a.authenticator hTrust
+  have ⟨hSigner, hVer⟩ := bool_and_eq_true hSig
+  have hSignerEq := eq_of_beq hSigner
+  have hNotB := hNoByz a.authenticator hTrust
   rw [hPresEq] at hSynth
-  match hSynth with
-  | .some _ hCan =>
-      match hCan with
-      | .byzantineSign _ _ hB _ => exact absurd (hSignerEq ▸ hB) hNotB
-      | .replayHonest _ _ _ _ =>
-          exact absurd (hUnforge a.authenticator (presencePayloadHash a) a.sig hNotB hVer hSignerEq)
-            (hNoHonest a hPresEq hTrust hSubj hChal hUv hFresh)
+  cases hSynth with
+  | some _ hCan =>
+      cases hCan with
+      | byzantineSign hB _ => exact hNotB (hSignerEq ▸ hB)
+      | replayHonest _ _ =>
+          exact hNoHonest a hPresEq hTrust hSubj hChal hUv hFresh
+            (hUnforge a.authenticator (presencePayloadHash a) a.sig hNotB hVer hSignerEq)
 
 /-- Theorem 10: Owner-root rotation and recovery soundness.
 (a) Any permitted `Tier.High` intent has `req.intentRootEpoch = st.activeRootEpoch`,
@@ -357,25 +344,23 @@ theorem root_rotation_soundness
         ev.epoch = epoch ∧
         ev.manifestHash2 = m2.manifestHash ∧
         ev.manifestHash1 ≠ m2.manifestHash) := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro hTier hPermit
-    obtain ⟨_, _, _, _, _, _, hRoot, _⟩ := admit_high_permit_elim hTier hPermit
-    exact validateRootState_high_none_elim hTier hRoot
-  · intro g active hChain
-    cases hChain with
-    | genesis hGen =>
-        obtain ⟨hEp, hComm, hSig⟩ := validGenesisManifest_elim hGen
-        exact ⟨hEp, hComm, hComm, hSig, .inl rfl⟩
-    | step prev lastVetoEpoch tr hPrev hTr =>
-        obtain ⟨hGenEp, hGenComm⟩ := validRootChain_genesis_props hPrev
-        obtain ⟨hNewComm, hNewSig, hNextEp, hPrevHash, hMode⟩ := validRootTransition_elim hTr
-        exact ⟨hGenEp, hGenComm, hNewComm, hNewSig,
-          .inr ⟨prev, lastVetoEpoch, hPrev, hNextEp, hPrevHash, hMode⟩⟩
-  · intro m1 m2 epoch hMem hSig hE1 hE2 hNe
-    obtain ⟨ev, hDet, hEp, hM2, hM1Ne⟩ :=
-      detectRootEquivocation_some_of_conflict hMem hSig hE1 hE2 hNe
-    refine ⟨ev, ?_, ?_, hEp, hM2, hM1Ne⟩
-    · unfold ingestRootManifest; rw [hDet]
-    · unfold ingestRootManifest; rw [hDet]
+  refine ⟨fun hTier hPermit =>
+      let ⟨_, _, _, _, _, _, hRoot, _⟩ := admit_high_permit_elim hTier hPermit
+      validateRootState_high_none_elim hTier hRoot,
+    fun g active hChain => by
+      cases hChain with
+      | genesis hGen =>
+          obtain ⟨hEp, hComm, hSig⟩ := validGenesisManifest_elim hGen
+          exact ⟨hEp, hComm, hComm, hSig, .inl rfl⟩
+      | step prev lastVetoEpoch tr hPrev hTr =>
+          obtain ⟨hGenEp, hGenComm⟩ := validRootChain_genesis_props hPrev
+          obtain ⟨hNewComm, hNewSig, hNextEp, hPrevHash, hMode⟩ := validRootTransition_elim hTr
+          exact ⟨hGenEp, hGenComm, hNewComm, hNewSig,
+            .inr ⟨prev, lastVetoEpoch, hPrev, hNextEp, hPrevHash, hMode⟩⟩,
+    fun m1 m2 epoch hMem hSig hE1 hE2 hNe => by
+      obtain ⟨ev, hDet, hEp, hM2, hM1Ne⟩ :=
+        detectRootEquivocation_some_of_conflict hMem hSig hE1 hE2 hNe
+      exact ⟨ev, by unfold ingestRootManifest; rw [hDet], by unfold ingestRootManifest; rw [hDet],
+        hEp, hM2, hM1Ne⟩⟩
 
 end DaemonSpec

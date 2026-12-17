@@ -339,6 +339,17 @@ impl KeyRotationLedger {
         self.root_did
     }
 
+    /// Update the active trusted `root_did` after an owner-root epoch transition.
+    pub fn set_root_did(&mut self, root_did: Option<Did>) {
+        self.root_did = root_did;
+    }
+
+    /// Drop rotation sequence entries for devices omitted from a rotated `RootTrustManifest`.
+    pub fn retain_dids(&mut self, keep: &std::collections::BTreeSet<Did>) {
+        self.rotation_seq.retain(|did, _| keep.contains(did));
+        self.observed.retain(|(did, _), _| keep.contains(did));
+    }
+
     /// Return the latest accepted rotation sequence number for `did` (`0` before any rotation).
     #[must_use]
     pub fn current_seq(&self, did: Did) -> u64 {

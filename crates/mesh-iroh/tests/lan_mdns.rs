@@ -27,7 +27,7 @@ use n0_future::StreamExt;
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
     Did, EpochHeader, NodeState, ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation,
-    Tier, UserPresenceBody, blake3_cid, epoch_payload_hash,
+    Tier, UserPresenceBody, blake3_cid, compute_successor_commitment, epoch_payload_hash,
 };
 use tokio::time::timeout;
 
@@ -86,8 +86,10 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
 
     let topic_tag = b"did:daemon-mesh:lan-root:1";
     let gossip_key =
-        RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, topic_tag, b"lan-mdns-v004");
-    let mut manifest = RootTrustManifest::new(&kp_root, topic_tag.to_vec(), gossip_key);
+        RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, topic_tag, b"lan-mdns-v005");
+    let kp_root_succ = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 78));
+    let succ_comm = compute_successor_commitment(&kp_root_succ.public_key_bytes());
+    let mut manifest = RootTrustManifest::new(&kp_root, topic_tag.to_vec(), gossip_key, succ_comm);
     manifest
         .enroll(
             &kp_root,
@@ -201,13 +203,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         .collect_witnesses(PRESENTER_DID, epoch_cid, NOW_TS - 2)
         .expect("collect witnesses");
 
-    let meta_cold = InvokeMeta {
-        request_id: 101,
-        target_resource_id: 1,
-        tier: Tier::High,
-        policy_forbid_flag: false,
-        required_scope: None,
-    };
+    let meta_cold = InvokeMeta::new(101, 1, Tier::High);
     let cold_challenge = compute_intent_challenge_cid(
         meta_cold.request_id,
         meta_cold.target_resource_id,
@@ -238,13 +234,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     let warm_artifacts =
         build_warm_cache_artifacts(&bundle_cold, &registry).expect("warm artifacts");
 
-    let meta_warm = InvokeMeta {
-        request_id: 102,
-        target_resource_id: 1,
-        tier: Tier::High,
-        policy_forbid_flag: false,
-        required_scope: None,
-    };
+    let meta_warm = InvokeMeta::new(102, 1, Tier::High);
     let warm_challenge = compute_intent_challenge_cid(
         meta_warm.request_id,
         meta_warm.target_resource_id,

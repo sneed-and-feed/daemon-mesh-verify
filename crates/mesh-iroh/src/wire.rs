@@ -42,6 +42,8 @@ pub const TAG_HYDRATE_BLOBS: u8 = 0x05;
 const FLAG_TIER_MASK: u8 = 0b0000_0011;
 const FLAG_POLICY_FORBID: u8 = 0b0000_1000;
 const FLAG_EXPLICIT_SCOPE: u8 = 0b0001_0000;
+const FLAG_MANIFEST_EPOCH: u8 = 0b0010_0000;
+const FLAG_INTENT_ROOT_EPOCH: u8 = 0b0100_0000;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,9 +108,27 @@ pub struct InvokeMeta {
     pub policy_forbid_flag: bool,
     /// Optional explicit required scope. When `None`, defaults to the leaf delegation's scope.
     pub required_scope: Option<Scope>,
+    /// Optional explicit owner-root manifest epoch presented by the caller (0 extra bytes when `None`).
+    pub manifest_epoch: Option<u64>,
+    /// Optional explicit owner-root epoch binding the capability chain (0 extra bytes when `None`).
+    pub intent_root_epoch: Option<u64>,
 }
 
 impl InvokeMeta {
+    /// Construct a default `InvokeMeta` with optional fields unset (3-byte compact wire prefix).
+    #[must_use]
+    pub const fn new(request_id: u64, target_resource_id: u64, tier: Tier) -> Self {
+        Self {
+            request_id,
+            target_resource_id,
+            tier,
+            policy_forbid_flag: false,
+            required_scope: None,
+            manifest_epoch: None,
+            intent_root_epoch: None,
+        }
+    }
+
     /// Encode metadata into a compact deterministic byte prefix (3 B for typical small IDs).
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireFrameError> {
         let tier_bits: u8 = match self.tier {
@@ -123,6 +143,12 @@ impl InvokeMeta {
         if self.required_scope.is_some() {
             flags |= FLAG_EXPLICIT_SCOPE;
         }
+        if self.manifest_epoch.is_some() {
+            flags |= FLAG_MANIFEST_EPOCH;
+        }
+        if self.intent_root_epoch.is_some() {
+            flags |= FLAG_INTENT_ROOT_EPOCH;
+        }
         out.push(flags);
         encode_u64_leb128(self.request_id, out);
         encode_u64_leb128(self.target_resource_id, out);
@@ -133,6 +159,12 @@ impl InvokeMeta {
             })?;
             out.extend_from_slice(&len_u16.to_be_bytes());
             out.extend_from_slice(&scope_cbor);
+        }
+        if let Some(manifest_epoch) = self.manifest_epoch {
+            encode_u64_leb128(manifest_epoch, out);
+        }
+        if let Some(intent_root_epoch) = self.intent_root_epoch {
+            encode_u64_leb128(intent_root_epoch, out);
         }
         Ok(())
     }
@@ -155,13 +187,20 @@ impl InvokeMeta {
                 )));
             }
         };
-        if (flags & !(FLAG_TIER_MASK | FLAG_POLICY_FORBID | FLAG_EXPLICIT_SCOPE)) != 0 {
+        let allowed_flags = FLAG_TIER_MASK
+            | FLAG_POLICY_FORBID
+            | FLAG_EXPLICIT_SCOPE
+            | FLAG_MANIFEST_EPOCH
+            | FLAG_INTENT_ROOT_EPOCH;
+        if (flags & !allowed_flags) != 0 {
             return Err(WireFrameError::MalformedMeta(format!(
                 "reserved flag bits set: 0x{flags:02x}"
             )));
         }
         let policy_forbid_flag = (flags & FLAG_POLICY_FORBID) != 0;
         let has_scope = (flags & FLAG_EXPLICIT_SCOPE) != 0;
+        let has_manifest_epoch = (flags & FLAG_MANIFEST_EPOCH) != 0;
+        let has_intent_root_epoch = (flags & FLAG_INTENT_ROOT_EPOCH) != 0;
 
         let mut cursor = &bytes[1..];
         let request_id = decode_u64_leb128(&mut cursor)?;
@@ -185,6 +224,16 @@ impl InvokeMeta {
         } else {
             None
         };
+        let manifest_epoch = if has_manifest_epoch {
+            Some(decode_u64_leb128(&mut cursor)?)
+        } else {
+            None
+        };
+        let intent_root_epoch = if has_intent_root_epoch {
+            Some(decode_u64_leb128(&mut cursor)?)
+        } else {
+            None
+        };
 
         Ok((
             Self {
@@ -193,6 +242,8 @@ impl InvokeMeta {
                 tier,
                 policy_forbid_flag,
                 required_scope,
+                manifest_epoch,
+                intent_root_epoch,
             },
             cursor,
         ))

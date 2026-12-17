@@ -1,23 +1,36 @@
 //! Explicit owner-root enrollment ceremony and `RootTrustManifest` verification.
 //!
 //! Eliminates unspoken static trust by requiring every `DaemonNode` to bootstrap its
-//! `KeyRegistry`, `trusted_witnesses`, `trusted_authenticators`, and symmetric
-//! `mesh_gossip_key` from a cryptographically verified `RootTrustManifest` whose
-//! `EnrollmentRecord`s are individually signed by `root_did`'s Ed25519 key over
-//! domain-separated DAG-CBOR (`DOMAIN_ENROLLMENT = b"daemon-mesh/enrollment/v1"`).
+//! `KeyRegistry`, `trusted_witnesses`, `trusted_authenticators`, owner-root epoch state,
+//! enrolled recovery guardians, and symmetric `mesh_gossip_key` from a cryptographically
+//! verified `RootTrustManifest`.
+//!
+//! Every genesis (`root_epoch == 0`) and rotated (`root_epoch > 0`) `RootTrustManifest`
+//! carries a **mandatory non-zero BLAKE3 `successor_commitment`**
+//! (`sim_core::compute_successor_commitment`), explicit re-signed `EnrollmentRecord`s,
+//! signed `GuardianEnrollment`s (`Human` | `Device`), strictly checkpoint-epoch-measured
+//! recovery parameters (`recovery_delay_epochs`, `veto_cooldown_epochs`), and a root
+//! Ed25519 signature over domain-separated canonical DAG-CBOR.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    CryptoError, DaemonKeypair, Did, KeyRegistry, Timestamp, WireError, blake3_cid, from_dag_cbor,
-    to_dag_cbor, verify_ed25519,
+    Cid, CryptoError, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DaemonKeypair,
+    Did, GuardianClass, GuardianEntry, KeyRegistry, RootManifest, Sig, Timestamp, WireError,
+    blake3_cid, from_dag_cbor, root_manifest_payload_hash, to_dag_cbor, verify_ed25519,
 };
 use thiserror::Error;
 
 /// Canonical domain separation prefix for owner-root device enrollment records.
 pub const DOMAIN_ENROLLMENT: &[u8] = b"daemon-mesh/enrollment/v1";
+
+/// Canonical domain separation prefix for owner-root guardian enrollment records.
+pub const DOMAIN_GUARDIAN_ENROLLMENT: &[u8] = b"daemon-mesh/guardian-enrollment/v1";
+
+/// Canonical domain separation prefix for signing `RootTrustManifest` bodies.
+pub const DOMAIN_ROOT_TRUST_MANIFEST: &[u8] = b"daemon-mesh/root-trust-manifest/v1";
 
 /// Domain separation context for deriving a mesh's symmetric 32-byte gossip key.
 pub const DOMAIN_MESH_GOSSIP_KEY: &str = "daemon-mesh/gossip-key/v1";
@@ -78,14 +91,29 @@ pub enum EnrollmentError {
     EmptyRoles { did: Did },
     #[error("duplicate enrollment record for DID {did}")]
     DuplicateEnrollment { did: Did },
+    #[error("duplicate guardian enrollment record for DID {did}")]
+    DuplicateGuardian { did: Did },
     #[error("enrollment record for DID {did} references root_did {found}, expected {expected}")]
     RootDidMismatch { did: Did, expected: Did, found: Did },
     #[error("enrollment record for root DID {root_did} conflicts with manifest root_pubkey")]
     RootKeyConflict { root_did: Did },
+    #[error("guardian enrollment for DID {did} conflicts with enrolled device public key")]
+    GuardianKeyConflict { did: Did },
     #[error("root_did_bytes topic tag must not be empty")]
     EmptyRootTopicTag,
     #[error("mesh_gossip_key must not be all-zero")]
     ZeroGossipKey,
+    #[error("owner-root manifest requires a mandatory non-zero BLAKE3 successor_commitment")]
+    EmptySuccessorCommitment,
+    #[error("genesis manifest (root_epoch == 0) must not carry prev_manifest_cid")]
+    GenesisHasPrevManifest,
+    #[error("rotated manifest (root_epoch {epoch} > 0) must carry prev_manifest_cid")]
+    MissingPrevManifestCid { epoch: u64 },
+    #[error("invalid guardian_threshold {threshold} for {guardian_count} enrolled guardians")]
+    InvalidGuardianThreshold {
+        threshold: u64,
+        guardian_count: usize,
+    },
 }
 
 /// Unsigned canonical CBOR signing body for `EnrollmentRecord`.
@@ -126,9 +154,7 @@ impl EnrollmentRecord {
         }
     }
 
-    fn signing_material(
-        body: &EnrollmentBody,
-    ) -> Result<(sim_core::Cid, Vec<u8>), EnrollmentError> {
+    fn signing_material(body: &EnrollmentBody) -> Result<(Cid, Vec<u8>), EnrollmentError> {
         let body_cbor = to_dag_cbor(body)?;
         let cid = blake3_cid(DOMAIN_ENROLLMENT, &body_cbor);
         Ok((cid, body_cbor))
@@ -208,38 +234,275 @@ impl EnrollmentRecord {
     }
 }
 
-/// Unverified wire/storage owner-root trust manifest exchanged during device onboarding.
+/// Unsigned canonical CBOR signing body for `GuardianEnrollment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GuardianEnrollmentBody {
+    did: Did,
+    #[serde(with = "serde_bytes_32")]
+    pubkey: [u8; 32],
+    gclass: GuardianClass,
+    enrolled_at: Timestamp,
+    root_did: Did,
+}
+
+/// Owner-root signed recovery guardian enrollment binding a guardian DID, Ed25519 public key,
+/// and `GuardianClass` (`Human` | `Device`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardianEnrollment {
+    pub did: Did,
+    #[serde(with = "serde_bytes_32")]
+    pub pubkey: [u8; 32],
+    pub gclass: GuardianClass,
+    pub enrolled_at: Timestamp,
+    pub root_did: Did,
+    #[serde(with = "serde_bytes_64")]
+    pub sig_by_root: [u8; 64],
+}
+
+impl GuardianEnrollment {
+    fn canonical_body(&self) -> GuardianEnrollmentBody {
+        GuardianEnrollmentBody {
+            did: self.did,
+            pubkey: self.pubkey,
+            gclass: self.gclass,
+            enrolled_at: self.enrolled_at,
+            root_did: self.root_did,
+        }
+    }
+
+    fn signing_material(body: &GuardianEnrollmentBody) -> Result<(Cid, Vec<u8>), EnrollmentError> {
+        let body_cbor = to_dag_cbor(body)?;
+        let cid = blake3_cid(DOMAIN_GUARDIAN_ENROLLMENT, &body_cbor);
+        Ok((cid, body_cbor))
+    }
+
+    /// Sign a new `GuardianEnrollment` under `root_keypair`.
+    pub fn sign(
+        root_keypair: &DaemonKeypair,
+        did: Did,
+        pubkey: [u8; 32],
+        gclass: GuardianClass,
+        enrolled_at: Timestamp,
+    ) -> Result<Self, EnrollmentError> {
+        let _ =
+            VerifyingKey::from_bytes(&pubkey).map_err(|e| EnrollmentError::InvalidPublicKey {
+                did,
+                reason: e.to_string(),
+            })?;
+        let root_did = root_keypair.did();
+        let body = GuardianEnrollmentBody {
+            did,
+            pubkey,
+            gclass,
+            enrolled_at,
+            root_did,
+        };
+        let (cid, body_cbor) = Self::signing_material(&body)?;
+        let sig_by_root = root_keypair.sign_bytes(DOMAIN_GUARDIAN_ENROLLMENT, &cid, &body_cbor);
+        Ok(Self {
+            did,
+            pubkey,
+            gclass,
+            enrolled_at,
+            root_did,
+            sig_by_root,
+        })
+    }
+
+    /// Verify `pubkey`, `root_did`, and `sig_by_root` under `root_verifying_key`.
+    pub fn verify(
+        &self,
+        expected_root_did: Did,
+        root_verifying_key: &VerifyingKey,
+    ) -> Result<VerifyingKey, EnrollmentError> {
+        if self.root_did != expected_root_did {
+            return Err(EnrollmentError::RootDidMismatch {
+                did: self.did,
+                expected: expected_root_did,
+                found: self.root_did,
+            });
+        }
+        let guardian_vk = VerifyingKey::from_bytes(&self.pubkey).map_err(|e| {
+            EnrollmentError::InvalidPublicKey {
+                did: self.did,
+                reason: e.to_string(),
+            }
+        })?;
+        let body = self.canonical_body();
+        let (cid, body_cbor) = Self::signing_material(&body)?;
+        verify_ed25519(
+            root_verifying_key,
+            expected_root_did,
+            DOMAIN_GUARDIAN_ENROLLMENT,
+            &cid,
+            &body_cbor,
+            &self.sig_by_root,
+        )?;
+        Ok(guardian_vk)
+    }
+
+    /// Project into `sim_core::GuardianEntry`.
+    #[must_use]
+    pub const fn to_entry(&self) -> GuardianEntry {
+        GuardianEntry {
+            did: self.did,
+            gclass: self.gclass,
+        }
+    }
+}
+
+/// Unsigned canonical CBOR body hashed and signed by `RootTrustManifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RootTrustManifestBody {
+    root_epoch: u64,
+    root_did: Did,
+    #[serde(with = "serde_bytes_32")]
+    root_pubkey: [u8; 32],
+    root_did_bytes: Vec<u8>,
+    prev_manifest_cid: Option<Cid>,
+    successor_commitment: Cid,
+    #[serde(with = "serde_bytes_32")]
+    mesh_gossip_key: [u8; 32],
+    enrollments: Vec<EnrollmentRecord>,
+    guardians: Vec<GuardianEnrollment>,
+    guardian_threshold: u64,
+    recovery_delay_epochs: u64,
+    veto_cooldown_epochs: u64,
+}
+
+/// Unverified wire/storage owner-root trust manifest exchanged during onboarding and rotation.
 ///
-/// Call [`RootTrustManifest::verify`] to validate every enrollment signature under
-/// `root_did`'s Ed25519 public key and obtain a [`VerifiedTrustManifest`] suitable for
-/// bootstrapping a `DaemonNode`.
+/// Call [`RootTrustManifest::verify`] to validate mandatory non-zero `successor_commitment`,
+/// `mesh_gossip_key`, every `EnrollmentRecord`, every `GuardianEnrollment`, and the manifest's
+/// Ed25519 `sig_by_root` to obtain a [`VerifiedTrustManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootTrustManifest {
+    pub root_epoch: u64,
     pub root_did: Did,
     #[serde(with = "serde_bytes_32")]
     pub root_pubkey: [u8; 32],
     pub root_did_bytes: Vec<u8>,
+    pub prev_manifest_cid: Option<Cid>,
+    /// Mandatory non-zero BLAKE3 commitment to the next pre-committed successor public key
+    /// (`sim_core::compute_successor_commitment`).
+    pub successor_commitment: Cid,
     #[serde(with = "serde_bytes_32")]
     pub mesh_gossip_key: [u8; 32],
     pub enrollments: Vec<EnrollmentRecord>,
+    pub guardians: Vec<GuardianEnrollment>,
+    pub guardian_threshold: u64,
+    /// Strictly checkpoint-epoch-measured recovery challenge window (default 72 hourly epochs).
+    pub recovery_delay_epochs: u64,
+    /// Strictly checkpoint-epoch-measured post-veto cooldown window (default 24 hourly epochs).
+    pub veto_cooldown_epochs: u64,
+    #[serde(with = "serde_bytes_64")]
+    pub sig_by_root: [u8; 64],
 }
 
 impl RootTrustManifest {
-    /// Create an empty `RootTrustManifest` anchored at `root_keypair`.
+    fn canonical_body(&self) -> RootTrustManifestBody {
+        RootTrustManifestBody {
+            root_epoch: self.root_epoch,
+            root_did: self.root_did,
+            root_pubkey: self.root_pubkey,
+            root_did_bytes: self.root_did_bytes.clone(),
+            prev_manifest_cid: self.prev_manifest_cid,
+            successor_commitment: self.successor_commitment,
+            mesh_gossip_key: self.mesh_gossip_key,
+            enrollments: self.enrollments.clone(),
+            guardians: self.guardians.clone(),
+            guardian_threshold: self.guardian_threshold,
+            recovery_delay_epochs: self.recovery_delay_epochs,
+            veto_cooldown_epochs: self.veto_cooldown_epochs,
+        }
+    }
+
+    /// Compute the deterministic BLAKE3 CID and canonical DAG-CBOR bytes of this manifest body.
+    pub fn manifest_cid_and_body(&self) -> Result<(Cid, Vec<u8>), EnrollmentError> {
+        let body_cbor = to_dag_cbor(&self.canonical_body())?;
+        let cid = blake3_cid(DOMAIN_ROOT_TRUST_MANIFEST, &body_cbor);
+        Ok((cid, body_cbor))
+    }
+
+    /// Compute the deterministic BLAKE3 `Cid` of this manifest body.
+    pub fn manifest_cid(&self) -> Result<Cid, EnrollmentError> {
+        Ok(self.manifest_cid_and_body()?.0)
+    }
+
+    /// Sign (or re-sign) this manifest body with `root_keypair`.
+    pub fn sign(&mut self, root_keypair: &DaemonKeypair) -> Result<Cid, EnrollmentError> {
+        let (cid, body_cbor) = self.manifest_cid_and_body()?;
+        self.sig_by_root = root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor);
+        Ok(cid)
+    }
+
+    /// Create a genesis (`root_epoch == 0`) `RootTrustManifest` anchored at `root_keypair`
+    /// with mandatory pre-committed `successor_commitment`, default `72`-epoch recovery delay,
+    /// and default `24`-epoch veto cooldown.
     #[must_use]
     pub fn new(
         root_keypair: &DaemonKeypair,
         root_did_bytes: Vec<u8>,
         mesh_gossip_key: [u8; 32],
+        successor_commitment: Cid,
     ) -> Self {
-        Self {
+        let mut manifest = Self {
+            root_epoch: 0,
             root_did: root_keypair.did(),
             root_pubkey: root_keypair.public_key_bytes(),
             root_did_bytes,
+            prev_manifest_cid: None,
+            successor_commitment,
             mesh_gossip_key,
             enrollments: Vec::new(),
+            guardians: Vec::new(),
+            guardian_threshold: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            sig_by_root: [0u8; 64],
+        };
+        if let Ok((cid, body_cbor)) = manifest.manifest_cid_and_body() {
+            manifest.sig_by_root =
+                root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor);
         }
+        manifest
+    }
+
+    /// Create a rotated (`root_epoch > 0`) `RootTrustManifest` chained from `prev_manifest_cid`
+    /// with a fresh mandatory non-zero `successor_commitment` and rotated `mesh_gossip_key`.
+    #[must_use]
+    pub fn new_for_epoch(
+        root_keypair: &DaemonKeypair,
+        root_epoch: u64,
+        prev_manifest_cid: Cid,
+        root_did_bytes: Vec<u8>,
+        mesh_gossip_key: [u8; 32],
+        successor_commitment: Cid,
+    ) -> Self {
+        let mut manifest = Self {
+            root_epoch,
+            root_did: root_keypair.did(),
+            root_pubkey: root_keypair.public_key_bytes(),
+            root_did_bytes,
+            prev_manifest_cid: Some(prev_manifest_cid),
+            successor_commitment,
+            mesh_gossip_key,
+            enrollments: Vec::new(),
+            guardians: Vec::new(),
+            guardian_threshold: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            sig_by_root: [0u8; 64],
+        };
+        if let Ok((cid, body_cbor)) = manifest.manifest_cid_and_body() {
+            manifest.sig_by_root =
+                root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor);
+        }
+        manifest
     }
 
     /// Deterministically derive a non-zero 32-byte symmetric `mesh_gossip_key` using
@@ -257,7 +520,25 @@ impl RootTrustManifest {
         blake3::derive_key(DOMAIN_MESH_GOSSIP_KEY, &material)
     }
 
-    /// Sign and append a new `EnrollmentRecord` for `(did, pubkey, roles)` under `root_keypair`.
+    /// Deterministically derive an epoch-scoped symmetric 32-byte `mesh_gossip_key` for a
+    /// rotated root epoch.
+    #[must_use]
+    pub fn derive_epoch_gossip_key(
+        root_did: Did,
+        root_epoch: u64,
+        root_did_bytes: &[u8],
+        ceremony_secret: &[u8],
+    ) -> [u8; 32] {
+        let mut material = Vec::with_capacity(16 + root_did_bytes.len() + ceremony_secret.len());
+        material.extend_from_slice(&root_did.to_le_bytes());
+        material.extend_from_slice(&root_epoch.to_le_bytes());
+        material.extend_from_slice(root_did_bytes);
+        material.extend_from_slice(ceremony_secret);
+        blake3::derive_key(DOMAIN_MESH_GOSSIP_KEY, &material)
+    }
+
+    /// Sign and append a new `EnrollmentRecord` for `(did, pubkey, roles)` under `root_keypair`,
+    /// and re-sign the manifest body.
     pub fn enroll(
         &mut self,
         root_keypair: &DaemonKeypair,
@@ -269,6 +550,85 @@ impl RootTrustManifest {
         let role_set: BTreeSet<DeviceRole> = roles.into_iter().collect();
         let record = EnrollmentRecord::sign(root_keypair, did, pubkey, role_set, enrolled_at)?;
         self.enrollments.push(record);
+        self.sign(root_keypair)?;
+        Ok(())
+    }
+
+    /// Sign and append a new `GuardianEnrollment` (`Human` | `Device`) under `root_keypair`,
+    /// and re-sign the manifest body.
+    pub fn enroll_guardian(
+        &mut self,
+        root_keypair: &DaemonKeypair,
+        did: Did,
+        pubkey: [u8; 32],
+        gclass: GuardianClass,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        let record = GuardianEnrollment::sign(root_keypair, did, pubkey, gclass, enrolled_at)?;
+        self.guardians.push(record);
+        self.sign(root_keypair)?;
+        Ok(())
+    }
+
+    /// Configure guardian threshold and checkpoint-epoch recovery timing parameters,
+    /// then re-sign the manifest body under `root_keypair`.
+    pub fn set_recovery_policy(
+        &mut self,
+        root_keypair: &DaemonKeypair,
+        guardian_threshold: u64,
+        recovery_delay_epochs: u64,
+        veto_cooldown_epochs: u64,
+    ) -> Result<(), EnrollmentError> {
+        self.guardian_threshold = guardian_threshold;
+        self.recovery_delay_epochs = recovery_delay_epochs;
+        self.veto_cooldown_epochs = veto_cooldown_epochs;
+        self.sign(root_keypair)?;
+        Ok(())
+    }
+
+    /// Explicitly carry forward selected devices from `previous` into `self` by re-signing
+    /// each kept device's `EnrollmentRecord` under `new_root_keypair`. Any device omitted from
+    /// `keep_dids` is NOT carried forward and will be immediately dropped upon activation.
+    pub fn carry_forward_devices(
+        &mut self,
+        new_root_keypair: &DaemonKeypair,
+        previous: &VerifiedTrustManifest,
+        keep_dids: &BTreeSet<Did>,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        for rec in previous.enrollments() {
+            if keep_dids.contains(&rec.did) {
+                let re_signed = EnrollmentRecord::sign(
+                    new_root_keypair,
+                    rec.did,
+                    rec.pubkey,
+                    rec.roles.clone(),
+                    enrolled_at,
+                )?;
+                self.enrollments.push(re_signed);
+            }
+        }
+        self.sign(new_root_keypair)?;
+        Ok(())
+    }
+
+    /// Carry forward enrolled guardians from `previous` by re-signing each `GuardianEnrollment`
+    /// under `new_root_keypair`.
+    pub fn carry_forward_guardians(
+        &mut self,
+        new_root_keypair: &DaemonKeypair,
+        previous: &VerifiedTrustManifest,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        for g in previous.guardians() {
+            let re_signed =
+                GuardianEnrollment::sign(new_root_keypair, g.did, g.pubkey, g.gclass, enrolled_at)?;
+            self.guardians.push(re_signed);
+        }
+        self.guardian_threshold = previous.guardian_threshold();
+        self.recovery_delay_epochs = previous.recovery_delay_epochs();
+        self.veto_cooldown_epochs = previous.veto_cooldown_epochs();
+        self.sign(new_root_keypair)?;
         Ok(())
     }
 
@@ -282,8 +642,9 @@ impl RootTrustManifest {
         from_dag_cbor(bytes)
     }
 
-    /// Cryptographically verify the root key, symmetric gossip key, and every `EnrollmentRecord`
-    /// signature under `root_did`'s Ed25519 key.
+    /// Cryptographically verify the mandatory non-zero `successor_commitment`, root key,
+    /// epoch chaining, symmetric gossip key, every `EnrollmentRecord`, every `GuardianEnrollment`,
+    /// guardian threshold bounds, and the manifest's `sig_by_root`.
     pub fn verify(&self) -> Result<VerifiedTrustManifest, EnrollmentError> {
         if self.root_did_bytes.is_empty() {
             return Err(EnrollmentError::EmptyRootTopicTag);
@@ -291,6 +652,26 @@ impl RootTrustManifest {
         if self.mesh_gossip_key == [0u8; 32] {
             return Err(EnrollmentError::ZeroGossipKey);
         }
+        if self.successor_commitment.0 == [0u8; 32] {
+            return Err(EnrollmentError::EmptySuccessorCommitment);
+        }
+        if self.root_epoch == 0 && self.prev_manifest_cid.is_some() {
+            return Err(EnrollmentError::GenesisHasPrevManifest);
+        }
+        if self.root_epoch > 0 && self.prev_manifest_cid.is_none() {
+            return Err(EnrollmentError::MissingPrevManifestCid {
+                epoch: self.root_epoch,
+            });
+        }
+        if self.guardian_threshold > (self.guardians.len() as u64)
+            || (!self.guardians.is_empty() && self.guardian_threshold == 0)
+        {
+            return Err(EnrollmentError::InvalidGuardianThreshold {
+                threshold: self.guardian_threshold,
+                guardian_count: self.guardians.len(),
+            });
+        }
+
         let root_vk = VerifyingKey::from_bytes(&self.root_pubkey).map_err(|e| {
             EnrollmentError::InvalidPublicKey {
                 did: self.root_did,
@@ -329,17 +710,55 @@ impl RootTrustManifest {
             roles_by_did.insert(record.did, record.roles.clone());
         }
 
+        let mut guardian_keys: BTreeMap<Did, VerifyingKey> = BTreeMap::new();
+        let mut guardian_classes: BTreeMap<Did, GuardianClass> = BTreeMap::new();
+        for guardian in &self.guardians {
+            if guardian_keys.contains_key(&guardian.did) {
+                return Err(EnrollmentError::DuplicateGuardian { did: guardian.did });
+            }
+            let guardian_vk = guardian.verify(self.root_did, &root_vk)?;
+            if let Some(existing_vk) = keys.get(&guardian.did)
+                && existing_vk.as_bytes() != guardian_vk.as_bytes()
+            {
+                return Err(EnrollmentError::GuardianKeyConflict { did: guardian.did });
+            }
+            guardian_keys.insert(guardian.did, guardian_vk);
+            guardian_classes.insert(guardian.did, guardian.gclass);
+        }
+
+        let (manifest_cid, body_cbor) = self.manifest_cid_and_body()?;
+        verify_ed25519(
+            &root_vk,
+            self.root_did,
+            DOMAIN_ROOT_TRUST_MANIFEST,
+            &manifest_cid,
+            &body_cbor,
+            &self.sig_by_root,
+        )?;
+
         Ok(VerifiedTrustManifest {
+            manifest_cid,
+            root_epoch: self.root_epoch,
             root_did: self.root_did,
             root_pubkey: self.root_pubkey,
             root_verifying_key: root_vk,
             root_did_bytes: self.root_did_bytes.clone(),
+            prev_manifest_cid: self.prev_manifest_cid,
+            successor_commitment: self.successor_commitment,
             mesh_gossip_key: self.mesh_gossip_key,
             keys,
             roles_by_did,
             trusted_witnesses: witnesses.into_iter().collect(),
             trusted_authenticators: authenticators.into_iter().collect(),
             enrollments: self.enrollments.clone(),
+            guardians: self.guardians.clone(),
+            guardian_keys,
+            guardian_classes,
+            guardian_threshold: self.guardian_threshold,
+            recovery_delay_epochs: self.recovery_delay_epochs,
+            veto_cooldown_epochs: self.veto_cooldown_epochs,
+            sig_by_root: self.sig_by_root,
+            raw_manifest: self.clone(),
         })
     }
 }
@@ -347,22 +766,44 @@ impl RootTrustManifest {
 /// Cryptographically verified owner-root trust manifest.
 ///
 /// Can ONLY be obtained via [`RootTrustManifest::verify`], ensuring `DaemonNode`
-/// never boots from unverified static key tables.
+/// never boots from unverified static key tables or zero successor commitments.
 #[derive(Debug, Clone)]
 pub struct VerifiedTrustManifest {
+    manifest_cid: Cid,
+    root_epoch: u64,
     root_did: Did,
     root_pubkey: [u8; 32],
     root_verifying_key: VerifyingKey,
     root_did_bytes: Vec<u8>,
+    prev_manifest_cid: Option<Cid>,
+    successor_commitment: Cid,
     mesh_gossip_key: [u8; 32],
     keys: BTreeMap<Did, VerifyingKey>,
     roles_by_did: BTreeMap<Did, BTreeSet<DeviceRole>>,
     trusted_witnesses: Vec<Did>,
     trusted_authenticators: Vec<Did>,
     enrollments: Vec<EnrollmentRecord>,
+    guardians: Vec<GuardianEnrollment>,
+    guardian_keys: BTreeMap<Did, VerifyingKey>,
+    guardian_classes: BTreeMap<Did, GuardianClass>,
+    guardian_threshold: u64,
+    recovery_delay_epochs: u64,
+    veto_cooldown_epochs: u64,
+    sig_by_root: [u8; 64],
+    raw_manifest: RootTrustManifest,
 }
 
 impl VerifiedTrustManifest {
+    #[must_use]
+    pub const fn manifest_cid(&self) -> Cid {
+        self.manifest_cid
+    }
+
+    #[must_use]
+    pub const fn root_epoch(&self) -> u64 {
+        self.root_epoch
+    }
+
     #[must_use]
     pub const fn root_did(&self) -> Did {
         self.root_did
@@ -384,6 +825,16 @@ impl VerifiedTrustManifest {
     }
 
     #[must_use]
+    pub const fn prev_manifest_cid(&self) -> Option<Cid> {
+        self.prev_manifest_cid
+    }
+
+    #[must_use]
+    pub const fn successor_commitment(&self) -> Cid {
+        self.successor_commitment
+    }
+
+    #[must_use]
     pub const fn mesh_gossip_key(&self) -> &[u8; 32] {
         &self.mesh_gossip_key
     }
@@ -397,6 +848,12 @@ impl VerifiedTrustManifest {
             reg.register(did, vk);
         }
         reg
+    }
+
+    /// Return the set of enrolled device DIDs (plus `root_did`) present in this manifest.
+    #[must_use]
+    pub fn enrolled_dids(&self) -> BTreeSet<Did> {
+        self.keys.keys().copied().collect()
     }
 
     /// Deterministically sorted list of enrolled `DeviceRole::ProximityWitness` DIDs.
@@ -430,10 +887,93 @@ impl VerifiedTrustManifest {
     pub fn enrollments(&self) -> &[EnrollmentRecord] {
         &self.enrollments
     }
+
+    /// Return the verified `GuardianEnrollment`s.
+    #[must_use]
+    pub fn guardians(&self) -> &[GuardianEnrollment] {
+        &self.guardians
+    }
+
+    /// Return `sim_core::GuardianEntry` projections for all enrolled guardians.
+    #[must_use]
+    pub fn guardian_entries(&self) -> Vec<GuardianEntry> {
+        self.guardians
+            .iter()
+            .map(GuardianEnrollment::to_entry)
+            .collect()
+    }
+
+    /// Lookup an enrolled guardian's verified Ed25519 verifying key.
+    #[must_use]
+    pub fn guardian_key(&self, did: Did) -> Option<&VerifyingKey> {
+        self.guardian_keys.get(&did)
+    }
+
+    /// Lookup an enrolled guardian's `GuardianClass` (`Human` | `Device`).
+    #[must_use]
+    pub fn guardian_class(&self, did: Did) -> Option<GuardianClass> {
+        self.guardian_classes.get(&did).copied()
+    }
+
+    #[must_use]
+    pub const fn guardian_threshold(&self) -> u64 {
+        self.guardian_threshold
+    }
+
+    #[must_use]
+    pub const fn recovery_delay_epochs(&self) -> u64 {
+        self.recovery_delay_epochs
+    }
+
+    #[must_use]
+    pub const fn veto_cooldown_epochs(&self) -> u64 {
+        self.veto_cooldown_epochs
+    }
+
+    /// Return the underlying verified `RootTrustManifest`.
+    #[must_use]
+    pub const fn raw_manifest(&self) -> &RootTrustManifest {
+        &self.raw_manifest
+    }
+
+    /// Project this verified trust manifest into `sim_core::RootManifest` for `NodeState`.
+    #[must_use]
+    pub fn to_symbolic_root_manifest(&self) -> RootManifest {
+        let mut sym = RootManifest {
+            epoch: self.root_epoch,
+            root_did: self.root_did,
+            manifest_hash: self.manifest_cid.to_hash53(),
+            prev_manifest_hash: self.prev_manifest_cid.map(|c| c.to_hash53()),
+            successor_commitment: self.successor_commitment.to_hash53().max(1),
+            guardians: self.guardian_entries(),
+            guardian_threshold: self.guardian_threshold,
+            carried_devices: self.enrollments.iter().map(|e| e.did).collect(),
+            recovery_delay_epochs: self.recovery_delay_epochs,
+            veto_cooldown_epochs: self.veto_cooldown_epochs,
+            sig: Sig {
+                signer: self.root_did,
+                payload_hash: 0,
+                tag: u64::from_le_bytes([
+                    self.sig_by_root[0],
+                    self.sig_by_root[1],
+                    self.sig_by_root[2],
+                    self.sig_by_root[3],
+                    self.sig_by_root[4],
+                    self.sig_by_root[5],
+                    self.sig_by_root[6],
+                    self.sig_by_root[7],
+                ]),
+            },
+        };
+        sym.sig.payload_hash = root_manifest_payload_hash(&sym);
+        sym
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use sim_core::compute_successor_commitment;
+
     use super::*;
 
     fn test_seed(did: Did, salt: u8) -> [u8; 32] {
@@ -444,17 +984,25 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_ceremony_bootstraps_registry_roles_and_gossip_key() {
+    fn enrollment_ceremony_bootstraps_registry_roles_guardians_and_gossip_key() {
         let root_kp = DaemonKeypair::from_seed(1, test_seed(1, 10));
+        let succ_kp = DaemonKeypair::from_seed(1, test_seed(1, 11));
         let presenter_kp = DaemonKeypair::from_seed(3, test_seed(3, 10));
         let actuator_kp = DaemonKeypair::from_seed(4, test_seed(4, 10));
         let w1_kp = DaemonKeypair::from_seed(1001, test_seed(1001, 10));
         let auth_kp = DaemonKeypair::from_seed(2001, test_seed(2001, 10));
+        let g_human_kp = DaemonKeypair::from_seed(4001, test_seed(4001, 10));
+        let g_device_kp = DaemonKeypair::from_seed(4002, test_seed(4002, 10));
 
         let gossip_key =
             RootTrustManifest::derive_mesh_gossip_key(1, b"did:daemon-mesh:root:1", b"ceremony-1");
-        let mut manifest =
-            RootTrustManifest::new(&root_kp, b"did:daemon-mesh:root:1".to_vec(), gossip_key);
+        let succ_comm = compute_successor_commitment(&succ_kp.public_key_bytes());
+        let mut manifest = RootTrustManifest::new(
+            &root_kp,
+            b"did:daemon-mesh:root:1".to_vec(),
+            gossip_key,
+            succ_comm,
+        );
         manifest
             .enroll(
                 &root_kp,
@@ -491,6 +1039,27 @@ mod tests {
                 1_000,
             )
             .expect("enroll authenticator");
+        manifest
+            .enroll_guardian(
+                &root_kp,
+                g_human_kp.did(),
+                g_human_kp.public_key_bytes(),
+                GuardianClass::Human,
+                1_000,
+            )
+            .expect("enroll human guardian");
+        manifest
+            .enroll_guardian(
+                &root_kp,
+                g_device_kp.did(),
+                g_device_kp.public_key_bytes(),
+                GuardianClass::Device,
+                1_000,
+            )
+            .expect("enroll device guardian");
+        manifest
+            .set_recovery_policy(&root_kp, 2, DEFAULT_RECOVERY_DELAY_EPOCHS, 24)
+            .expect("set recovery policy");
 
         // Roundtrip through DAG-CBOR before verification.
         let encoded = manifest.encode_dag_cbor().expect("encode manifest");
@@ -503,6 +1072,22 @@ mod tests {
             reg.get(auth_kp.did()).expect("auth key").to_bytes(),
             auth_kp.public_key_bytes()
         );
+        assert_eq!(verified.root_epoch(), 0);
+        assert_eq!(verified.successor_commitment(), succ_comm);
+        assert_eq!(verified.guardian_threshold(), 2);
+        assert_eq!(
+            verified.recovery_delay_epochs(),
+            DEFAULT_RECOVERY_DELAY_EPOCHS
+        );
+        assert_eq!(verified.veto_cooldown_epochs(), 24);
+        assert_eq!(
+            verified.guardian_class(g_human_kp.did()),
+            Some(GuardianClass::Human)
+        );
+        assert_eq!(
+            verified.guardian_class(g_device_kp.did()),
+            Some(GuardianClass::Device)
+        );
         assert_eq!(verified.trusted_witnesses(), &[1001]);
         assert_eq!(verified.trusted_authenticators(), &[2001]);
         assert_eq!(verified.mesh_gossip_key(), &gossip_key);
@@ -513,13 +1098,19 @@ mod tests {
     #[test]
     fn tampered_enrollment_record_and_invalid_manifests_rejected() {
         let root_kp = DaemonKeypair::from_seed(1, test_seed(1, 20));
+        let succ_kp = DaemonKeypair::from_seed(1, test_seed(1, 21));
         let other_kp = DaemonKeypair::from_seed(99, test_seed(99, 20));
         let dev_kp = DaemonKeypair::from_seed(3, test_seed(3, 20));
         let gossip_key =
             RootTrustManifest::derive_mesh_gossip_key(1, b"did:daemon-mesh:root:1", b"ceremony-2");
+        let succ_comm = compute_successor_commitment(&succ_kp.public_key_bytes());
 
-        let mut manifest =
-            RootTrustManifest::new(&root_kp, b"did:daemon-mesh:root:1".to_vec(), gossip_key);
+        let mut manifest = RootTrustManifest::new(
+            &root_kp,
+            b"did:daemon-mesh:root:1".to_vec(),
+            gossip_key,
+            succ_comm,
+        );
         manifest
             .enroll(
                 &root_kp,
@@ -556,11 +1147,33 @@ mod tests {
         ));
 
         // 3) All-zero gossip key is rejected.
-        let mut zero_key = manifest;
+        let mut zero_key = manifest.clone();
         zero_key.mesh_gossip_key = [0u8; 32];
         assert!(matches!(
             zero_key.verify(),
             Err(EnrollmentError::ZeroGossipKey)
+        ));
+
+        // 4) Missing / all-zero successor_commitment is strictly rejected for both genesis and rotated manifests.
+        let mut zero_comm = manifest.clone();
+        zero_comm.successor_commitment = Cid([0u8; 32]);
+        assert!(matches!(
+            zero_comm.verify(),
+            Err(EnrollmentError::EmptySuccessorCommitment)
+        ));
+
+        let mut rotated_zero_comm = RootTrustManifest::new_for_epoch(
+            &succ_kp,
+            1,
+            manifest.manifest_cid().expect("cid"),
+            b"did:daemon-mesh:root:1".to_vec(),
+            gossip_key,
+            Cid([0u8; 32]),
+        );
+        rotated_zero_comm.sign(&succ_kp).expect("sign");
+        assert!(matches!(
+            rotated_zero_comm.verify(),
+            Err(EnrollmentError::EmptySuccessorCommitment)
         ));
     }
 }

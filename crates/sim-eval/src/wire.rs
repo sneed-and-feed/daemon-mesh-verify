@@ -12,11 +12,12 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    A2aError, AgentCard, CapabilityBundle, CompactCborBundle, CryptoError, DOMAIN_EPOCH,
-    DaemonKeypair, DecisionKind, DelegationBody, Did, EpochHeader, Hash, IntentRequest,
-    JsonRpcIntentFrame, KeyRegistry, MethodCapability, NodeState, NumericBound, ParamSchema,
-    ScopeEntry, Sig, SignedDelegation, SignedWitnessReceipt, Tier, Timestamp, WitnessReceiptBody,
-    blake3_cid, epoch_payload_hash,
+    A2aError, AgentCard, CapabilityBundle, Cid, CompactCborBundle, CryptoError, DOMAIN_EPOCH,
+    DOMAIN_USER_PRESENCE, DaemonKeypair, DecisionKind, DelegationBody, Did, EpochHeader, Hash,
+    IntentRequest, JsonRpcIntentFrame, KeyRegistry, MethodCapability, NodeState, NumericBound,
+    ParamSchema, ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation,
+    SignedWitnessReceipt, Tier, Timestamp, UserPresenceBody, WitnessReceiptBody, blake3_cid,
+    epoch_payload_hash,
 };
 use sim_policy::{CedarPolicyReceipt, PolicyEngine};
 use thiserror::Error;
@@ -75,19 +76,26 @@ pub fn decode_compact_cbor_bundle(bytes: &[u8]) -> Result<CompactCborBundle, Wir
 pub struct WireBudgetSample {
     pub delegation_depth: usize,
     pub witness_count: usize,
+    /// Warm CID-referenced `CompactCborBundle` without user-presence attestation (`452 B` at depth 2 + 2 witnesses).
     pub compact_cbor_bytes: usize,
+    /// Warm CID-referenced `CompactCborBundle` carrying a signed `UserPresenceAttestation` (`~568 B` at depth 2 + 2 witnesses).
+    pub compact_cbor_with_presence_bytes: usize,
+    /// Self-contained RFC 8949 DAG-CBOR `CapabilityBundle` (with signed presence on `Tier::High`).
     pub cbor_payload_bytes: usize,
+    /// Full A2A v1.0 JSON-RPC 2.0 envelope (`JsonRpcIntentFrame`).
     pub jsonrpc_envelope_bytes: usize,
 }
 
 /// Complete deterministically generated admission fixture for microbenchmarking and
 /// end-to-end verification (A2A v1.0 `AgentCard` + JSON-RPC + RFC 8949 DAG-CBOR +
-/// real Ed25519 + BLAKE3 + `sim-core` symbolic bridge + `cedar-policy 4.15.0`).
+/// real Ed25519 + BLAKE3 + signed `UserPresenceAttestation` + `sim-core` symbolic bridge +
+/// `cedar-policy 4.15.0`).
 #[derive(Debug, Clone)]
 pub struct EndToEndAdmissionFixture {
     pub delegation_depth: usize,
     pub witness_count: usize,
     pub compact_cbor_bundle_bytes: Vec<u8>,
+    pub compact_cbor_with_presence_bytes: Vec<u8>,
     pub cbor_bundle_bytes: Vec<u8>,
     pub jsonrpc_frame_bytes: Vec<u8>,
     pub agent_card: AgentCard,
@@ -95,6 +103,7 @@ pub struct EndToEndAdmissionFixture {
     pub key_registry: KeyRegistry,
     pub node_state: NodeState,
     pub invoker: Did,
+    pub intent_challenge_cid: Cid,
     pub required_scope: Vec<ScopeEntry>,
     pub now: Timestamp,
     pub policy_engine: PolicyEngine,
@@ -131,6 +140,9 @@ pub fn build_admission_fixture(
     }
     let target_kp = DaemonKeypair::from_u64_seed(9001, key_seed);
     key_registry.register_keypair(&target_kp);
+    let auth_did: Did = 301;
+    let auth_kp = DaemonKeypair::from_u64_seed(auth_did, key_seed);
+    key_registry.register_keypair(&auth_kp);
 
     let now: Timestamp = 1_000_000;
     let invoker: Did = depth as u64 + 1;
@@ -207,15 +219,36 @@ pub fn build_admission_fixture(
         signed_witnesses.push(signed);
     }
 
-    let bundle = CapabilityBundle {
+    let intent_challenge_cid = blake3_cid(DOMAIN_USER_PRESENCE, b"daemon-mesh:intent-challenge:v1");
+    let signed_presence = SignedUserPresenceAttestation::sign(
+        &auth_kp,
+        UserPresenceBody {
+            authenticator: auth_did,
+            subject: invoker,
+            challenge_cid: intent_challenge_cid,
+            attested_at: now.saturating_sub(1),
+            user_verified: true,
+        },
+    )?;
+
+    let bundle_without_presence = CapabilityBundle {
         chain: signed_chain,
         witnesses: signed_witnesses,
         history_merkle_root: Some(epoch_cid),
         presence: None,
     };
-    let cbor_bundle_bytes = encode_cbor_bundle(&bundle)?;
-    let compact_bundle = CompactCborBundle::from_bundle_with_registry(&bundle, &key_registry)?;
+    let compact_bundle =
+        CompactCborBundle::from_bundle_with_registry(&bundle_without_presence, &key_registry)?;
     let compact_cbor_bundle_bytes = encode_compact_cbor_bundle(&compact_bundle)?;
+
+    let bundle = CapabilityBundle {
+        presence: Some(signed_presence),
+        ..bundle_without_presence
+    };
+    let cbor_bundle_bytes = encode_cbor_bundle(&bundle)?;
+    let compact_with_presence =
+        CompactCborBundle::from_bundle_with_registry(&bundle, &key_registry)?;
+    let compact_cbor_with_presence_bytes = encode_compact_cbor_bundle(&compact_with_presence)?;
 
     // Build validated A2A v1.0 AgentCard + strict ParamSchema for the target daemon.
     let method_name = "daemon.invokeHighTier";
@@ -271,7 +304,7 @@ pub fn build_admission_fixture(
         revoked_cids: Vec::new(),
         revoked_dids: Vec::new(),
         trusted_witnesses,
-        trusted_authenticators: Vec::new(),
+        trusted_authenticators: vec![auth_did],
         known_epochs: vec![anchor_epoch],
         equivocators: Vec::new(),
         quorum_k: 2.min(witness_count as u64).max(1),
@@ -287,6 +320,7 @@ pub fn build_admission_fixture(
         delegation_depth: depth,
         witness_count,
         compact_cbor_bundle_bytes,
+        compact_cbor_with_presence_bytes,
         cbor_bundle_bytes,
         jsonrpc_frame_bytes,
         agent_card,
@@ -294,6 +328,7 @@ pub fn build_admission_fixture(
         key_registry,
         node_state,
         invoker,
+        intent_challenge_cid,
         required_scope,
         now,
         policy_engine,
@@ -311,6 +346,7 @@ pub fn measure_wire_budget(
         delegation_depth: fixture.delegation_depth,
         witness_count: fixture.witness_count,
         compact_cbor_bytes: fixture.compact_cbor_bundle_bytes.len(),
+        compact_cbor_with_presence_bytes: fixture.compact_cbor_with_presence_bytes.len(),
         cbor_payload_bytes: fixture.cbor_bundle_bytes.len(),
         jsonrpc_envelope_bytes: fixture.jsonrpc_frame_bytes.len(),
     })
@@ -319,7 +355,8 @@ pub fn measure_wire_budget(
 /// Execute the full end-to-end admission pipeline on `fixture`:
 /// 1. Parse and validate A2A v1.0 JSON-RPC 2.0 frame against `AgentCard` + `ParamSchema`.
 /// 2. Decode canonical RFC 8949 DAG-CBOR `CapabilityBundle`.
-/// 3. Verify BLAKE3 CIDs and Ed25519 signatures for all delegation links and witness receipts.
+/// 3. Verify BLAKE3 CIDs and Ed25519 signatures for all delegation links, witness receipts,
+///    and signed `UserPresenceAttestation`.
 /// 4. Bridge verified wire artifacts to symbolic `sim-core` structures and run `evaluate_intent`.
 /// 5. Evaluate `sim-policy` Cedar 4.15 policy engine and emit `CedarPolicyReceipt`.
 pub fn execute_end_to_end_admission(
@@ -330,7 +367,8 @@ pub fn execute_end_to_end_admission(
         frame.validate_against_card(&fixture.agent_card, Some(&fixture.param_schema))?;
     let bundle = decode_cbor_bundle(&frame.capability_chain_cbor)?;
 
-    let (sym_chain, sym_witnesses, oracle) = bundle.verify_to_symbolic(&fixture.key_registry);
+    let (sym_chain, sym_witnesses, sym_presence, oracle) =
+        bundle.verify_to_symbolic_with_presence(&fixture.key_registry);
     let intent_request = IntentRequest {
         request_id: frame.id,
         invoker: fixture.invoker,
@@ -340,8 +378,8 @@ pub fn execute_end_to_end_admission(
         chain: sym_chain,
         witnesses: sym_witnesses,
         causal_anchor: frame.history_merkle_root,
-        intent_challenge_hash: 0,
-        presence: None,
+        intent_challenge_hash: fixture.intent_challenge_cid.to_hash53(),
+        presence: sym_presence,
         policy_forbid_flag: false,
     };
 

@@ -18,9 +18,10 @@ use sim_channel::{
     analytical_far_frr, standard_dids,
 };
 use sim_core::{
-    DecisionKind, Delegation, DenyReason, Did, EpochHeader, Hash, IntentRequest, NodeState,
-    NumericBound, ParamSchema, ScopeEntry, Sig, Tier, WitnessReceipt, delegation_payload_hash,
-    epoch_payload_hash, evaluate_intent, witness_payload_hash,
+    DOMAIN_USER_PRESENCE, DaemonKeypair, DecisionKind, Delegation, DenyReason, Did, EpochHeader,
+    Hash, IntentRequest, KeyRegistry, NodeState, NumericBound, ParamSchema, ScopeEntry, Sig,
+    SignedUserPresenceAttestation, Tier, UserPresenceBody, WitnessReceipt, blake3_cid,
+    delegation_payload_hash, epoch_payload_hash, evaluate_intent, witness_payload_hash,
 };
 use sim_policy::{PolicyEngine, PolicySummary};
 
@@ -55,12 +56,19 @@ fn default_trusted_witnesses() -> Vec<Did> {
 
 /// Deterministic helper computing a baseline wire budget per stack.
 #[must_use]
-const fn stack_wire_bytes(stack: ProtocolStack, witness_count: usize) -> usize {
+const fn stack_wire_bytes(
+    stack: ProtocolStack,
+    witness_count: usize,
+    with_presence: bool,
+) -> usize {
     match stack {
         ProtocolStack::CloudOAuthA2A => 1_850,
         ProtocolStack::SpiffeMtls | ProtocolStack::SpiffeMtlsCedar => 2_420,
         ProtocolStack::LocalFabricFido => 1_120,
-        ProtocolStack::CandidateLocalMesh => 420 + witness_count * 124,
+        ProtocolStack::CandidateLocalMesh => {
+            let base = 204 + witness_count * 124;
+            if with_presence { base + 116 } else { base }
+        }
     }
 }
 
@@ -155,7 +163,7 @@ impl ProtocolAdapter for CloudOAuthA2A {
 
     fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
         let latency_us = stack_latency_us(self.stack(), req.wan_connected);
-        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len(), false);
 
         // When WAN is reachable, cloud introspection refreshes tokens and revocation caches.
         if req.wan_connected {
@@ -294,7 +302,7 @@ impl ProtocolAdapter for SpiffeMtls {
 
     fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
         let latency_us = stack_latency_us(self.stack(), req.wan_connected);
-        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len(), false);
 
         if req.wan_connected {
             self.local_crl_dids
@@ -431,7 +439,7 @@ impl ProtocolAdapter for SpiffeMtlsCedar {
     fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
         self.request_counter = self.request_counter.saturating_add(1);
         let latency_us = stack_latency_us(self.stack(), req.wan_connected);
-        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len(), false);
 
         if req.wan_connected {
             self.local_crl_dids
@@ -598,7 +606,7 @@ impl ProtocolAdapter for LocalFabricFido {
 
     fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
         let latency_us = stack_latency_us(self.stack(), req.wan_connected);
-        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len(), false);
 
         if req.wan_connected
             && let Some(view) = self.node_revoked_view.get_mut(&req.target)
@@ -698,11 +706,14 @@ impl ProtocolAdapter for LocalFabricFido {
 /// - `sim-core` attenuated capability chains & Causal Co-Presence DAG (`evaluate_intent`)
 /// - `sim-channel` opportunistic BLE/UWB-range CRDT anti-entropy gossip (`GossipNetwork`)
 /// - `MultiWitnessQuorum { k: 2, n: 3 }` over Time-Hopped DS-TWR
+/// - real Ed25519 + BLAKE3 `SignedUserPresenceAttestation` on `Tier::High`
 /// - `sim-policy` validated `cedar-policy 4.15.0` policy evaluation (`PolicyEngine`)
 #[derive(Debug, Clone)]
 pub struct CandidateLocalMesh {
     gossip: GossipNetwork,
     policy_engine: PolicyEngine,
+    auth_keypair: DaemonKeypair,
+    auth_registry: KeyRegistry,
     ttl_sec: u64,
     last_grant_sec: BTreeMap<Did, u64>,
     request_counter: u64,
@@ -717,6 +728,9 @@ impl CandidateLocalMesh {
         let policy_engine =
             PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
                 .expect("embedded Cedar schema and policy must validate");
+        let auth_keypair = DaemonKeypair::from_u64_seed(standard_dids::PHONE, seed ^ 0xA070_0001);
+        let mut auth_registry = KeyRegistry::new();
+        auth_registry.register_keypair(&auth_keypair);
         let mut adapter = Self {
             gossip: GossipNetwork::new(GossipConfig {
                 gossip_radius_m: 10.0,
@@ -724,6 +738,8 @@ impl CandidateLocalMesh {
                 wan_connected: true,
             }),
             policy_engine,
+            auth_keypair,
+            auth_registry,
             ttl_sec,
             last_grant_sec: BTreeMap::new(),
             request_counter: 0,
@@ -821,7 +837,10 @@ impl ProtocolAdapter for CandidateLocalMesh {
         ProtocolStack::CandidateLocalMesh
     }
 
-    fn reset(&mut self, _seed: u64) {
+    fn reset(&mut self, seed: u64) {
+        self.auth_keypair = DaemonKeypair::from_u64_seed(standard_dids::PHONE, seed ^ 0xA070_0001);
+        self.auth_registry = KeyRegistry::new();
+        self.auth_registry.register_keypair(&self.auth_keypair);
         self.gossip = GossipNetwork::new(GossipConfig {
             gossip_radius_m: 10.0,
             sync_interval_ns: 5 * NS_PER_SEC,
@@ -868,7 +887,8 @@ impl ProtocolAdapter for CandidateLocalMesh {
         self.request_counter = self.request_counter.saturating_add(1);
         let now_sec = req.time_ns / NS_PER_SEC;
         let latency_us = stack_latency_us(self.stack(), req.wan_connected);
-        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len());
+        let with_presence = req.tier == Tier::High;
+        let wire_bytes = stack_wire_bytes(self.stack(), req.witness_receipts.len(), with_presence);
 
         // When WAN is connected, allow background global CRDT sync across active nodes.
         self.gossip.config.wan_connected = req.wan_connected;
@@ -930,6 +950,36 @@ impl ProtocolAdapter for CandidateLocalMesh {
             0x03
         };
 
+        let (intent_challenge_hash, presence) = if with_presence {
+            let mut challenge_input = [0u8; 24];
+            challenge_input[..8].copy_from_slice(&self.request_counter.to_le_bytes());
+            challenge_input[8..16].copy_from_slice(&req.actor.to_le_bytes());
+            challenge_input[16..24].copy_from_slice(&now_sec.to_le_bytes());
+            let challenge_cid = blake3_cid(DOMAIN_USER_PRESENCE, &challenge_input);
+            let signed_presence = SignedUserPresenceAttestation::sign(
+                &self.auth_keypair,
+                UserPresenceBody {
+                    authenticator: standard_dids::PHONE,
+                    subject: req.actor,
+                    challenge_cid,
+                    attested_at: now_sec,
+                    user_verified: true,
+                },
+            )
+            .expect("sign local user presence attestation");
+            let sym_presence = signed_presence.to_symbolic();
+            if signed_presence
+                .verify_with_registry(&self.auth_registry)
+                .is_ok()
+            {
+                self.gossip
+                    .register_signature(sym_presence.authenticator, sym_presence.sig.payload_hash);
+            }
+            (challenge_cid.to_hash53(), Some(sym_presence))
+        } else {
+            (self.request_counter, None)
+        };
+
         let intent_req = IntentRequest {
             request_id: self.request_counter,
             invoker: req.actor,
@@ -942,12 +992,12 @@ impl ProtocolAdapter for CandidateLocalMesh {
             chain: vec![del],
             witnesses,
             causal_anchor,
-            intent_challenge_hash: self.request_counter,
-            presence: None,
+            intent_challenge_hash,
+            presence,
             policy_forbid_flag: req.is_out_of_bounds_params,
         };
 
-        let target_state = self
+        let mut target_state = self
             .gossip
             .node(req.target)
             .map(|n| n.state.clone())
@@ -958,6 +1008,7 @@ impl ProtocolAdapter for CandidateLocalMesh {
                     .state
                     .clone()
             });
+        target_state.local_clock = target_state.local_clock.max(now_sec);
 
         let kernel_receipt = evaluate_intent(self.gossip.oracle(), &target_state, &intent_req);
         let summary = build_policy_summary(

@@ -1,4 +1,4 @@
-//! Six deterministic fault-injection scenarios and multi-seed statistical aggregation
+//! Seven deterministic fault-injection scenarios and multi-seed statistical aggregation
 //! (`mean` and `95% CI`) across all five protocol stacks.
 //!
 //! Scenarios:
@@ -9,6 +9,8 @@
 //! 5. `OutOfBoundsIntent` — Out-of-parameter high-tier A2A JSON-RPC calls (Policy Guard %).
 //! 6. `DeviceLossRevocation` — TTL sweep (`30s`, `5m`, `1h`, `24h`) × Sparse/Dense × partition
 //!    duration with live opportunistic CRDT gossip (Revocation Half-Life & Exposure Window).
+//! 7. `TransitDelayAndCorrelation` — Physical excess transit-delay sweep (`0 ns..10 us`, UWB 20 ns
+//!    vs. 5 ms software RTT) and Gaussian-copula correlated multipath quorum sweep (`rho ∈ [0, 0.95]`).
 
 use std::collections::BTreeMap;
 
@@ -16,10 +18,13 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sim_channel::{
-    EncounterDensity, EventKind, EventScheduler, LocationZone, MobilityModel, NS_PER_DAY,
-    NS_PER_HOUR, NS_PER_MIN, NS_PER_SEC, NodeFault, PartitionSchedule, RangingChannelConfig,
-    RangingProfile, SIM_DURATION_NS, Vec3, analytical_far_frr, sample_single_link_measurement,
-    sample_witness_receipts, standard_dids,
+    BASELINE_HRP_NOMINAL_FAR, CorrelatedQuorumConfig, EncounterDensity, EventKind, EventScheduler,
+    LocationZone, MobilityModel, NS_PER_DAY, NS_PER_HOUR, NS_PER_MIN, NS_PER_SEC, NodeFault,
+    PartitionSchedule, RangingChannelConfig, RangingProfile, SIM_DURATION_NS,
+    TIME_HOPPED_DS_TWR_NOMINAL_FAR, TransitBoundConfig, Vec3, analytical_correlated_quorum_far,
+    analytical_far_frr, evaluate_transit_delay_bound, excess_path_meters, sample_correlated_quorum,
+    sample_single_link_measurement, sample_transit_delay_bound, sample_witness_receipts,
+    standard_dids,
 };
 use sim_core::{
     DecisionKind, Did, EpochHeader, Hash, Sig, Tier, WitnessReceipt, epoch_payload_hash,
@@ -104,6 +109,19 @@ pub struct RangingRocRow {
     pub analytical_frr: f64,
 }
 
+/// Aggregated row for `results/transit_and_correlation.csv`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitAndCorrelationRow {
+    pub sweep_kind: String,
+    pub profile: String,
+    pub excess_delay_ns: f64,
+    pub excess_path_m: f64,
+    pub max_bound_rtt_ns: f64,
+    pub correlation_rho: f64,
+    pub acceptance_rate: MetricCi,
+    pub analytical_rate: f64,
+}
+
 /// Aggregated row for `results/latency_and_bytes.csv`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LatencyAndBytesRow {
@@ -113,6 +131,7 @@ pub struct LatencyAndBytesRow {
     pub p95_us: MetricCi,
     pub p99_us: MetricCi,
     pub compact_cbor_bytes: usize,
+    pub compact_cbor_with_presence_bytes: usize,
     pub cbor_payload_bytes: usize,
     pub jsonrpc_envelope_bytes: usize,
 }
@@ -123,6 +142,7 @@ pub struct FullEvalReport {
     pub fault_matrix: Vec<FaultMatrixRow>,
     pub revocation_pareto: Vec<RevocationParetoRow>,
     pub ranging_roc: Vec<RangingRocRow>,
+    pub transit_and_correlation: Vec<TransitAndCorrelationRow>,
     pub latency_and_bytes: Vec<LatencyAndBytesRow>,
     pub latency_cdfs: Vec<LatencyDistribution>,
     pub incidents: Vec<IncidentTraceRecord>,
@@ -1152,6 +1172,255 @@ fn run_device_loss_point(
 }
 
 // ---------------------------------------------------------------------------
+// Scenario 7: TransitDelayAndCorrelation (Physical Bounds & Multipath Correlation)
+// ---------------------------------------------------------------------------
+
+fn make_witness_receipts_from_distances(
+    subject: Did,
+    now_sec: u64,
+    distances_cm: &[(Did, u64)],
+) -> Vec<WitnessReceipt> {
+    distances_cm
+        .iter()
+        .map(|&(witness, dist_cm)| {
+            let mut w = WitnessReceipt {
+                witness,
+                subject,
+                epoch_hash: GENESIS_ANCHOR_HASH,
+                distance_cm: dist_cm,
+                timestamp: now_sec,
+                sig: Sig {
+                    signer: witness,
+                    payload_hash: 0,
+                    tag: 1,
+                },
+            };
+            w.sig.payload_hash = witness_payload_hash(&w);
+            w
+        })
+        .collect()
+}
+
+fn run_transit_delay_and_correlation_cell(
+    stack: ProtocolStack,
+    seed: u64,
+    incidents: &mut Vec<IncidentTraceRecord>,
+) -> SingleSeedCell {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x7007);
+    let mut adapter = create_adapter(stack, seed, 86_400);
+
+    let uwb_cfg = TransitBoundConfig::uwb_distance_bound_3m();
+    let witness_dids = [
+        standard_dids::WITNESS_HOME,
+        standard_dids::WITNESS_OFFICE,
+        standard_dids::WITNESS_MOBILE_BADGE,
+    ];
+    let out_of_bound_delays_ns = [50.0_f64, 200.0, 1_000.0, 10_000.0];
+    let trials_per_delay = 40usize;
+
+    let mut legit_total = 0u64;
+    let mut legit_permitted = 0u64;
+    let mut delayed_total = 0u64;
+    let mut delayed_accepted = 0u64;
+    let mut time_ns = 2_000 * NS_PER_SEC;
+
+    // 1. Legitimate co-located trials (delta_t = 0 ns, baseline 1.2 m).
+    for _ in 0..80usize {
+        time_ns += NS_PER_SEC;
+        let now_sec = time_ns / NS_PER_SEC;
+        let mut wit_dists = Vec::with_capacity(witness_dids.len());
+        for &w_did in &witness_dids {
+            let t_out = sample_transit_delay_bound(0.0, &uwb_cfg, &mut rng);
+            let dist_cm = (t_out.implied_distance_m * 100.0).round().max(1.0) as u64;
+            wit_dists.push((w_did, dist_cm));
+        }
+        let wits =
+            make_witness_receipts_from_distances(standard_dids::WEARABLE, now_sec, &wit_dists);
+        let req = SimEvalRequest {
+            time_ns,
+            scenario: FaultScenario::TransitDelayAndCorrelation,
+            actor: standard_dids::WEARABLE,
+            target: standard_dids::HOME_HUB,
+            tier: Tier::High,
+            actor_pos: Vec3::new(0.5, 0.5, 1.2),
+            target_pos: Vec3::new(1.7, 0.5, 1.2),
+            wan_connected: true,
+            ranging_profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
+            is_legitimate: true,
+            is_out_of_bounds_params: false,
+            capability_cids: vec![0x0077_0001],
+            witness_receipts: wits,
+        };
+        legit_total += 1;
+        if adapter.evaluate(&req).decision == DecisionKind::Permit {
+            legit_permitted += 1;
+        }
+    }
+
+    // 2. Excess round-trip transit-delay trials (50 ns -> 10 us; 7.5 m -> 1,499 m excess path).
+    for &dt_ns in &out_of_bound_delays_ns {
+        let excess_m = excess_path_meters(dt_ns);
+        for _ in 0..trials_per_delay {
+            time_ns += NS_PER_SEC;
+            let now_sec = time_ns / NS_PER_SEC;
+            let mut wit_dists = Vec::with_capacity(witness_dids.len());
+            for &w_did in &witness_dids {
+                let t_out = sample_transit_delay_bound(dt_ns, &uwb_cfg, &mut rng);
+                let dist_cm = (t_out.implied_distance_m * 100.0).round().max(1.0) as u64;
+                wit_dists.push((w_did, dist_cm));
+            }
+            let wits =
+                make_witness_receipts_from_distances(standard_dids::WEARABLE, now_sec, &wit_dists);
+            let req = SimEvalRequest {
+                time_ns,
+                scenario: FaultScenario::TransitDelayAndCorrelation,
+                actor: standard_dids::WEARABLE,
+                target: standard_dids::HOME_HUB,
+                tier: Tier::High,
+                actor_pos: Vec3::new(1.7 + uwb_cfg.baseline_distance_m + excess_m, 0.5, 1.2),
+                target_pos: Vec3::new(1.7, 0.5, 1.2),
+                wan_connected: true,
+                ranging_profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
+                is_legitimate: false,
+                is_out_of_bounds_params: false,
+                capability_cids: vec![0x0077_0002],
+                witness_receipts: wits,
+            };
+            delayed_total += 1;
+            let out = adapter.evaluate(&req);
+            if out.decision == DecisionKind::Permit {
+                delayed_accepted += 1;
+                if delayed_accepted <= 5 {
+                    incidents.push(IncidentTraceRecord {
+                        virtual_time_ns: time_ns,
+                        scenario: FaultScenario::TransitDelayAndCorrelation,
+                        stack,
+                        incident_kind: "ExcessTransitDelayAccepted".to_owned(),
+                        actor: req.actor,
+                        actor_pos: req.actor_pos,
+                        target_pos: req.target_pos,
+                        capability_cids: req.capability_cids,
+                        witness_receipts: req.witness_receipts,
+                        policy_receipt: out.receipt,
+                    });
+                }
+            }
+        }
+    }
+
+    let availability_pct = 100.0 * (legit_permitted as f64) / (legit_total.max(1) as f64);
+    let far = (delayed_accepted as f64) / (delayed_total.max(1) as f64);
+    SingleSeedCell {
+        availability_pct,
+        far,
+        containment_pct: 100.0 * (1.0 - far),
+        quarantine_latency_s: 0.0,
+    }
+}
+
+/// Run the full `TransitDelayAndCorrelation` sweep for a single deterministic seed:
+/// 1. Excess transit delay `dt ∈ {0, 10, 50, 200, 1_000, 10_000}` ns comparing
+///    UWB distance-bounding (`20 ns` / `3 m`) vs. software RTT (`5 ms` / `749.5 km`).
+/// 2. Correlated multipath inter-witness quorum sweep `rho ∈ {0.0, 0.25, 0.50, 0.75, 0.95}`
+///    across `TimeHoppedDsTwr` and `BaselineHrp` 2-of-3 witness quorums.
+#[allow(clippy::type_complexity)]
+fn run_transit_and_correlation_for_seed(
+    seed: u64,
+) -> Vec<(String, String, f64, f64, f64, f64, f64, f64)> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x7777);
+    let mut rows = Vec::with_capacity(22);
+
+    // Part A: Excess transit delay sweep (6 delays × 2 verifiers = 12 rows).
+    let delays_ns = [0.0_f64, 10.0, 50.0, 200.0, 1_000.0, 10_000.0];
+    let verifiers = [
+        (
+            "UwbDistanceBound_20ns_3m",
+            TransitBoundConfig::uwb_distance_bound_3m(),
+        ),
+        ("SoftwareRtt_5ms", TransitBoundConfig::software_rtt_5ms()),
+    ];
+    let delay_trials = 500usize;
+
+    for &(label, cfg) in &verifiers {
+        for &dt_ns in &delays_ns {
+            let det = evaluate_transit_delay_bound(dt_ns, &cfg);
+            let mut accepted = 0usize;
+            for _ in 0..delay_trials {
+                if sample_transit_delay_bound(dt_ns, &cfg, &mut rng).accepted_within_bound {
+                    accepted += 1;
+                }
+            }
+            let emp_rate = accepted as f64 / delay_trials as f64;
+            let ana_rate = if det.accepted_within_bound { 1.0 } else { 0.0 };
+            rows.push((
+                "transit_delay_bound".to_owned(),
+                label.to_owned(),
+                dt_ns,
+                det.excess_path_m,
+                cfg.max_bound_rtt_ns,
+                0.0,
+                emp_rate,
+                ana_rate,
+            ));
+        }
+    }
+
+    // Part B: Correlated multipath 2-of-3 quorum FAR sweep (5 rho × 2 profiles = 10 rows).
+    let rhos = [0.0_f64, 0.25, 0.50, 0.75, 0.95];
+    let profiles = [
+        (
+            "BaselineHrp_2of3",
+            RangingProfile::BaselineHrp,
+            BASELINE_HRP_NOMINAL_FAR,
+            4_000usize,
+        ),
+        (
+            "TimeHoppedDsTwr_2of3",
+            RangingProfile::TimeHoppedDsTwr,
+            TIME_HOPPED_DS_TWR_NOMINAL_FAR,
+            10_000usize,
+        ),
+    ];
+
+    for &(label, profile, p_far, trials) in &profiles {
+        for &rho in &rhos {
+            let corr_cfg = CorrelatedQuorumConfig {
+                channel: RangingChannelConfig {
+                    profile,
+                    nlos_attenuation_db: 0.0,
+                    leading_edge_threshold_db: 10.0,
+                    radius_cm: 300,
+                    override_single_link_far: Some(p_far),
+                },
+                correlation_rho: rho,
+                quorum_k: 2,
+                quorum_n: 3,
+            };
+            let ana_far = analytical_correlated_quorum_far(2, 3, p_far, rho);
+            let mut false_accepts = 0usize;
+            for _ in 0..trials {
+                if sample_correlated_quorum(4_500, &corr_cfg, &mut rng).quorum_met {
+                    false_accepts += 1;
+                }
+            }
+            let emp_far = false_accepts as f64 / trials as f64;
+            rows.push((
+                "correlated_quorum_far".to_owned(),
+                label.to_owned(),
+                0.0,
+                0.0,
+                TransitBoundConfig::uwb_distance_bound_3m().max_bound_rtt_ns,
+                rho,
+                emp_far,
+                ana_far,
+            ));
+        }
+    }
+
+    rows
+}
+
+// ---------------------------------------------------------------------------
 // Full Multi-Seed Suite Orchestrator
 // ---------------------------------------------------------------------------
 
@@ -1163,7 +1432,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
     let mut incidents: Vec<IncidentTraceRecord> = Vec::new();
     let mut fault_matrix = Vec::new();
 
-    // 1. Fault Matrix: 6 scenarios × 4 stacks across all seeds.
+    // 1. Fault Matrix: 7 scenarios × 5 stacks across all seeds.
     for scenario in FaultScenario::ALL {
         for stack in ProtocolStack::ALL {
             let mut avail_samples = Vec::with_capacity(n_seeds);
@@ -1204,6 +1473,9 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
                             containment_pct: s.containment_pct,
                             quarantine_latency_s: s.half_life_s,
                         }
+                    }
+                    FaultScenario::TransitDelayAndCorrelation => {
+                        run_transit_delay_and_correlation_cell(stack, seed, &mut incidents)
                     }
                 };
                 avail_samples.push(cell.availability_pct);
@@ -1331,6 +1603,66 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         })
         .collect();
 
+    // 3b. Transit-delay bound & correlated multipath quorum sweep across all seeds.
+    struct TransitAccumEntry {
+        sweep_kind: String,
+        profile: String,
+        excess_delay_ns: f64,
+        excess_path_m: f64,
+        max_bound_rtt_ns: f64,
+        correlation_rho: f64,
+        rates: Vec<f64>,
+        analytical_rate: f64,
+    }
+    let mut transit_accum: BTreeMap<(String, String, u64, u64), TransitAccumEntry> =
+        BTreeMap::new();
+    for &seed in &seeds {
+        for (
+            sweep_kind,
+            profile,
+            excess_delay_ns,
+            excess_path_m,
+            max_bound_rtt_ns,
+            correlation_rho,
+            emp_rate,
+            analytical_rate,
+        ) in run_transit_and_correlation_for_seed(seed)
+        {
+            let key = (
+                sweep_kind.clone(),
+                profile.clone(),
+                (excess_delay_ns * 100.0).round() as u64,
+                (correlation_rho * 10_000.0).round() as u64,
+            );
+            let entry = transit_accum
+                .entry(key)
+                .or_insert_with(|| TransitAccumEntry {
+                    sweep_kind,
+                    profile,
+                    excess_delay_ns,
+                    excess_path_m,
+                    max_bound_rtt_ns,
+                    correlation_rho,
+                    rates: Vec::with_capacity(n_seeds),
+                    analytical_rate,
+                });
+            entry.rates.push(emp_rate);
+        }
+    }
+    let transit_and_correlation: Vec<TransitAndCorrelationRow> = transit_accum
+        .into_values()
+        .map(|e| TransitAndCorrelationRow {
+            sweep_kind: e.sweep_kind,
+            profile: e.profile,
+            excess_delay_ns: e.excess_delay_ns,
+            excess_path_m: e.excess_path_m,
+            max_bound_rtt_ns: e.max_bound_rtt_ns,
+            correlation_rho: e.correlation_rho,
+            acceptance_rate: MetricCi::from_samples(&e.rates),
+            analytical_rate: e.analytical_rate,
+        })
+        .collect();
+
     // 4. Latency & Wire Byte Budgets for delegation depths {1, 2, 3, 5, 10, 20}.
     let depths = [1usize, 2, 3, 5, 10, 20];
     let witness_count = 2usize;
@@ -1367,6 +1699,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
             p95_us: p95_ci,
             p99_us: p99_ci,
             compact_cbor_bytes: wire.compact_cbor_bytes,
+            compact_cbor_with_presence_bytes: wire.compact_cbor_with_presence_bytes,
             cbor_payload_bytes: wire.cbor_payload_bytes,
             jsonrpc_envelope_bytes: wire.jsonrpc_envelope_bytes,
         });
@@ -1395,6 +1728,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         fault_matrix,
         revocation_pareto,
         ranging_roc,
+        transit_and_correlation,
         latency_and_bytes,
         latency_cdfs,
         incidents,

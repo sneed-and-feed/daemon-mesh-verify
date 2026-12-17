@@ -82,10 +82,11 @@ fn fmt6(v: f64) -> String {
     format!("{v:.6}")
 }
 
-/// Write all five deterministic telemetry files into `out_dir`:
+/// Write all six deterministic telemetry files into `out_dir`:
 /// - `fault_matrix.csv`
 /// - `revocation_pareto.csv`
 /// - `ranging_roc.csv`
+/// - `transit_and_correlation.csv`
 /// - `latency_and_bytes.csv`
 /// - `incident_traces.jsonl`
 pub fn write_all_outputs(
@@ -98,6 +99,7 @@ pub fn write_all_outputs(
     write_fault_matrix(&out_dir.join("fault_matrix.csv"), meta, report)?;
     write_revocation_pareto(&out_dir.join("revocation_pareto.csv"), meta, report)?;
     write_ranging_roc(&out_dir.join("ranging_roc.csv"), meta, report)?;
+    write_transit_and_correlation(&out_dir.join("transit_and_correlation.csv"), meta, report)?;
     write_latency_and_bytes(&out_dir.join("latency_and_bytes.csv"), meta, report)?;
     write_incident_traces(&out_dir.join("incident_traces.jsonl"), report)?;
 
@@ -247,6 +249,49 @@ fn write_ranging_roc(
     Ok(())
 }
 
+fn write_transit_and_correlation(
+    path: &Path,
+    meta: &EvalMetadata,
+    report: &FullEvalReport,
+) -> Result<(), OutputError> {
+    let mut wtr = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_path(path)?;
+    wtr.write_record([
+        "seed_spec",
+        "git_sha",
+        "lean_toolchain",
+        "sweep_kind",
+        "profile",
+        "excess_delay_ns",
+        "excess_path_m",
+        "max_bound_rtt_ns",
+        "correlation_rho",
+        "acceptance_rate_mean",
+        "acceptance_rate_ci95",
+        "analytical_rate",
+    ])?;
+
+    for row in &report.transit_and_correlation {
+        wtr.write_record([
+            meta.seed_spec.as_str(),
+            meta.git_sha.as_str(),
+            meta.lean_toolchain.as_str(),
+            row.sweep_kind.as_str(),
+            row.profile.as_str(),
+            &fmt6(row.excess_delay_ns),
+            &fmt6(row.excess_path_m),
+            &fmt6(row.max_bound_rtt_ns),
+            &fmt6(row.correlation_rho),
+            &fmt6(row.acceptance_rate.mean),
+            &fmt6(row.acceptance_rate.ci95),
+            &format!("{:.10}", row.analytical_rate),
+        ])?;
+    }
+    wtr.flush()?;
+    Ok(())
+}
+
 fn write_latency_and_bytes(
     path: &Path,
     meta: &EvalMetadata,
@@ -268,6 +313,7 @@ fn write_latency_and_bytes(
         "p99_us_mean",
         "p99_us_ci95",
         "compact_cbor_bytes",
+        "compact_cbor_with_presence_bytes",
         "cbor_payload_bytes",
         "jsonrpc_envelope_bytes",
     ])?;
@@ -286,6 +332,7 @@ fn write_latency_and_bytes(
             &fmt6(row.p99_us.mean),
             &fmt6(row.p99_us.ci95),
             &row.compact_cbor_bytes.to_string(),
+            &row.compact_cbor_with_presence_bytes.to_string(),
             &row.cbor_payload_bytes.to_string(),
             &row.jsonrpc_envelope_bytes.to_string(),
         ])?;

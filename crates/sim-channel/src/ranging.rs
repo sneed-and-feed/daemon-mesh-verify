@@ -33,6 +33,13 @@ pub const NOMINAL_LEADING_EDGE_THRESHOLD_DB: f64 = 10.0;
 pub const NOMINAL_LOS_SNR_DB: f64 = 24.0;
 /// Log-normal indoor UWB shadowing standard deviation in dB (`arXiv:2104.11042`).
 pub const INDOOR_SHADOWING_SIGMA_DB: f64 = 3.2;
+/// Speed of light in vacuum expressed in meters per nanosecond (`299,792,458 m/s`).
+pub const SPEED_OF_LIGHT_M_PER_NS: f64 = 0.299_792_458;
+/// Nanosecond UWB distance-bounding RTT ceiling corresponding to a `~3.0 m` physical radius
+/// (`c * 20 ns / 2 = 2.9979 m`).
+pub const UWB_BOUND_RTT_3M_NS: f64 = 20.0;
+/// Millisecond software RTT ceiling (BLE/Wi-Fi/QUIC `5 ms = 5,000,000 ns`, `~749.5 km` flight path).
+pub const SOFTWARE_RTT_CEILING_NS: f64 = 5_000_000.0;
 
 /// Stochastic ranging error profiles (IEEE 802.15.4z HRP UWB literature parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -315,4 +322,334 @@ pub fn sample_witness_receipts(
     }
 
     (receipts, measurements)
+}
+
+/// Acklam rational approximation to the inverse standard normal CDF `Phi^{-1}(p)`
+/// (relative error `< 1.15e-9` over `0 < p < 1`).
+#[must_use]
+pub fn normal_inv_cdf(p: f64) -> f64 {
+    let p = p.clamp(1e-15, 1.0 - 1e-15);
+
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+/// Configuration for a shared-latent-factor correlated multipath witness quorum model
+/// parameterized by inter-witness correlation `rho in [0.0, 1.0)` (modeling shared
+/// multipath shadowing inside metallic enclosures, elevators, or narrow corridors).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CorrelatedQuorumConfig {
+    pub channel: RangingChannelConfig,
+    /// Inter-witness Gaussian-copula error correlation `rho in [0.0, 1.0)`.
+    pub correlation_rho: f64,
+    /// Required corroborating witness count `k`.
+    pub quorum_k: usize,
+    /// Total witness cohort size `n`.
+    pub quorum_n: usize,
+}
+
+/// Outcome of a single correlated multi-witness quorum ranging trial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorrelatedQuorumOutcome {
+    pub measurements: Vec<RangingMeasurement>,
+    pub accepted_witnesses: usize,
+    pub quorum_met: bool,
+    pub shared_factor_z: f64,
+}
+
+/// Analytical `k`-of-`n` quorum false-proximity probability under Gaussian-copula
+/// inter-witness correlation `rho in [0.0, 1.0)` with marginal single-link `p_far`.
+///
+/// Uses deterministic midpoint quadrature over the shared latent normal factor
+/// `Z_shared ~ N(0, 1)`, reducing exactly to `binomial_tail_at_least(k, n, p_far)` at
+/// `rho = 0` and converging monotonically toward `p_far` as `rho -> 1`.
+#[must_use]
+pub fn analytical_correlated_quorum_far(
+    k: usize,
+    n: usize,
+    single_link_p_far: f64,
+    rho: f64,
+) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    if k > n {
+        return 0.0;
+    }
+    let p = single_link_p_far.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return 1.0;
+    }
+    let rho_clamped = rho.clamp(0.0, 0.9999);
+    if rho_clamped <= 1e-12 {
+        return binomial_tail_at_least(k, n, p);
+    }
+
+    let z_thresh = normal_inv_cdf(p);
+    let sqrt_rho = rho_clamped.sqrt();
+    let sqrt_one_minus_rho = (1.0 - rho_clamped).sqrt();
+    let inv_sqrt_tau = 1.0 / std::f64::consts::TAU.sqrt();
+
+    // Deterministic midpoint integration over [-8.0, 8.0] (400 intervals, ds = 0.04).
+    let steps = 400usize;
+    let a = -8.0_f64;
+    let b = 8.0_f64;
+    let ds = (b - a) / (steps as f64);
+    let mut integral = 0.0;
+
+    for i in 0..steps {
+        let s = a + (i as f64 + 0.5) * ds;
+        let pdf = (-0.5 * s * s).exp() * inv_sqrt_tau;
+        let cond_z = (z_thresh - sqrt_rho * s) / sqrt_one_minus_rho;
+        let cond_p = normal_cdf(cond_z);
+        integral += pdf * binomial_tail_at_least(k, n, cond_p) * ds;
+    }
+
+    integral.clamp(0.0, 1.0)
+}
+
+/// Sample a correlated `k`-of-`n` multi-witness quorum trial using a Gaussian-copula
+/// shared latent factor over `ChaCha8Rng`:
+/// `Z_i = sqrt(rho) * Z_shared + sqrt(1 - rho) * eps_i`, where `Z_shared, eps_i ~ N(0, 1)`.
+///
+/// Preserves exact marginal single-link `FAR` and `FRR` for all `rho in [0.0, 1.0)` while
+/// capturing shared multipath shadowing across co-located witnesses.
+#[must_use]
+pub fn sample_correlated_quorum(
+    true_distance_cm: DistanceCm,
+    cfg: &CorrelatedQuorumConfig,
+    rng: &mut ChaCha8Rng,
+) -> CorrelatedQuorumOutcome {
+    let rho = cfg.correlation_rho.clamp(0.0, 0.9999);
+    let sqrt_rho = rho.sqrt();
+    let sqrt_one_minus_rho = (1.0 - rho).sqrt();
+    let shared_factor_z = sample_standard_normal(rng);
+
+    let p_far = effective_single_link_far(&cfg.channel);
+    let z_far_thresh = normal_inv_cdf(p_far);
+    let radius_cm = cfg.channel.radius_cm;
+    let nlos_db = cfg.channel.nlos_attenuation_db.max(0.0);
+
+    let mut measurements = Vec::with_capacity(cfg.quorum_n);
+    let mut accepted_witnesses = 0usize;
+
+    for _ in 0..cfg.quorum_n {
+        let eps = sample_standard_normal(rng);
+        let z_i = sqrt_rho * shared_factor_z + sqrt_one_minus_rho * eps;
+        let effective_snr_db = NOMINAL_LOS_SNR_DB - nlos_db + z_i * INDOOR_SHADOWING_SIGMA_DB;
+
+        let m = if true_distance_cm <= radius_cm {
+            if effective_snr_db < cfg.channel.leading_edge_threshold_db {
+                let bias_cm = rng.gen_range(80..=260);
+                RangingMeasurement {
+                    measured_distance_cm: radius_cm.saturating_add(bias_cm),
+                    detected: false,
+                    is_false_proximity: false,
+                    is_nlos_miss: true,
+                    effective_snr_db,
+                }
+            } else {
+                let jitter_cm: i64 = rng.gen_range(-8..=8);
+                let measured = (true_distance_cm as i64 + jitter_cm).clamp(0, radius_cm as i64);
+                RangingMeasurement {
+                    measured_distance_cm: measured as u64,
+                    detected: true,
+                    is_false_proximity: false,
+                    is_nlos_miss: false,
+                    effective_snr_db,
+                }
+            }
+        } else if p_far > 0.0 && (p_far >= 1.0 || z_i < z_far_thresh) {
+            let max_in_range = radius_cm.max(1);
+            let false_dist = rng.gen_range(40.min(max_in_range)..=max_in_range);
+            RangingMeasurement {
+                measured_distance_cm: false_dist,
+                detected: true,
+                is_false_proximity: true,
+                is_nlos_miss: false,
+                effective_snr_db,
+            }
+        } else {
+            let jitter_cm: i64 = rng.gen_range(-15..=15);
+            let measured = (true_distance_cm as i64 + jitter_cm).max((radius_cm + 1) as i64);
+            RangingMeasurement {
+                measured_distance_cm: measured as u64,
+                detected: true,
+                is_false_proximity: false,
+                is_nlos_miss: false,
+                effective_snr_db,
+            }
+        };
+
+        if m.detected && m.measured_distance_cm <= radius_cm {
+            accepted_witnesses += 1;
+        }
+        measurements.push(m);
+    }
+
+    CorrelatedQuorumOutcome {
+        measurements,
+        accepted_witnesses,
+        quorum_met: accepted_witnesses >= cfg.quorum_k,
+        shared_factor_z,
+    }
+}
+
+/// Configuration for a physical round-trip transit-delay bound verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransitBoundConfig {
+    /// Maximum accepted round-trip propagation time in nanoseconds.
+    pub max_bound_rtt_ns: f64,
+    /// Physical baseline separation between legitimate co-located endpoints in meters.
+    pub baseline_distance_m: f64,
+    /// Baseline processing/protocol turnaround floor in nanoseconds (`0.0` for calibrated UWB
+    /// hardware DS-TWR, `> 0.0` for software BLE/Wi-Fi/QUIC stack turnaround).
+    pub stack_turnaround_ns: f64,
+    /// Measurement timing jitter standard deviation in nanoseconds.
+    pub jitter_sigma_ns: f64,
+}
+
+impl TransitBoundConfig {
+    /// Calibrated nanosecond UWB distance-bounding verifier (`max_bound_rtt_ns = 20 ns`, `~3 m`).
+    #[must_use]
+    pub const fn uwb_distance_bound_3m() -> Self {
+        Self {
+            max_bound_rtt_ns: UWB_BOUND_RTT_3M_NS,
+            baseline_distance_m: 1.2,
+            stack_turnaround_ns: 0.0,
+            jitter_sigma_ns: 0.35,
+        }
+    }
+
+    /// Millisecond software RTT verifier (BLE/Wi-Fi/QUIC `5 ms` ceiling, `~749.5 km` light path).
+    #[must_use]
+    pub const fn software_rtt_5ms() -> Self {
+        Self {
+            max_bound_rtt_ns: SOFTWARE_RTT_CEILING_NS,
+            baseline_distance_m: 1.2,
+            stack_turnaround_ns: 1_200_000.0,
+            jitter_sigma_ns: 150_000.0,
+        }
+    }
+
+    /// Maximum physical radius implied by `max_bound_rtt_ns` (`c * max_bound_rtt_ns / 2`).
+    #[must_use]
+    pub fn max_bound_radius_m(&self) -> f64 {
+        excess_path_meters(self.max_bound_rtt_ns)
+    }
+}
+
+/// Deterministic outcome of evaluating a transit-delay bound check.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransitBoundOutcome {
+    pub excess_delay_ns: f64,
+    pub excess_path_m: f64,
+    pub measured_rtt_ns: f64,
+    pub implied_distance_m: f64,
+    pub accepted_within_bound: bool,
+}
+
+/// Convert excess round-trip transit delay `delta_t_ns` into physical excess path length
+/// `c * delta_t / 2` in meters (`c = 0.299792458 m/ns`).
+#[must_use]
+pub fn excess_path_meters(excess_delay_ns: f64) -> f64 {
+    0.5 * SPEED_OF_LIGHT_M_PER_NS * excess_delay_ns.max(0.0)
+}
+
+/// Convert one-way physical distance `distance_m` into round-trip light flight time `2d / c` (ns).
+#[must_use]
+pub fn round_trip_flight_ns(distance_m: f64) -> f64 {
+    2.0 * distance_m.max(0.0) / SPEED_OF_LIGHT_M_PER_NS
+}
+
+/// Evaluate the deterministic (zero-jitter) transit-delay bound for `excess_delay_ns`.
+#[must_use]
+pub fn evaluate_transit_delay_bound(
+    excess_delay_ns: f64,
+    cfg: &TransitBoundConfig,
+) -> TransitBoundOutcome {
+    let excess_ns = excess_delay_ns.max(0.0);
+    let excess_m = excess_path_meters(excess_ns);
+    let base_flight_ns = round_trip_flight_ns(cfg.baseline_distance_m);
+    let measured_rtt_ns = cfg.stack_turnaround_ns + base_flight_ns + excess_ns;
+    let implied_distance_m = cfg.baseline_distance_m.max(0.0) + excess_m;
+    TransitBoundOutcome {
+        excess_delay_ns: excess_ns,
+        excess_path_m: excess_m,
+        measured_rtt_ns,
+        implied_distance_m,
+        accepted_within_bound: measured_rtt_ns <= cfg.max_bound_rtt_ns,
+    }
+}
+
+/// Sample a noisy transit-delay bound verification trial deterministically from `ChaCha8Rng`.
+#[must_use]
+pub fn sample_transit_delay_bound(
+    excess_delay_ns: f64,
+    cfg: &TransitBoundConfig,
+    rng: &mut ChaCha8Rng,
+) -> TransitBoundOutcome {
+    let excess_ns = excess_delay_ns.max(0.0);
+    let excess_m = excess_path_meters(excess_ns);
+    let base_flight_ns = round_trip_flight_ns(cfg.baseline_distance_m);
+    let jitter_ns = sample_standard_normal(rng) * cfg.jitter_sigma_ns.max(0.0);
+    let measured_rtt_ns =
+        (cfg.stack_turnaround_ns + base_flight_ns + excess_ns + jitter_ns).max(0.0);
+    let implied_distance_m =
+        excess_path_meters((measured_rtt_ns - cfg.stack_turnaround_ns).max(0.0));
+    TransitBoundOutcome {
+        excess_delay_ns: excess_ns,
+        excess_path_m: excess_m,
+        measured_rtt_ns,
+        implied_distance_m,
+        accepted_within_bound: measured_rtt_ns <= cfg.max_bound_rtt_ns,
+    }
 }

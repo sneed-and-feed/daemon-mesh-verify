@@ -23,7 +23,7 @@ pub enum DifferentialError {
     },
     #[error("JSON parse error for golden vectors: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid golden vector schema version: expected `2.0.0`, found `{0}`")]
+    #[error("invalid golden vector schema version: expected `3.0.0`, found `{0}`")]
     SchemaVersion(String),
     #[error("vectorCount mismatch: header says {declared}, array has {actual}")]
     CountMismatch { declared: usize, actual: usize },
@@ -194,7 +194,7 @@ pub fn verify_vector_suite(
 }
 
 /// Construct a deterministic synthetic golden vector fixture suite covering `Permit`
-/// and all 19 canonical `DenyReason` variants for `cargo test -p sim-eval --lib`.
+/// and all 23 canonical `DenyReason` variants for `cargo test -p sim-eval --lib`.
 #[must_use]
 pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     let now = 5_000;
@@ -592,6 +592,69 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         cases.push((
             "syn-policy-forbid",
             "explicit policy forbid flag",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 20. RootEpochRollback
+    {
+        let mut st = base_state();
+        st.active_root_epoch = 2;
+        let mut req = base_req();
+        req.manifest_epoch = 1;
+        req.intent_root_epoch = 1;
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
+        cases.push((
+            "syn-root-epoch-rollback",
+            "manifest_epoch strictly behind active_root_epoch",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 21. RootEquivocation
+    {
+        let mut st = base_state();
+        st.root_equivocated = true;
+        let req = base_req();
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
+        cases.push((
+            "syn-root-equivocation",
+            "equal-epoch conflicting root manifests freeze high tier",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 22. RecoveryPending
+    {
+        let mut st = base_state();
+        st.recovery_pending = true;
+        st.recovery_start_epoch = 10;
+        st.recovery_delay_epochs = 72;
+        st.current_checkpoint_epoch = 20;
+        let req = base_req();
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
+        cases.push((
+            "syn-recovery-pending",
+            "active guardian recovery challenge window freezes high tier",
+            or,
+            st,
+            req,
+        ));
+    }
+    // 23. StaleRootManifest
+    {
+        let mut st = base_state();
+        st.active_root_epoch = 2;
+        let mut req = base_req();
+        req.manifest_epoch = 2;
+        req.intent_root_epoch = 1;
+        let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
+        cases.push((
+            "syn-stale-root-manifest",
+            "old-root high-tier intent rejected after epoch rotation",
             or,
             st,
             req,

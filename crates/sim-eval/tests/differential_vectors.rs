@@ -18,9 +18,13 @@ use std::path::PathBuf;
 
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DOMAIN_USER_PRESENCE, DaemonKeypair,
-    DecisionKind, DelegationBody, DenyReason, EpochHeader, IntentRequest, KeyRegistry, NodeState,
-    ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation, SignedWitnessReceipt, Tier,
-    UserPresenceBody, WitnessReceiptBody, blake3_cid, epoch_payload_hash, evaluate_intent,
+    DecisionKind, DelegationBody, DenyReason, EpochHeader, GuardianApprovalBody, GuardianClass,
+    GuardianEntry, IntentRequest, KeyRegistry, ListOracle, NodeState, OracleEntry,
+    RecoveryVetoBody, RootManifestBody, ScopeEntry, Sig, SignedDelegation, SignedGuardianApproval,
+    SignedRecoveryVeto, SignedRootManifest, SignedUserPresenceAttestation, SignedWitnessReceipt,
+    Tier, UserPresenceBody, WitnessReceiptBody, apply_recovery_veto, blake3_cid,
+    compute_successor_commitment, epoch_payload_hash, evaluate_intent, ingest_root_manifest,
+    verify_successor_commitment,
 };
 use sim_eval::{
     EMBEDDED_CEDAR_POLICY, EMBEDDED_CEDAR_SCHEMA, load_vector_suite, verify_vector_suite,
@@ -56,17 +60,17 @@ fn gate_5a_lean_rust_cedar_differential_parity() {
     let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
         .expect("policies/daemon.cedarschema and policies/daemon.cedar must validate strictly");
 
-    let report = verify_vector_suite(&suite, &engine, 560).unwrap_or_else(|err| {
+    let report = verify_vector_suite(&suite, &engine, 620).unwrap_or_else(|err| {
         panic!("Gate 5a differential parity check failed: {err}");
     });
     assert_eq!(
-        report.total_vectors, 570,
-        "expected 570 v0.0.4 Lean golden vectors, got {}",
+        report.total_vectors, 632,
+        "expected 632 v0.0.5 Lean golden vectors, got {}",
         report.total_vectors
     );
     assert_eq!(
-        report.distinct_deny_reasons, 19,
-        "expected all 19 canonical DenyReason variants in golden vectors, got {}",
+        report.distinct_deny_reasons, 23,
+        "expected all 23 canonical DenyReason variants in golden vectors, got {}",
         report.distinct_deny_reasons
     );
 
@@ -268,11 +272,14 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
 
     // Helper running a real CapabilityBundle through verify_to_symbolic_with_presence -> sim-core ->
     // Cedar 4.15.0 WITHOUT skipping digest verification or re-signing tampered payloads.
-    let assert_bridge_parity =
+    let assert_bridge_parity_full =
         |label: &str,
          bundle: &CapabilityBundle,
          state: &NodeState,
          eval_now: u64,
+         tier: Tier,
+         intent_root_epoch: u64,
+         manifest_epoch: u64,
          expected_decision: DecisionKind,
          expected_reason: Option<DenyReason>| {
             let (sym_chain, sym_witnesses, sym_presence, oracle) =
@@ -280,7 +287,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
             let req = IntentRequest {
                 request_id: 9001,
                 invoker: 3,
-                tier: Tier::High,
+                tier,
                 required_scope: vec![ScopeEntry {
                     action: 7,
                     resource_mask: 0x03,
@@ -292,8 +299,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
                 intent_challenge_hash: intent_challenge_cid.to_hash53(),
                 presence: sym_presence,
                 policy_forbid_flag: false,
-                intent_root_epoch: 0,
-                manifest_epoch: 0,
+                intent_root_epoch,
+                manifest_epoch,
             };
 
             let core_receipt = evaluate_intent(&oracle, state, &req);
@@ -321,6 +328,26 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
             assert_eq!(
                 core_receipt, cedar_receipt,
                 "[{label}] PolicyReceipt parity mismatch between sim-core and Cedar 4.15.0"
+            );
+        };
+
+    let assert_bridge_parity =
+        |label: &str,
+         bundle: &CapabilityBundle,
+         state: &NodeState,
+         eval_now: u64,
+         expected_decision: DecisionKind,
+         expected_reason: Option<DenyReason>| {
+            assert_bridge_parity_full(
+                label,
+                bundle,
+                state,
+                eval_now,
+                Tier::High,
+                0,
+                0,
+                expected_decision,
+                expected_reason,
             );
         };
 
@@ -518,8 +545,248 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         Some(DenyReason::InvalidUserPresence),
     );
 
+    // -----------------------------------------------------------------------
+    // Cases 14-18: Real Ed25519 + BLAKE3 Owner-Root Epoch & Recovery Flows
+    // -----------------------------------------------------------------------
+    let kp_root_succ1 = DaemonKeypair::from_u64_seed(10, seed);
+    let kp_root_succ2 = DaemonKeypair::from_u64_seed(11, seed);
+    let kp_guardian_human = DaemonKeypair::from_u64_seed(401, seed);
+    let kp_guardian_device = DaemonKeypair::from_u64_seed(402, seed);
+    let mut root_registry = registry.clone();
+    root_registry.register_keypair(&kp_root_succ1);
+    root_registry.register_keypair(&kp_root_succ2);
+    root_registry.register_keypair(&kp_guardian_human);
+    root_registry.register_keypair(&kp_guardian_device);
+
+    let commit_e1 = compute_successor_commitment(&kp_root_succ1.public_key_bytes());
+    let commit_e2 = compute_successor_commitment(&kp_root_succ2.public_key_bytes());
+    assert!(verify_successor_commitment(
+        &kp_root_succ1.public_key_bytes(),
+        &commit_e1
+    ));
+    assert!(!verify_successor_commitment(
+        &kp_root_succ2.public_key_bytes(),
+        &commit_e1
+    ));
+
+    let guardians = vec![
+        GuardianEntry {
+            did: 401,
+            gclass: GuardianClass::Human,
+        },
+        GuardianEntry {
+            did: 402,
+            gclass: GuardianClass::Device,
+        },
+    ];
+
+    let signed_m0 = SignedRootManifest::sign(
+        &kp_root,
+        RootManifestBody {
+            epoch: 0,
+            root_did: 1,
+            prev_manifest_cid: None,
+            successor_commitment: commit_e1,
+            guardians: guardians.clone(),
+            guardian_threshold: 2,
+            carried_devices: vec![2, 3],
+            recovery_delay_epochs: 72,
+            veto_cooldown_epochs: 24,
+        },
+    )
+    .expect("sign genesis root manifest");
+    let m0_cbor = signed_m0.encode_dag_cbor().expect("encode m0 DAG-CBOR");
+    let decoded_m0 = SignedRootManifest::decode_dag_cbor(&m0_cbor).expect("decode m0 DAG-CBOR");
+    decoded_m0
+        .verify_with_registry(&root_registry)
+        .expect("verify genesis root manifest Ed25519 + BLAKE3");
+
+    let signed_m1 = SignedRootManifest::sign(
+        &kp_root_succ1,
+        RootManifestBody {
+            epoch: 1,
+            root_did: 10,
+            prev_manifest_cid: Some(signed_m0.cid),
+            successor_commitment: commit_e2,
+            guardians: guardians.clone(),
+            guardian_threshold: 2,
+            carried_devices: vec![2, 3],
+            recovery_delay_epochs: 72,
+            veto_cooldown_epochs: 24,
+        },
+    )
+    .expect("sign epoch-1 root manifest");
+    let m1_cbor = signed_m1.encode_dag_cbor().expect("encode m1 DAG-CBOR");
+    let decoded_m1 = SignedRootManifest::decode_dag_cbor(&m1_cbor).expect("decode m1 DAG-CBOR");
+    decoded_m1
+        .verify_with_registry(&root_registry)
+        .expect("verify epoch-1 root manifest Ed25519 + BLAKE3");
+
+    // Conflicting equal-epoch manifest at epoch 1 (different carried_devices -> distinct BLAKE3 CID).
+    let signed_m1_conflict = SignedRootManifest::sign(
+        &kp_root_succ1,
+        RootManifestBody {
+            epoch: 1,
+            root_did: 10,
+            prev_manifest_cid: Some(signed_m0.cid),
+            successor_commitment: commit_e2,
+            guardians,
+            guardian_threshold: 2,
+            carried_devices: vec![2],
+            recovery_delay_epochs: 72,
+            veto_cooldown_epochs: 24,
+        },
+    )
+    .expect("sign conflicting epoch-1 root manifest");
+    signed_m1_conflict
+        .verify_with_registry(&root_registry)
+        .expect("verify conflicting epoch-1 manifest");
+    assert_ne!(signed_m1.cid, signed_m1_conflict.cid);
+
+    // Also verify real Ed25519 + BLAKE3 SignedGuardianApproval and SignedRecoveryVeto round-trips.
+    let signed_approval_h = SignedGuardianApproval::sign(
+        &kp_guardian_human,
+        GuardianApprovalBody {
+            guardian: 401,
+            target_epoch: 1,
+            target_manifest_cid: signed_m1.cid,
+        },
+    )
+    .expect("sign human guardian approval");
+    SignedGuardianApproval::decode_dag_cbor(
+        &signed_approval_h
+            .encode_dag_cbor()
+            .expect("encode approval"),
+    )
+    .expect("decode approval")
+    .verify_with_registry(&root_registry)
+    .expect("verify human guardian approval");
+
+    let signed_veto = SignedRecoveryVeto::sign(
+        &kp_root_succ1,
+        RecoveryVetoBody {
+            root_did: 10,
+            epoch: 1,
+            target_manifest_cid: signed_m1_conflict.cid,
+            veto_checkpoint_epoch: 45,
+        },
+    )
+    .expect("sign recovery veto");
+    SignedRecoveryVeto::decode_dag_cbor(&signed_veto.encode_dag_cbor().expect("encode veto"))
+        .expect("decode veto")
+        .verify_with_registry(&root_registry)
+        .expect("verify recovery veto");
+
+    let sym_m0 = decoded_m0.to_symbolic();
+    let sym_m1 = decoded_m1.to_symbolic();
+    let sym_m1_conflict = signed_m1_conflict.to_symbolic();
+    let sym_veto = signed_veto.to_symbolic();
+    let root_oracle = ListOracle::new(vec![
+        OracleEntry {
+            signer: sym_m0.root_did,
+            payload_hash: sym_m0.sig.payload_hash,
+        },
+        OracleEntry {
+            signer: sym_m1.root_did,
+            payload_hash: sym_m1.sig.payload_hash,
+        },
+        OracleEntry {
+            signer: sym_m1_conflict.root_did,
+            payload_hash: sym_m1_conflict.sig.payload_hash,
+        },
+        OracleEntry {
+            signer: sym_veto.root_did,
+            payload_hash: sym_veto.sig.payload_hash,
+        },
+    ]);
+
+    let (st_after_m0, ev0) = ingest_root_manifest(&root_oracle, &base_state, &sym_m0);
+    assert!(ev0.is_none());
+    let (epoch1_state, ev1) = ingest_root_manifest(&root_oracle, &st_after_m0, &sym_m1);
+    assert!(ev1.is_none());
+    assert_eq!(epoch1_state.active_root_epoch, 1);
+
+    let (equivocated_state, eq_ev) =
+        ingest_root_manifest(&root_oracle, &epoch1_state, &sym_m1_conflict);
+    assert!(eq_ev.is_some());
+    assert!(equivocated_state.root_equivocated);
+
+    // Case 14: Root epoch rollback (manifest_epoch 0 < active_root_epoch 1) -> RootEpochRollback
+    assert_bridge_parity_full(
+        "root-epoch-rollback",
+        &valid_bundle,
+        &epoch1_state,
+        now,
+        Tier::High,
+        0,
+        0,
+        DecisionKind::Deny,
+        Some(DenyReason::RootEpochRollback),
+    );
+
+    // Case 15: Root equivocation freeze (conflicting signed epoch-1 manifests) -> RootEquivocation
+    assert_bridge_parity_full(
+        "root-equivocation-freeze",
+        &valid_bundle,
+        &equivocated_state,
+        now,
+        Tier::High,
+        1,
+        1,
+        DecisionKind::Deny,
+        Some(DenyReason::RootEquivocation),
+    );
+
+    // Case 16: Pending guardian recovery challenge window (elapsed 35 < 72) -> RecoveryPending
+    let mut pending_state = epoch1_state.clone();
+    pending_state.recovery_pending = true;
+    pending_state.recovery_start_epoch = 10;
+    pending_state.current_checkpoint_epoch = 45;
+    assert_bridge_parity_full(
+        "recovery-pending-high-tier",
+        &valid_bundle,
+        &pending_state,
+        now,
+        Tier::High,
+        1,
+        1,
+        DecisionKind::Deny,
+        Some(DenyReason::RecoveryPending),
+    );
+    // Verify real Ed25519-signed recovery veto cancels pending_state and emits RootFaultEvidence.
+    let (vetoed_state, veto_ev) = apply_recovery_veto(&root_oracle, &pending_state, 10, &sym_veto);
+    assert!(veto_ev.is_some());
+    assert!(!vetoed_state.recovery_pending);
+    assert_eq!(vetoed_state.last_veto_epoch, Some(45));
+
+    // Case 17: Old-root Tier::High denied after epoch-1 rotation -> StaleRootManifest
+    assert_bridge_parity_full(
+        "old-root-high-tier-denied",
+        &valid_bundle,
+        &epoch1_state,
+        now,
+        Tier::High,
+        0,
+        1,
+        DecisionKind::Deny,
+        Some(DenyReason::StaleRootManifest),
+    );
+
+    // Case 18: Old-root Tier::Low grandfathered carry-forward after epoch-1 rotation -> Permit
+    assert_bridge_parity_full(
+        "old-root-low-tier-grandfathered",
+        &valid_bundle,
+        &epoch1_state,
+        now,
+        Tier::Low,
+        0,
+        1,
+        DecisionKind::Permit,
+        None,
+    );
+
     println!(
-        "Gate 5a Crypto Bridge PASS: 13/13 real Ed25519 + BLAKE3 + CompactCborBundle ({} B no-presence / {} B with-presence) scenarios achieved 100% Decision & DenyReason parity across sim-core and cedar-policy 4.15.0",
+        "Gate 5a Crypto Bridge PASS: 18/18 real Ed25519 + BLAKE3 + CompactCborBundle ({} B no-presence / {} B with-presence) + Owner-Root flows achieved 100% Decision & DenyReason parity across sim-core and cedar-policy 4.15.0",
         compact_bytes.len(),
         compact_with_presence_bytes.len()
     );

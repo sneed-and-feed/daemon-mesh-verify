@@ -82,11 +82,12 @@ fn fmt6(v: f64) -> String {
     format!("{v:.6}")
 }
 
-/// Write all six deterministic telemetry files into `out_dir`:
+/// Write all seven deterministic telemetry files into `out_dir`:
 /// - `fault_matrix.csv`
 /// - `revocation_pareto.csv`
 /// - `ranging_roc.csv`
 /// - `transit_and_correlation.csv`
+/// - `root_recovery.csv`
 /// - `latency_and_bytes.csv`
 /// - `incident_traces.jsonl`
 pub fn write_all_outputs(
@@ -100,6 +101,7 @@ pub fn write_all_outputs(
     write_revocation_pareto(&out_dir.join("revocation_pareto.csv"), meta, report)?;
     write_ranging_roc(&out_dir.join("ranging_roc.csv"), meta, report)?;
     write_transit_and_correlation(&out_dir.join("transit_and_correlation.csv"), meta, report)?;
+    write_root_recovery(&out_dir.join("root_recovery.csv"), meta, report)?;
     write_latency_and_bytes(&out_dir.join("latency_and_bytes.csv"), meta, report)?;
     write_incident_traces(&out_dir.join("incident_traces.jsonl"), report)?;
 
@@ -286,6 +288,59 @@ fn write_transit_and_correlation(
             &fmt6(row.acceptance_rate.mean),
             &fmt6(row.acceptance_rate.ci95),
             &format!("{:.10}", row.analytical_rate),
+        ])?;
+    }
+    wtr.flush()?;
+    Ok(())
+}
+
+fn write_root_recovery(
+    path: &Path,
+    meta: &EvalMetadata,
+    report: &FullEvalReport,
+) -> Result<(), OutputError> {
+    let mut wtr = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_path(path)?;
+    wtr.write_record([
+        "seed_spec",
+        "git_sha",
+        "lean_toolchain",
+        "regime",
+        "recovery_path",
+        "partition_hours",
+        "challenge_window_epochs",
+        "exposure_window_hours_mean",
+        "exposure_window_hours_ci95",
+        "owner_containment_pct_mean",
+        "owner_containment_pct_ci95",
+        "high_tier_freeze_pct_mean",
+        "high_tier_freeze_pct_ci95",
+        "unauthorized_recovery_pct_mean",
+        "unauthorized_recovery_pct_ci95",
+        "recovery_heal_pct_mean",
+        "recovery_heal_pct_ci95",
+    ])?;
+
+    for row in &report.root_recovery {
+        wtr.write_record([
+            meta.seed_spec.as_str(),
+            meta.git_sha.as_str(),
+            meta.lean_toolchain.as_str(),
+            row.regime.as_str(),
+            row.recovery_path.as_str(),
+            &row.partition_hours.to_string(),
+            &row.challenge_window_epochs.to_string(),
+            &fmt6(row.exposure_window_hours.mean),
+            &fmt6(row.exposure_window_hours.ci95),
+            &fmt6(row.owner_containment_pct.mean),
+            &fmt6(row.owner_containment_pct.ci95),
+            &fmt6(row.high_tier_freeze_pct.mean),
+            &fmt6(row.high_tier_freeze_pct.ci95),
+            &fmt6(row.unauthorized_recovery_pct.mean),
+            &fmt6(row.unauthorized_recovery_pct.ci95),
+            &fmt6(row.recovery_heal_pct.mean),
+            &fmt6(row.recovery_heal_pct.ci95),
         ])?;
     }
     wtr.flush()?;

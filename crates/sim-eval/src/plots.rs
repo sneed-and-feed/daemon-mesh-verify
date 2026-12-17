@@ -1,6 +1,6 @@
 //! Deterministic pure-Rust `plotters` SVG chart generation (`--plots`).
 //!
-//! Emits four byte-reproducible SVG charts under `<out_dir>/charts/`:
+//! Emits five byte-reproducible SVG charts under `<out_dir>/charts/`:
 //! 1. `ranging_roc.svg`: Stochastic False-Proximity Rate (FAR) vs. Benign NLOS FRR
 //!    across `BaselineHrp`, `TimeHoppedDsTwr`, and `MultiWitnessQuorum (2-of-3)`.
 //! 2. `revocation_pareto.svg`: Capability TTL vs. Exposure Window & CRDT Revocation
@@ -8,6 +8,8 @@
 //! 3. `latency_cdf.svg`: Empirical Admission Latency CDF across delegation depths 1–20.
 //! 4. `transit_and_correlation.svg`: Nanosecond UWB Distance-Bounding vs. 5 ms Software RTT
 //!    and Inter-Witness Correlated Multipath Quorum FAR Degradation (`rho ∈ [0, 0.95]`).
+//! 5. `root_recovery.svg`: Owner-Root Compromise Recovery Exposure Window (hours) and
+//!    Owner Containment / Split-Brain Freeze (%) across `partition_hours ∈ {0, 6, 24, 72, 168}`.
 
 use std::fs;
 use std::path::Path;
@@ -28,7 +30,7 @@ pub enum PlotError {
     Render(String),
 }
 
-/// Generate all four deterministic SVG charts into `<out_dir>/charts/`.
+/// Generate all five deterministic SVG charts into `<out_dir>/charts/`.
 pub fn generate_all_charts(out_dir: &Path, report: &FullEvalReport) -> Result<(), PlotError> {
     let charts_dir = out_dir.join("charts");
     fs::create_dir_all(&charts_dir)?;
@@ -50,6 +52,9 @@ pub fn generate_all_charts(out_dir: &Path, report: &FullEvalReport) -> Result<()
         charts_dir.join("transit_and_correlation.svg"),
         transit_svg.as_bytes(),
     )?;
+
+    let root_svg = render_root_recovery_svg(report)?;
+    fs::write(charts_dir.join("root_recovery.svg"), root_svg.as_bytes())?;
 
     Ok(())
 }
@@ -508,6 +513,199 @@ fn render_transit_and_correlation_svg(report: &FullEvalReport) -> Result<String,
             .background_style(WHITE.mix(0.85))
             .border_style(BLACK)
             .position(SeriesLabelPosition::LowerRight)
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        root.present()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+    }
+    Ok(svg)
+}
+
+/// Render `root_recovery.svg` (2-panel side-by-side chart):
+/// - Left: Root fault exposure / recovery latency (hours) vs. partition duration (`0..168 h`),
+///   contrasting 0-epoch `OwnerSuccessorFastPath` against 72-epoch `GuardianQuorumRecovery`
+///   and the honest `ByzantineRootHolder_IsolatedPartition` losing curve.
+/// - Right: Owner containment / race win rate (%) & deterministic `SplitBrainPartition`
+///   `Tier::High` freeze rate (%) across `partition_hours ∈ {0, 6, 24, 72, 168}`.
+fn render_root_recovery_svg(report: &FullEvalReport) -> Result<String, PlotError> {
+    let mut svg = String::new();
+    {
+        let root = SVGBackend::with_string(&mut svg, (1_180, 520)).into_drawing_area();
+        root.fill(&WHITE)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let (left, right) = root.split_horizontally(590);
+
+        // Left panel: Exposure / Recovery Latency (hours) vs. Partition Duration (hours).
+        let mut left_chart = ChartBuilder::on(&left)
+            .caption(
+                "Root Rotation Exposure Window vs. Partition Duration (0..168 h)",
+                ("sans-serif", 16),
+            )
+            .margin(18)
+            .x_label_area_size(48)
+            .y_label_area_size(64)
+            .build_cartesian_2d(0.0_f64..175.0_f64, 0.0_f64..260.0_f64)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        left_chart
+            .configure_mesh()
+            .x_desc("Network / Isolation Partition Duration (hours)")
+            .y_desc("Exposure / Recovery Latency (hours)")
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let ref_color = RGBColor(120, 120, 120);
+        left_chart
+            .draw_series(LineSeries::new(
+                vec![(0.0, 72.0), (175.0, 72.0)],
+                ref_color.stroke_width(2),
+            ))
+            .map_err(|e| PlotError::Render(e.to_string()))?
+            .label("72-epoch Guardian Challenge Window (72 h)")
+            .legend(move |(x, y)| {
+                PathElement::new(vec![(x, y), (x + 20, y)], ref_color.stroke_width(2))
+            });
+
+        let exposure_series = [
+            (
+                "OwnerSuccessorFastPath",
+                "OwnerSuccessorFastPath (0-ep, Mesh Gossip)",
+                RGBColor(44, 160, 44),
+            ),
+            (
+                "ByzantineRootHolder_SuccessorRace",
+                "ByzantineRootHolder Successor Race (0-ep)",
+                RGBColor(31, 119, 180),
+            ),
+            (
+                "GuardianQuorumRecovery_LostRoot",
+                "GuardianQuorumRecovery Lost Root (72-ep)",
+                RGBColor(255, 127, 14),
+            ),
+            (
+                "ByzantineRootHolder_IsolatedPartition",
+                "ByzantineRootHolder Isolated Device (No Gossip)",
+                RGBColor(214, 39, 40),
+            ),
+        ];
+
+        for (regime, label, color) in exposure_series {
+            let mut pts: Vec<(f64, f64)> = report
+                .root_recovery
+                .iter()
+                .filter(|r| r.regime == regime)
+                .map(|r| {
+                    (
+                        r.partition_hours as f64,
+                        r.exposure_window_hours.mean.clamp(0.0, 260.0),
+                    )
+                })
+                .collect();
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            left_chart
+                .draw_series(LineSeries::new(pts.clone(), color.stroke_width(3)))
+                .map_err(|e| PlotError::Render(e.to_string()))?
+                .label(label)
+                .legend(move |(x, y)| {
+                    PathElement::new(vec![(x, y), (x + 20, y)], color.stroke_width(3))
+                });
+
+            left_chart
+                .draw_series(pts.into_iter().map(|p| Circle::new(p, 4, color.filled())))
+                .map_err(|e| PlotError::Render(e.to_string()))?;
+        }
+
+        left_chart
+            .configure_series_labels()
+            .background_style(WHITE.mix(0.85))
+            .border_style(BLACK)
+            .position(SeriesLabelPosition::UpperLeft)
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        // Right panel: Containment / Race Win Rate (%) & Split-Brain Freeze (%) vs. Partition Duration.
+        let mut right_chart = ChartBuilder::on(&right)
+            .caption(
+                "Owner Containment, Race Win & Split-Brain Freeze (%) vs. Partition",
+                ("sans-serif", 16),
+            )
+            .margin(18)
+            .x_label_area_size(48)
+            .y_label_area_size(64)
+            .build_cartesian_2d(0.0_f64..175.0_f64, -5.0_f64..108.0_f64)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        right_chart
+            .configure_mesh()
+            .x_desc("Network / Isolation Partition Duration (hours)")
+            .y_desc("Containment / Freeze Rate (%)")
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let containment_series = [
+            (
+                "OwnerSuccessorFastPath",
+                false,
+                "OwnerSuccessorFastPath Containment (%)",
+                RGBColor(44, 160, 44),
+            ),
+            (
+                "SplitBrainPartition",
+                true,
+                "SplitBrainPartition Tier::High Freeze (%)",
+                RGBColor(148, 103, 189),
+            ),
+            (
+                "ByzantineRootHolder_IsolatedPartition",
+                false,
+                "ByzantineRootHolder Isolated Partition (%)",
+                RGBColor(255, 127, 14),
+            ),
+            (
+                "ByzantineRootHolder_GuardianRace_NoSuccessor",
+                false,
+                "GuardianRace No-Successor Win (%) [Veto]",
+                RGBColor(214, 39, 40),
+            ),
+        ];
+
+        for (regime, plot_freeze, label, color) in containment_series {
+            let mut pts: Vec<(f64, f64)> = report
+                .root_recovery
+                .iter()
+                .filter(|r| r.regime == regime)
+                .map(|r| {
+                    let y = if plot_freeze {
+                        r.high_tier_freeze_pct.mean
+                    } else {
+                        r.owner_containment_pct.mean
+                    };
+                    (r.partition_hours as f64, y.clamp(0.0, 100.0))
+                })
+                .collect();
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            right_chart
+                .draw_series(LineSeries::new(pts.clone(), color.stroke_width(3)))
+                .map_err(|e| PlotError::Render(e.to_string()))?
+                .label(label)
+                .legend(move |(x, y)| {
+                    PathElement::new(vec![(x, y), (x + 20, y)], color.stroke_width(3))
+                });
+
+            right_chart
+                .draw_series(pts.into_iter().map(|p| Circle::new(p, 4, color.filled())))
+                .map_err(|e| PlotError::Render(e.to_string()))?;
+        }
+
+        right_chart
+            .configure_series_labels()
+            .background_style(WHITE.mix(0.85))
+            .border_style(BLACK)
+            .position(SeriesLabelPosition::LowerLeft)
             .draw()
             .map_err(|e| PlotError::Render(e.to_string()))?;
 

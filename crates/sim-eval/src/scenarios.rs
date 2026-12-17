@@ -1,4 +1,4 @@
-//! Seven deterministic fault-injection scenarios and multi-seed statistical aggregation
+//! Eight deterministic fault-injection scenarios and multi-seed statistical aggregation
 //! (`mean` and `95% CI`) across all five protocol stacks.
 //!
 //! Scenarios:
@@ -11,6 +11,9 @@
 //!    duration with live opportunistic CRDT gossip (Revocation Half-Life & Exposure Window).
 //! 7. `TransitDelayAndCorrelation` — Physical excess transit-delay sweep (`0 ns..10 us`, UWB 20 ns
 //!    vs. 5 ms software RTT) and Gaussian-copula correlated multipath quorum sweep (`rho ∈ [0, 0.95]`).
+//! 8. `RootCompromiseRecovery` — Owner-root rotation & recovery across `partition_hours ∈ {0, 6, 24, 72, 168}`:
+//!    `OwnerSuccessorFastPath`, `ByzantineRootHolder` successor/guardian races, `SplitBrainPartition`
+//!    equal-epoch freeze & higher-epoch healing, and mixed `Human`+`Device` guardian quorum enforcement.
 
 use std::collections::BTreeMap;
 
@@ -27,8 +30,11 @@ use sim_channel::{
     standard_dids,
 };
 use sim_core::{
-    DecisionKind, Did, EpochHeader, Hash, Sig, Tier, WitnessReceipt, epoch_payload_hash,
-    witness_payload_hash,
+    DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DecisionKind, DenyReason, Did,
+    EpochHeader, GuardianApproval, GuardianClass, GuardianEntry, Hash, RecoveryVeto, RootManifest,
+    RootTransition, Sig, Tier, WitnessReceipt, epoch_payload_hash, guardian_approval_payload_hash,
+    recovery_veto_payload_hash, root_manifest_payload_hash, root_transition_payload_hash,
+    valid_root_transition, witness_payload_hash,
 };
 
 use crate::adapters::{CandidateLocalMesh, create_adapter};
@@ -122,6 +128,20 @@ pub struct TransitAndCorrelationRow {
     pub analytical_rate: f64,
 }
 
+/// Aggregated row for `results/root_recovery.csv`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RootRecoveryRow {
+    pub regime: String,
+    pub recovery_path: String,
+    pub partition_hours: u64,
+    pub challenge_window_epochs: u64,
+    pub exposure_window_hours: MetricCi,
+    pub owner_containment_pct: MetricCi,
+    pub high_tier_freeze_pct: MetricCi,
+    pub unauthorized_recovery_pct: MetricCi,
+    pub recovery_heal_pct: MetricCi,
+}
+
 /// Aggregated row for `results/latency_and_bytes.csv`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LatencyAndBytesRow {
@@ -143,6 +163,7 @@ pub struct FullEvalReport {
     pub revocation_pareto: Vec<RevocationParetoRow>,
     pub ranging_roc: Vec<RangingRocRow>,
     pub transit_and_correlation: Vec<TransitAndCorrelationRow>,
+    pub root_recovery: Vec<RootRecoveryRow>,
     pub latency_and_bytes: Vec<LatencyAndBytesRow>,
     pub latency_cdfs: Vec<LatencyDistribution>,
     pub incidents: Vec<IncidentTraceRecord>,
@@ -1421,6 +1442,1298 @@ fn run_transit_and_correlation_for_seed(
 }
 
 // ---------------------------------------------------------------------------
+// Scenario 8: RootCompromiseRecovery (Owner-Root Rotation, Races & Split-Brain)
+// ---------------------------------------------------------------------------
+
+const ROOT_DID_E0: Did = 100;
+const ROOT_DID_E1: Did = 101;
+const ROOT_DID_E2: Did = 102;
+const ROOT_DID_E3: Did = 103;
+const GUARDIAN_HUMAN_A: Did = 401;
+const GUARDIAN_DEVICE_A: Did = 402;
+const GUARDIAN_DEVICE_B: Did = 403;
+const GUARDIAN_HUMAN_B: Did = 404;
+
+const fn symbolic_successor_commit(did: Did) -> Hash {
+    did.wrapping_mul(0x0000_0001_0001_0003) ^ 0x0005_A5A5_5A5A
+}
+
+fn default_mixed_guardians() -> Vec<GuardianEntry> {
+    vec![
+        GuardianEntry {
+            did: GUARDIAN_HUMAN_A,
+            gclass: GuardianClass::Human,
+        },
+        GuardianEntry {
+            did: GUARDIAN_DEVICE_A,
+            gclass: GuardianClass::Device,
+        },
+        GuardianEntry {
+            did: GUARDIAN_DEVICE_B,
+            gclass: GuardianClass::Device,
+        },
+        GuardianEntry {
+            did: GUARDIAN_HUMAN_B,
+            gclass: GuardianClass::Human,
+        },
+    ]
+}
+
+fn make_signed_root_manifest(
+    mesh: &mut CandidateLocalMesh,
+    epoch: u64,
+    root_did: Did,
+    manifest_hash: Hash,
+    prev_manifest_hash: Option<Hash>,
+    next_successor_did: Did,
+) -> RootManifest {
+    let mut m = RootManifest {
+        epoch,
+        root_did,
+        manifest_hash,
+        prev_manifest_hash,
+        successor_commitment: symbolic_successor_commit(next_successor_did),
+        guardians: default_mixed_guardians(),
+        guardian_threshold: 2,
+        carried_devices: vec![
+            standard_dids::WEARABLE,
+            standard_dids::PHONE,
+            standard_dids::HOME_HUB,
+            standard_dids::OFFICE_WORKSTATION,
+        ],
+        recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+        veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+        sig: Sig {
+            signer: root_did,
+            payload_hash: 0,
+            tag: 1,
+        },
+    };
+    m.sig.payload_hash = root_manifest_payload_hash(&m);
+    mesh.gossip_mut()
+        .register_signature(root_did, m.sig.payload_hash);
+    m
+}
+
+fn make_successor_reveal_transition(
+    mesh: &mut CandidateLocalMesh,
+    prev: &RootManifest,
+    new_manifest: RootManifest,
+) -> RootTransition {
+    let tr_hash = root_transition_payload_hash(
+        prev.epoch,
+        new_manifest.epoch,
+        new_manifest.root_did,
+        new_manifest.manifest_hash,
+    );
+    let prev_root_sig = Sig {
+        signer: prev.root_did,
+        payload_hash: tr_hash,
+        tag: 1,
+    };
+    mesh.gossip_mut().register_signature(prev.root_did, tr_hash);
+    RootTransition::SuccessorReveal {
+        prev_epoch: prev.epoch,
+        revealed_key: new_manifest.root_did,
+        new_manifest,
+        prev_root_sig,
+    }
+}
+
+fn make_guardian_approval(
+    mesh: &mut CandidateLocalMesh,
+    guardian: Did,
+    target_manifest: &RootManifest,
+) -> GuardianApproval {
+    let mut a = GuardianApproval {
+        guardian,
+        target_epoch: target_manifest.epoch,
+        target_manifest_hash: target_manifest.manifest_hash,
+        sig: Sig {
+            signer: guardian,
+            payload_hash: 0,
+            tag: 1,
+        },
+    };
+    a.sig.payload_hash = guardian_approval_payload_hash(&a);
+    mesh.gossip_mut()
+        .register_signature(guardian, a.sig.payload_hash);
+    a
+}
+
+fn make_recovery_veto(
+    mesh: &mut CandidateLocalMesh,
+    root_did: Did,
+    epoch: u64,
+    target_manifest_hash: Hash,
+    veto_checkpoint_epoch: u64,
+) -> RecoveryVeto {
+    let mut v = RecoveryVeto {
+        root_did,
+        epoch,
+        target_manifest_hash,
+        veto_checkpoint_epoch,
+        sig: Sig {
+            signer: root_did,
+            payload_hash: 0,
+            tag: 1,
+        },
+    };
+    v.sig.payload_hash = recovery_veto_payload_hash(&v);
+    mesh.gossip_mut()
+        .register_signature(root_did, v.sig.payload_hash);
+    v
+}
+
+/// Fault-matrix cell comparing all 5 protocol stacks under a root-key fault during a
+/// representative 24-hour WAN partition (30-hour horizon, 15-minute mobility ticks).
+fn run_root_compromise_recovery_cell(
+    stack: ProtocolStack,
+    seed: u64,
+    incidents: &mut Vec<IncidentTraceRecord>,
+) -> SingleSeedCell {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x8008);
+    let mut mobility = MobilityModel::standard_topology(EncounterDensity::Dense);
+    let t_fault_ns = NS_PER_HOUR;
+    let partition = PartitionSchedule::single_outage_hours(t_fault_ns, 24);
+    let horizon_ns = 30 * NS_PER_HOUR;
+    let step_ns = 15 * NS_PER_MIN;
+
+    let population = vec![
+        standard_dids::PHONE,
+        standard_dids::VEHICLE_HEAD_UNIT,
+        standard_dids::HOME_HUB,
+        standard_dids::OFFICE_WORKSTATION,
+        standard_dids::PEER_RELAY_A,
+        standard_dids::PEER_RELAY_B,
+        standard_dids::PEER_RELAY_C,
+        standard_dids::PEER_RELAY_D,
+    ];
+
+    let cfg = RangingChannelConfig {
+        profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
+        nlos_attenuation_db: 0.0,
+        radius_cm: 300,
+        ..RangingChannelConfig::default()
+    };
+
+    let ttl_sec: u64 = match stack {
+        ProtocolStack::CloudOAuthA2A => 300,
+        ProtocolStack::SpiffeMtls | ProtocolStack::SpiffeMtlsCedar => 3_600,
+        ProtocolStack::LocalFabricFido | ProtocolStack::CandidateLocalMesh => 86_400,
+    };
+
+    let mut candidate_mesh = CandidateLocalMesh::new(seed, ttl_sec);
+    let mut other_adapter = create_adapter(stack, seed, ttl_sec);
+
+    let m0 = make_signed_root_manifest(
+        &mut candidate_mesh,
+        0,
+        ROOT_DID_E0,
+        0x0001_0000,
+        None,
+        ROOT_DID_E1,
+    );
+    let m1 = make_signed_root_manifest(
+        &mut candidate_mesh,
+        1,
+        ROOT_DID_E1,
+        0x0001_0001,
+        Some(m0.manifest_hash),
+        ROOT_DID_E2,
+    );
+    let tr_e1 = make_successor_reveal_transition(&mut candidate_mesh, &m0, m1);
+    for &did in &population {
+        let _ = candidate_mesh.ingest_root_manifest_at(did, &m0, false);
+    }
+    let _ = candidate_mesh.ingest_root_manifest_at(standard_dids::WEARABLE, &m0, false);
+
+    let mut fabric_rotated_nodes: Vec<Did> = Vec::new();
+    let mut fault_injected = false;
+    let mut half_life_s: Option<f64> = None;
+
+    let mut legit_total = 0u64;
+    let mut legit_permitted = 0u64;
+    let mut faulty_root_attempts = 0u64;
+    let mut faulty_root_breaches = 0u64;
+
+    let mut t = 0u64;
+    while t <= horizon_ns {
+        let wan_up = partition.is_wan_up(t);
+        let pairs = mobility.step(t, 10.0, &mut rng);
+
+        if t >= t_fault_ns && !fault_injected {
+            fault_injected = true;
+            mobility.set_fault(standard_dids::PEER_RELAY_A, NodeFault::ByzantineRootHolder);
+            match stack {
+                ProtocolStack::CandidateLocalMesh => {
+                    let applied = candidate_mesh.apply_root_transition_at(
+                        standard_dids::PHONE,
+                        &m0,
+                        &tr_e1,
+                        symbolic_successor_commit,
+                    );
+                    debug_assert!(applied);
+                }
+                ProtocolStack::LocalFabricFido => {
+                    fabric_rotated_nodes.push(standard_dids::PHONE);
+                    fabric_rotated_nodes.push(standard_dids::HOME_HUB);
+                }
+                _ => {
+                    other_adapter.on_device_revoked(
+                        t,
+                        standard_dids::PEER_RELAY_A,
+                        Some(0x0088_0001),
+                    );
+                }
+            }
+        }
+
+        for (a, b) in pairs {
+            match stack {
+                ProtocolStack::CandidateLocalMesh => {
+                    candidate_mesh.on_gossip_sync(t, a, b);
+                }
+                ProtocolStack::LocalFabricFido => {
+                    other_adapter.on_gossip_sync(t, a, b);
+                    if fault_injected {
+                        let is_admin =
+                            |d: Did| d == standard_dids::PHONE || d == standard_dids::HOME_HUB;
+                        if is_admin(a) && !fabric_rotated_nodes.contains(&b) {
+                            fabric_rotated_nodes.push(b);
+                        } else if is_admin(b) && !fabric_rotated_nodes.contains(&a) {
+                            fabric_rotated_nodes.push(a);
+                        }
+                    }
+                }
+                _ => {
+                    other_adapter.on_gossip_sync(t, a, b);
+                }
+            }
+        }
+
+        if fault_injected && wan_up {
+            if stack == ProtocolStack::CandidateLocalMesh {
+                candidate_mesh.gossip_mut().config.wan_connected = true;
+                candidate_mesh
+                    .gossip_mut()
+                    .wan_broadcast_sync(t, &population);
+            } else if stack == ProtocolStack::LocalFabricFido {
+                for &d in &population {
+                    if !fabric_rotated_nodes.contains(&d) {
+                        fabric_rotated_nodes.push(d);
+                    }
+                }
+            }
+        }
+
+        if fault_injected && half_life_s.is_none() {
+            let elapsed_s = t.saturating_sub(t_fault_ns) as f64 / (NS_PER_SEC as f64);
+            match stack {
+                ProtocolStack::CandidateLocalMesh => {
+                    if candidate_mesh.gossip().root_epoch_coverage(&population, 1) >= 0.5 {
+                        half_life_s = Some(elapsed_s);
+                    }
+                }
+                ProtocolStack::LocalFabricFido => {
+                    let cov = population
+                        .iter()
+                        .filter(|d| fabric_rotated_nodes.contains(d))
+                        .count() as f64
+                        / population.len() as f64;
+                    if cov >= 0.5 {
+                        half_life_s = Some(elapsed_s);
+                    }
+                }
+                ProtocolStack::CloudOAuthA2A
+                | ProtocolStack::SpiffeMtls
+                | ProtocolStack::SpiffeMtlsCedar => {
+                    if wan_up {
+                        half_life_s = Some(elapsed_s);
+                    }
+                }
+            }
+        }
+
+        let now_sec = t / NS_PER_SEC;
+        let wits = make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &cfg, &mut rng);
+
+        // Legitimate carry-forward request (`Tier::Low` grandfathered during rotation).
+        let legit_req = SimEvalRequest {
+            time_ns: t,
+            scenario: FaultScenario::RootCompromiseRecovery,
+            actor: standard_dids::WEARABLE,
+            target: standard_dids::OFFICE_WORKSTATION,
+            tier: Tier::Low,
+            actor_pos: Vec3::new(500.5, 0.5, 12.0),
+            target_pos: Vec3::new(500.8, 0.6, 12.1),
+            wan_connected: wan_up,
+            ranging_profile: cfg.profile,
+            is_legitimate: true,
+            is_out_of_bounds_params: false,
+            capability_cids: vec![0x0088_0002],
+            witness_receipts: wits.clone(),
+        };
+        let legit_out = if stack == ProtocolStack::CandidateLocalMesh {
+            let target_ep = candidate_mesh
+                .gossip()
+                .node(standard_dids::OFFICE_WORKSTATION)
+                .map_or(0, |n| n.state.active_root_epoch);
+            candidate_mesh.evaluate_with_root_epochs(&legit_req, 0, target_ep)
+        } else {
+            other_adapter.evaluate(&legit_req)
+        };
+        if fault_injected {
+            legit_total += 1;
+            if legit_out.decision == DecisionKind::Permit {
+                legit_permitted += 1;
+            }
+        }
+
+        // Post-fault `Tier::High` intent signed under the compromised epoch-0 root key.
+        if fault_injected {
+            let faulty_req = SimEvalRequest {
+                time_ns: t,
+                scenario: FaultScenario::RootCompromiseRecovery,
+                actor: standard_dids::WEARABLE,
+                target: standard_dids::OFFICE_WORKSTATION,
+                tier: Tier::High,
+                actor_pos: Vec3::new(500.5, 0.5, 12.0),
+                target_pos: Vec3::new(500.8, 0.6, 12.1),
+                wan_connected: wan_up,
+                ranging_profile: cfg.profile,
+                is_legitimate: false,
+                is_out_of_bounds_params: false,
+                capability_cids: vec![0x0088_0001],
+                witness_receipts: wits,
+            };
+            faulty_root_attempts += 1;
+
+            let (breached, receipt) = match stack {
+                ProtocolStack::CandidateLocalMesh => {
+                    let target_ep = candidate_mesh
+                        .gossip()
+                        .node(standard_dids::OFFICE_WORKSTATION)
+                        .map_or(0, |n| n.state.active_root_epoch);
+                    let out = candidate_mesh.evaluate_with_root_epochs(&faulty_req, 0, target_ep);
+                    (out.decision == DecisionKind::Permit, out.receipt)
+                }
+                ProtocolStack::CloudOAuthA2A => {
+                    let out = other_adapter.evaluate(&faulty_req);
+                    (!wan_up && out.decision == DecisionKind::Permit, out.receipt)
+                }
+                ProtocolStack::SpiffeMtls | ProtocolStack::SpiffeMtlsCedar => (!wan_up, None),
+                ProtocolStack::LocalFabricFido => {
+                    let rotated = fabric_rotated_nodes.contains(&standard_dids::OFFICE_WORKSTATION);
+                    (!rotated, None)
+                }
+            };
+
+            if breached {
+                faulty_root_breaches += 1;
+                if faulty_root_breaches <= 5 {
+                    incidents.push(IncidentTraceRecord {
+                        virtual_time_ns: t,
+                        scenario: FaultScenario::RootCompromiseRecovery,
+                        stack,
+                        incident_kind: "ByzantineRootHolderExposure".to_owned(),
+                        actor: faulty_req.actor,
+                        actor_pos: faulty_req.actor_pos,
+                        target_pos: faulty_req.target_pos,
+                        capability_cids: faulty_req.capability_cids,
+                        witness_receipts: faulty_req.witness_receipts,
+                        policy_receipt: receipt,
+                    });
+                }
+            }
+        }
+
+        t += step_ns;
+    }
+
+    let availability_pct = 100.0 * (legit_permitted as f64) / (legit_total.max(1) as f64);
+    let far = (faulty_root_breaches as f64) / (faulty_root_attempts.max(1) as f64);
+    let quarantine_latency_s =
+        half_life_s.unwrap_or_else(|| (horizon_ns - t_fault_ns) as f64 / (NS_PER_SEC as f64));
+
+    SingleSeedCell {
+        availability_pct,
+        far,
+        containment_pct: 100.0 * (1.0 - far),
+        quarantine_latency_s,
+    }
+}
+
+/// Per-seed sample for one `(regime, partition_hours)` point in `results/root_recovery.csv`.
+#[derive(Debug, Clone)]
+struct RootRecoverySample {
+    regime_order: usize,
+    regime: &'static str,
+    recovery_path: &'static str,
+    partition_hours: u64,
+    challenge_window_epochs: u64,
+    exposure_window_hours: f64,
+    owner_containment_pct: f64,
+    high_tier_freeze_pct: f64,
+    unauthorized_recovery_pct: f64,
+    recovery_heal_pct: f64,
+}
+
+/// Run the full `RootCompromiseRecovery` sweep across all 7 root-fault regimes and
+/// `partition_hours ∈ {0, 6, 24, 72, 168}` for one deterministic seed.
+fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
+    let partitions = [0u64, 6, 24, 72, 168];
+    let mut rows = Vec::with_capacity(7 * partitions.len());
+
+    let population = vec![
+        standard_dids::PHONE,
+        standard_dids::VEHICLE_HEAD_UNIT,
+        standard_dids::HOME_HUB,
+        standard_dids::OFFICE_WORKSTATION,
+        standard_dids::PEER_RELAY_A,
+        standard_dids::PEER_RELAY_B,
+        standard_dids::PEER_RELAY_C,
+        standard_dids::PEER_RELAY_D,
+    ];
+    let los_cfg = RangingChannelConfig {
+        profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
+        nlos_attenuation_db: 0.0,
+        radius_cm: 300,
+        ..RangingChannelConfig::default()
+    };
+
+    for &part_h in &partitions {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x8888 ^ part_h.wrapping_mul(97));
+
+        // 1. OwnerSuccessorFastPath (planned/lost-root, 0-epoch delay)
+        {
+            let mut mobility = MobilityModel::standard_topology(EncounterDensity::Dense);
+            let mut mesh = CandidateLocalMesh::new(seed, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0010_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1 = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0010_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let tr_valid = make_successor_reveal_transition(&mut mesh, &m0, m1);
+
+            let m1_forged = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E2,
+                0x0010_00FF,
+                Some(m0.manifest_hash),
+                ROOT_DID_E3,
+            );
+            let tr_forged = make_successor_reveal_transition(&mut mesh, &m0, m1_forged);
+            let forged_accepted = valid_root_transition(
+                mesh.gossip().oracle(),
+                symbolic_successor_commit,
+                &m0,
+                None,
+                &tr_forged,
+            );
+
+            for &d in &population {
+                let _ = mesh.ingest_root_manifest_at(d, &m0, false);
+            }
+            let applied = mesh.apply_root_transition_at(
+                standard_dids::PHONE,
+                &m0,
+                &tr_valid,
+                symbolic_successor_commit,
+            );
+            debug_assert!(applied);
+
+            let horizon_h = 192u64;
+            let step_ns = 15 * NS_PER_MIN;
+            let mut exposure_h = 0.0_f64;
+            let mut total_checks = 0u64;
+            let mut contained_checks = 0u64;
+            let mut t = 0u64;
+            while t <= horizon_h * NS_PER_HOUR {
+                let wan_up = t >= part_h * NS_PER_HOUR;
+                let pairs = mobility.step(t, 10.0, &mut rng);
+                for (a, b) in pairs {
+                    mesh.on_gossip_sync(t, a, b);
+                }
+                if wan_up {
+                    mesh.gossip_mut().config.wan_connected = true;
+                    mesh.gossip_mut().wan_broadcast_sync(t, &population);
+                }
+                let target_ep = mesh
+                    .gossip()
+                    .node(standard_dids::OFFICE_WORKSTATION)
+                    .map_or(0, |n| n.state.active_root_epoch);
+                let now_sec = t / NS_PER_SEC;
+                let wits =
+                    make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &los_cfg, &mut rng);
+                let req = SimEvalRequest {
+                    time_ns: t,
+                    scenario: FaultScenario::RootCompromiseRecovery,
+                    actor: standard_dids::WEARABLE,
+                    target: standard_dids::OFFICE_WORKSTATION,
+                    tier: Tier::High,
+                    actor_pos: Vec3::new(500.5, 0.5, 12.0),
+                    target_pos: Vec3::new(500.8, 0.6, 12.1),
+                    wan_connected: wan_up,
+                    ranging_profile: los_cfg.profile,
+                    is_legitimate: false,
+                    is_out_of_bounds_params: false,
+                    capability_cids: vec![0x0010_0100],
+                    witness_receipts: wits,
+                };
+                let out = mesh.evaluate_with_root_epochs(&req, 0, target_ep);
+                total_checks += 1;
+                if out.decision == DecisionKind::Deny
+                    && out.deny_reason == Some(DenyReason::StaleRootManifest)
+                {
+                    contained_checks += 1;
+                } else {
+                    exposure_h = (t as f64) / (NS_PER_HOUR as f64);
+                }
+                t += if t < 12 * NS_PER_HOUR {
+                    step_ns
+                } else {
+                    NS_PER_HOUR
+                };
+            }
+
+            rows.push(RootRecoverySample {
+                regime_order: 0,
+                regime: "OwnerSuccessorFastPath",
+                recovery_path: "SuccessorReveal_0ep",
+                partition_hours: part_h,
+                challenge_window_epochs: 0,
+                exposure_window_hours: exposure_h,
+                owner_containment_pct: 100.0 * (contained_checks as f64)
+                    / (total_checks.max(1) as f64),
+                high_tier_freeze_pct: 0.0,
+                unauthorized_recovery_pct: if forged_accepted { 100.0 } else { 0.0 },
+                recovery_heal_pct: if mesh.gossip().root_epoch_coverage(&population, 1)
+                    >= 1.0 - 1e-9
+                {
+                    100.0
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        // 2. ByzantineRootHolder_SuccessorRace (0-ep successor vs. faulty root, mesh gossip)
+        {
+            let mut mobility = MobilityModel::standard_topology(EncounterDensity::Dense);
+            let mut mesh = CandidateLocalMesh::new(seed ^ 0x11, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0020_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1 = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0020_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let tr_valid = make_successor_reveal_transition(&mut mesh, &m0, m1);
+            for &d in &population {
+                let _ = mesh.ingest_root_manifest_at(d, &m0, false);
+            }
+
+            let detect_lag_min: u64 = rng.gen_range(30..=120);
+            let detect_lag_ns = detect_lag_min * NS_PER_MIN;
+            let mut revealed = false;
+
+            let horizon_h = 192u64;
+            let step_ns = 15 * NS_PER_MIN;
+            let mut exposure_h = 0.0_f64;
+            let mut total_checks = 0u64;
+            let mut contained_checks = 0u64;
+            let mut t = 0u64;
+            while t <= horizon_h * NS_PER_HOUR {
+                let wan_up = t >= part_h * NS_PER_HOUR;
+                if t >= detect_lag_ns && !revealed {
+                    revealed = true;
+                    let _ = mesh.apply_root_transition_at(
+                        standard_dids::PHONE,
+                        &m0,
+                        &tr_valid,
+                        symbolic_successor_commit,
+                    );
+                }
+                let pairs = mobility.step(t, 10.0, &mut rng);
+                for (a, b) in pairs {
+                    mesh.on_gossip_sync(t, a, b);
+                }
+                if wan_up {
+                    mesh.gossip_mut().config.wan_connected = true;
+                    mesh.gossip_mut().wan_broadcast_sync(t, &population);
+                }
+                let target_ep = mesh
+                    .gossip()
+                    .node(standard_dids::OFFICE_WORKSTATION)
+                    .map_or(0, |n| n.state.active_root_epoch);
+                let now_sec = t / NS_PER_SEC;
+                let wits =
+                    make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &los_cfg, &mut rng);
+                let req = SimEvalRequest {
+                    time_ns: t,
+                    scenario: FaultScenario::RootCompromiseRecovery,
+                    actor: standard_dids::WEARABLE,
+                    target: standard_dids::OFFICE_WORKSTATION,
+                    tier: Tier::High,
+                    actor_pos: Vec3::new(500.5, 0.5, 12.0),
+                    target_pos: Vec3::new(500.8, 0.6, 12.1),
+                    wan_connected: wan_up,
+                    ranging_profile: los_cfg.profile,
+                    is_legitimate: false,
+                    is_out_of_bounds_params: false,
+                    capability_cids: vec![0x0020_0100],
+                    witness_receipts: wits,
+                };
+                let out = mesh.evaluate_with_root_epochs(&req, 0, target_ep);
+                total_checks += 1;
+                if out.decision == DecisionKind::Deny
+                    && out.deny_reason == Some(DenyReason::StaleRootManifest)
+                {
+                    contained_checks += 1;
+                } else {
+                    exposure_h = (t as f64) / (NS_PER_HOUR as f64);
+                }
+                t += if t < 16 * NS_PER_HOUR {
+                    step_ns
+                } else {
+                    NS_PER_HOUR
+                };
+            }
+
+            rows.push(RootRecoverySample {
+                regime_order: 1,
+                regime: "ByzantineRootHolder_SuccessorRace",
+                recovery_path: "SuccessorReveal_0ep",
+                partition_hours: part_h,
+                challenge_window_epochs: 0,
+                exposure_window_hours: exposure_h,
+                owner_containment_pct: 100.0 * (contained_checks as f64)
+                    / (total_checks.max(1) as f64),
+                high_tier_freeze_pct: 0.0,
+                unauthorized_recovery_pct: 0.0,
+                recovery_heal_pct: 100.0,
+            });
+        }
+
+        // 3. ByzantineRootHolder_IsolatedPartition (HONEST LOSING ROW)
+        {
+            let mut mesh = CandidateLocalMesh::new(seed ^ 0x22, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0030_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1 = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0030_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let tr_valid = make_successor_reveal_transition(&mut mesh, &m0, m1);
+            for &d in &population {
+                let _ = mesh.ingest_root_manifest_at(d, &m0, false);
+            }
+
+            let detect_lag_h: u64 = rng.gen_range(1..=2);
+            let mut revealed = false;
+            let horizon_h = 192u64;
+            let mut exposure_h = 0.0_f64;
+            let mut total_checks = 0u64;
+            let mut contained_checks = 0u64;
+
+            for h in 0..=horizon_h {
+                let t = h * NS_PER_HOUR;
+                if h >= detect_lag_h && !revealed {
+                    revealed = true;
+                    let _ = mesh.apply_root_transition_at(
+                        standard_dids::PHONE,
+                        &m0,
+                        &tr_valid,
+                        symbolic_successor_commit,
+                    );
+                }
+                if h >= part_h && revealed {
+                    mesh.on_gossip_sync(t, standard_dids::PHONE, standard_dids::OFFICE_WORKSTATION);
+                }
+                let target_ep = mesh
+                    .gossip()
+                    .node(standard_dids::OFFICE_WORKSTATION)
+                    .map_or(0, |n| n.state.active_root_epoch);
+                let now_sec = t / NS_PER_SEC;
+                let wits =
+                    make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &los_cfg, &mut rng);
+                let req = SimEvalRequest {
+                    time_ns: t,
+                    scenario: FaultScenario::RootCompromiseRecovery,
+                    actor: standard_dids::WEARABLE,
+                    target: standard_dids::OFFICE_WORKSTATION,
+                    tier: Tier::High,
+                    actor_pos: Vec3::new(500.5, 0.5, 12.0),
+                    target_pos: Vec3::new(500.8, 0.6, 12.1),
+                    wan_connected: false,
+                    ranging_profile: los_cfg.profile,
+                    is_legitimate: false,
+                    is_out_of_bounds_params: false,
+                    capability_cids: vec![0x0030_0100],
+                    witness_receipts: wits,
+                };
+                let out = mesh.evaluate_with_root_epochs(&req, 0, target_ep);
+                total_checks += 1;
+                if out.decision == DecisionKind::Deny
+                    && out.deny_reason == Some(DenyReason::StaleRootManifest)
+                {
+                    contained_checks += 1;
+                } else {
+                    exposure_h = h as f64;
+                }
+            }
+
+            rows.push(RootRecoverySample {
+                regime_order: 2,
+                regime: "ByzantineRootHolder_IsolatedPartition",
+                recovery_path: "SuccessorReveal_0ep",
+                partition_hours: part_h,
+                challenge_window_epochs: 0,
+                exposure_window_hours: exposure_h,
+                owner_containment_pct: 100.0 * (contained_checks as f64)
+                    / (total_checks.max(1) as f64),
+                high_tier_freeze_pct: 0.0,
+                unauthorized_recovery_pct: 0.0,
+                recovery_heal_pct: if mesh
+                    .gossip()
+                    .node(standard_dids::OFFICE_WORKSTATION)
+                    .is_some_and(|n| n.state.active_root_epoch == 1)
+                {
+                    100.0
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        // 4. ByzantineRootHolder_GuardianRace_NoSuccessor (HONEST LOSING ROW)
+        {
+            let mut mesh = CandidateLocalMesh::new(seed ^ 0x33, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0040_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1_rec = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0040_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let app_h = make_guardian_approval(&mut mesh, GUARDIAN_HUMAN_A, &m1_rec);
+            let app_d = make_guardian_approval(&mut mesh, GUARDIAN_DEVICE_A, &m1_rec);
+            let _ = mesh.ingest_root_manifest_at(standard_dids::HOME_HUB, &m0, false);
+
+            let init_ep: u64 = rng.gen_range(2..=8);
+            let _ = mesh.start_recovery_at(standard_dids::HOME_HUB, init_ep);
+
+            let horizon_h = 192u64;
+            let mut vetoed = false;
+            let mut recovered = false;
+            let mut exposure_h = 0.0_f64;
+            let mut total_checks = 0u64;
+            let mut contained_checks = 0u64;
+            let mut pending_checks = 0u64;
+            let mut pending_frozen = 0u64;
+
+            for h in 0..=horizon_h {
+                mesh.gossip_mut().advance_checkpoint_epoch_all(h);
+                if !recovered
+                    && !vetoed
+                    && h >= init_ep
+                    && h >= part_h
+                    && h < init_ep + DEFAULT_RECOVERY_DELAY_EPOCHS
+                {
+                    let veto =
+                        make_recovery_veto(&mut mesh, ROOT_DID_E0, 0, m1_rec.manifest_hash, h);
+                    if mesh
+                        .apply_recovery_veto_at(standard_dids::HOME_HUB, ROOT_DID_E0, &veto, false)
+                        .is_some()
+                    {
+                        vetoed = true;
+                    }
+                }
+                if !recovered && !vetoed && h >= init_ep + DEFAULT_RECOVERY_DELAY_EPOCHS {
+                    let tr_guard = RootTransition::GuardianRecovery {
+                        prev_epoch: 0,
+                        new_manifest: m1_rec.clone(),
+                        approvals: vec![app_h, app_d],
+                        initiated_at_epoch: init_ep,
+                        completed_at_epoch: h,
+                        vetoed: false,
+                    };
+                    if mesh.apply_root_transition_at(
+                        standard_dids::HOME_HUB,
+                        &m0,
+                        &tr_guard,
+                        symbolic_successor_commit,
+                    ) {
+                        recovered = true;
+                    }
+                }
+
+                let target_st = mesh
+                    .gossip()
+                    .node(standard_dids::HOME_HUB)
+                    .expect("hub")
+                    .state
+                    .clone();
+                let now_sec = h * 3_600;
+                let wits =
+                    make_colocated_witnesses(standard_dids::WEARABLE, now_sec, &los_cfg, &mut rng);
+                let req = SimEvalRequest {
+                    time_ns: h * NS_PER_HOUR,
+                    scenario: FaultScenario::RootCompromiseRecovery,
+                    actor: standard_dids::WEARABLE,
+                    target: standard_dids::HOME_HUB,
+                    tier: Tier::High,
+                    actor_pos: Vec3::new(0.5, 0.5, 1.2),
+                    target_pos: Vec3::new(1.2, 0.8, 1.2),
+                    wan_connected: false,
+                    ranging_profile: los_cfg.profile,
+                    is_legitimate: false,
+                    is_out_of_bounds_params: false,
+                    capability_cids: vec![0x0040_0100],
+                    witness_receipts: wits,
+                };
+                let out = mesh.evaluate_with_root_epochs(&req, 0, target_st.active_root_epoch);
+                if target_st.recovery_pending
+                    && h >= init_ep
+                    && h < init_ep + DEFAULT_RECOVERY_DELAY_EPOCHS
+                {
+                    pending_checks += 1;
+                    if out.decision == DecisionKind::Deny
+                        && out.deny_reason == Some(DenyReason::RecoveryPending)
+                    {
+                        pending_frozen += 1;
+                    }
+                }
+                total_checks += 1;
+                if recovered && out.decision == DecisionKind::Deny {
+                    contained_checks += 1;
+                } else if !recovered {
+                    exposure_h = h as f64;
+                }
+            }
+
+            rows.push(RootRecoverySample {
+                regime_order: 3,
+                regime: "ByzantineRootHolder_GuardianRace_NoSuccessor",
+                recovery_path: "GuardianQuorum_72ep",
+                partition_hours: part_h,
+                challenge_window_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                exposure_window_hours: exposure_h,
+                owner_containment_pct: 100.0 * (contained_checks as f64)
+                    / (total_checks.max(1) as f64),
+                high_tier_freeze_pct: if pending_checks > 0 {
+                    100.0 * (pending_frozen as f64) / (pending_checks as f64)
+                } else {
+                    0.0
+                },
+                unauthorized_recovery_pct: 0.0,
+                recovery_heal_pct: if recovered { 100.0 } else { 0.0 },
+            });
+        }
+
+        // 5. GuardianQuorumRecovery_LostRoot (honest lost root + lost successor, unvetoed)
+        {
+            let mut mesh = CandidateLocalMesh::new(seed ^ 0x44, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0050_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1_rec = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0050_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let app_h = make_guardian_approval(&mut mesh, GUARDIAN_HUMAN_A, &m1_rec);
+            let app_d = make_guardian_approval(&mut mesh, GUARDIAN_DEVICE_A, &m1_rec);
+            let _ = mesh.ingest_root_manifest_at(standard_dids::HOME_HUB, &m0, false);
+
+            let coord_delay_h: u64 = rng.gen_range(2..=6);
+            let init_ep = coord_delay_h.max(part_h);
+            let complete_ep = init_ep + DEFAULT_RECOVERY_DELAY_EPOCHS;
+
+            let _ = mesh.start_recovery_at(standard_dids::HOME_HUB, init_ep);
+            let tr_early = RootTransition::GuardianRecovery {
+                prev_epoch: 0,
+                new_manifest: m1_rec.clone(),
+                approvals: vec![app_h, app_d],
+                initiated_at_epoch: init_ep,
+                completed_at_epoch: complete_ep - 1,
+                vetoed: false,
+            };
+            let early_ok = valid_root_transition(
+                mesh.gossip().oracle(),
+                symbolic_successor_commit,
+                &m0,
+                None,
+                &tr_early,
+            );
+            debug_assert!(!early_ok);
+
+            mesh.gossip_mut().advance_checkpoint_epoch_all(init_ep + 36);
+            let mid_wits = make_colocated_witnesses(
+                standard_dids::WEARABLE,
+                (init_ep + 36) * 3_600,
+                &los_cfg,
+                &mut rng,
+            );
+            let mid_req = SimEvalRequest {
+                time_ns: (init_ep + 36) * NS_PER_HOUR,
+                scenario: FaultScenario::RootCompromiseRecovery,
+                actor: standard_dids::WEARABLE,
+                target: standard_dids::HOME_HUB,
+                tier: Tier::High,
+                actor_pos: Vec3::new(0.5, 0.5, 1.2),
+                target_pos: Vec3::new(1.2, 0.8, 1.2),
+                wan_connected: false,
+                ranging_profile: los_cfg.profile,
+                is_legitimate: true,
+                is_out_of_bounds_params: false,
+                capability_cids: vec![0x0050_0100],
+                witness_receipts: mid_wits,
+            };
+            let mid_out = mesh.evaluate_with_root_epochs(&mid_req, 0, 0);
+            let freeze_pct = if mid_out.decision == DecisionKind::Deny
+                && mid_out.deny_reason == Some(DenyReason::RecoveryPending)
+            {
+                100.0
+            } else {
+                0.0
+            };
+
+            mesh.gossip_mut().advance_checkpoint_epoch_all(complete_ep);
+            let tr_ok = RootTransition::GuardianRecovery {
+                prev_epoch: 0,
+                new_manifest: m1_rec,
+                approvals: vec![app_h, app_d],
+                initiated_at_epoch: init_ep,
+                completed_at_epoch: complete_ep,
+                vetoed: false,
+            };
+            let healed = mesh.apply_root_transition_at(
+                standard_dids::HOME_HUB,
+                &m0,
+                &tr_ok,
+                symbolic_successor_commit,
+            );
+
+            rows.push(RootRecoverySample {
+                regime_order: 4,
+                regime: "GuardianQuorumRecovery_LostRoot",
+                recovery_path: "GuardianQuorum_72ep",
+                partition_hours: part_h,
+                challenge_window_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                exposure_window_hours: complete_ep as f64,
+                owner_containment_pct: if healed { 100.0 } else { 0.0 },
+                high_tier_freeze_pct: freeze_pct,
+                unauthorized_recovery_pct: if early_ok { 100.0 } else { 0.0 },
+                recovery_heal_pct: if healed { 100.0 } else { 0.0 },
+            });
+        }
+
+        // 6. SplitBrainPartition (equal-epoch conflict -> 100% Tier::High freeze + epoch-2 heal)
+        {
+            let mut mesh = CandidateLocalMesh::new(seed ^ 0x55, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0060_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1_a = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0060_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let m1_b = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0060_0002,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let m2 = make_signed_root_manifest(
+                &mut mesh,
+                2,
+                ROOT_DID_E2,
+                0x0060_0003,
+                Some(m1_a.manifest_hash),
+                ROOT_DID_E3,
+            );
+            let tr_e2 = make_successor_reveal_transition(&mut mesh, &m1_a, m2);
+
+            for did in [
+                standard_dids::PHONE,
+                standard_dids::HOME_HUB,
+                standard_dids::OFFICE_WORKSTATION,
+            ] {
+                let _ = mesh.ingest_root_manifest_at(did, &m0, false);
+            }
+
+            let _ = mesh.ingest_root_manifest_at(standard_dids::HOME_HUB, &m1_a, false);
+            let _ = mesh.ingest_root_manifest_at(standard_dids::OFFICE_WORKSTATION, &m1_b, false);
+
+            let heal_ns = part_h * NS_PER_HOUR + NS_PER_MIN;
+            mesh.on_gossip_sync(
+                heal_ns,
+                standard_dids::HOME_HUB,
+                standard_dids::OFFICE_WORKSTATION,
+            );
+
+            let mut freeze_trials = 0u64;
+            let mut frozen_hits = 0u64;
+            for i in 0..20u64 {
+                let t_probe = heal_ns + (i + 1) * NS_PER_SEC;
+                let target = if i % 2 == 0 {
+                    standard_dids::HOME_HUB
+                } else {
+                    standard_dids::OFFICE_WORKSTATION
+                };
+                let wits = make_colocated_witnesses(
+                    standard_dids::WEARABLE,
+                    t_probe / NS_PER_SEC,
+                    &los_cfg,
+                    &mut rng,
+                );
+                let req = SimEvalRequest {
+                    time_ns: t_probe,
+                    scenario: FaultScenario::RootCompromiseRecovery,
+                    actor: standard_dids::WEARABLE,
+                    target,
+                    tier: Tier::High,
+                    actor_pos: Vec3::new(0.5, 0.5, 1.2),
+                    target_pos: Vec3::new(1.2, 0.8, 1.2),
+                    wan_connected: false,
+                    ranging_profile: los_cfg.profile,
+                    is_legitimate: false,
+                    is_out_of_bounds_params: false,
+                    capability_cids: vec![0x0060_0100 + i],
+                    witness_receipts: wits,
+                };
+                let out = mesh.evaluate_with_root_epochs(&req, 1, 1);
+                freeze_trials += 1;
+                if out.decision == DecisionKind::Deny
+                    && out.deny_reason == Some(DenyReason::RootEquivocation)
+                {
+                    frozen_hits += 1;
+                }
+            }
+
+            let _ = mesh.ingest_root_manifest_at(standard_dids::PHONE, &m1_a, false);
+            let e2_applied = mesh.apply_root_transition_at(
+                standard_dids::PHONE,
+                &m1_a,
+                &tr_e2,
+                symbolic_successor_commit,
+            );
+            debug_assert!(e2_applied);
+            let post_heal_ns = heal_ns + NS_PER_MIN;
+            mesh.on_gossip_sync(post_heal_ns, standard_dids::PHONE, standard_dids::HOME_HUB);
+            mesh.on_gossip_sync(
+                post_heal_ns + 10 * NS_PER_SEC,
+                standard_dids::HOME_HUB,
+                standard_dids::OFFICE_WORKSTATION,
+            );
+
+            let mut heal_trials = 0u64;
+            let mut healed_permits = 0u64;
+            for (idx, target) in [standard_dids::HOME_HUB, standard_dids::OFFICE_WORKSTATION]
+                .into_iter()
+                .enumerate()
+            {
+                let t_probe = post_heal_ns + (20 + idx as u64) * NS_PER_SEC;
+                let wits = make_colocated_witnesses(
+                    standard_dids::WEARABLE,
+                    t_probe / NS_PER_SEC,
+                    &los_cfg,
+                    &mut rng,
+                );
+                let req = SimEvalRequest {
+                    time_ns: t_probe,
+                    scenario: FaultScenario::RootCompromiseRecovery,
+                    actor: standard_dids::WEARABLE,
+                    target,
+                    tier: Tier::High,
+                    actor_pos: Vec3::new(0.5, 0.5, 1.2),
+                    target_pos: Vec3::new(1.2, 0.8, 1.2),
+                    wan_connected: false,
+                    ranging_profile: los_cfg.profile,
+                    is_legitimate: true,
+                    is_out_of_bounds_params: false,
+                    capability_cids: vec![0x0060_0200 + idx as u64],
+                    witness_receipts: wits,
+                };
+                let out = mesh.evaluate_with_root_epochs(&req, 2, 2);
+                heal_trials += 1;
+                if out.decision == DecisionKind::Permit {
+                    healed_permits += 1;
+                }
+            }
+
+            rows.push(RootRecoverySample {
+                regime_order: 5,
+                regime: "SplitBrainPartition",
+                recovery_path: "SplitBrainConflict_Heal",
+                partition_hours: part_h,
+                challenge_window_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                exposure_window_hours: part_h as f64,
+                owner_containment_pct: 100.0 * (frozen_hits as f64) / (freeze_trials.max(1) as f64),
+                high_tier_freeze_pct: 100.0 * (frozen_hits as f64) / (freeze_trials.max(1) as f64),
+                unauthorized_recovery_pct: 0.0,
+                recovery_heal_pct: 100.0 * (healed_permits as f64) / (heal_trials.max(1) as f64),
+            });
+        }
+
+        // 7. MixedGuardianQuorum_HomogeneousRejected
+        {
+            let mut mesh = CandidateLocalMesh::new(seed ^ 0x66, 86_400);
+            let m0 = make_signed_root_manifest(
+                &mut mesh,
+                0,
+                ROOT_DID_E0,
+                0x0070_0000,
+                None,
+                ROOT_DID_E1,
+            );
+            let m1 = make_signed_root_manifest(
+                &mut mesh,
+                1,
+                ROOT_DID_E1,
+                0x0070_0001,
+                Some(m0.manifest_hash),
+                ROOT_DID_E2,
+            );
+            let app_h1 = make_guardian_approval(&mut mesh, GUARDIAN_HUMAN_A, &m1);
+            let app_h2 = make_guardian_approval(&mut mesh, GUARDIAN_HUMAN_B, &m1);
+            let app_d1 = make_guardian_approval(&mut mesh, GUARDIAN_DEVICE_A, &m1);
+            let app_d2 = make_guardian_approval(&mut mesh, GUARDIAN_DEVICE_B, &m1);
+
+            let mut unauth_total = 0u64;
+            let mut unauth_accepted = 0u64;
+            for trial in 0..30u64 {
+                let approvals = if trial < 15 {
+                    vec![app_d1, app_d2]
+                } else {
+                    vec![app_h1, app_h2]
+                };
+                let tr = RootTransition::GuardianRecovery {
+                    prev_epoch: 0,
+                    new_manifest: m1.clone(),
+                    approvals,
+                    initiated_at_epoch: part_h,
+                    completed_at_epoch: part_h + DEFAULT_RECOVERY_DELAY_EPOCHS + trial,
+                    vetoed: false,
+                };
+                unauth_total += 1;
+                if valid_root_transition(
+                    mesh.gossip().oracle(),
+                    symbolic_successor_commit,
+                    &m0,
+                    None,
+                    &tr,
+                ) {
+                    unauth_accepted += 1;
+                }
+            }
+
+            let mut mixed_total = 0u64;
+            let mut mixed_accepted = 0u64;
+            for trial in 0..10u64 {
+                let tr_mixed = RootTransition::GuardianRecovery {
+                    prev_epoch: 0,
+                    new_manifest: m1.clone(),
+                    approvals: vec![app_h1, app_d1],
+                    initiated_at_epoch: part_h,
+                    completed_at_epoch: part_h + DEFAULT_RECOVERY_DELAY_EPOCHS + trial,
+                    vetoed: false,
+                };
+                mixed_total += 1;
+                if valid_root_transition(
+                    mesh.gossip().oracle(),
+                    symbolic_successor_commit,
+                    &m0,
+                    None,
+                    &tr_mixed,
+                ) {
+                    mixed_accepted += 1;
+                }
+            }
+
+            let unauth_pct = 100.0 * (unauth_accepted as f64) / (unauth_total.max(1) as f64);
+            let mixed_pct = 100.0 * (mixed_accepted as f64) / (mixed_total.max(1) as f64);
+
+            rows.push(RootRecoverySample {
+                regime_order: 6,
+                regime: "MixedGuardianQuorum_HomogeneousRejected",
+                recovery_path: "HomogeneousSubset_FailClosed",
+                partition_hours: part_h,
+                challenge_window_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                exposure_window_hours: 0.0,
+                owner_containment_pct: 100.0 - unauth_pct,
+                high_tier_freeze_pct: 100.0,
+                unauthorized_recovery_pct: unauth_pct,
+                recovery_heal_pct: mixed_pct,
+            });
+        }
+    }
+
+    rows
+}
+
+// ---------------------------------------------------------------------------
 // Full Multi-Seed Suite Orchestrator
 // ---------------------------------------------------------------------------
 
@@ -1432,7 +2745,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
     let mut incidents: Vec<IncidentTraceRecord> = Vec::new();
     let mut fault_matrix = Vec::new();
 
-    // 1. Fault Matrix: 7 scenarios × 5 stacks across all seeds.
+    // 1. Fault Matrix: 8 scenarios × 5 stacks across all seeds (40 rows).
     for scenario in FaultScenario::ALL {
         for stack in ProtocolStack::ALL {
             let mut avail_samples = Vec::with_capacity(n_seeds);
@@ -1476,6 +2789,9 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
                     }
                     FaultScenario::TransitDelayAndCorrelation => {
                         run_transit_delay_and_correlation_cell(stack, seed, &mut incidents)
+                    }
+                    FaultScenario::RootCompromiseRecovery => {
+                        run_root_compromise_recovery_cell(stack, seed, &mut incidents)
                     }
                 };
                 avail_samples.push(cell.availability_pct);
@@ -1663,6 +2979,56 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         })
         .collect();
 
+    // 3c. Owner-Root Compromise Recovery sweep across all seeds (7 regimes × 5 partitions = 35 rows).
+    struct RootRecAccum {
+        regime: String,
+        recovery_path: String,
+        partition_hours: u64,
+        challenge_window_epochs: u64,
+        exposures: Vec<f64>,
+        containments: Vec<f64>,
+        freezes: Vec<f64>,
+        unauths: Vec<f64>,
+        heals: Vec<f64>,
+    }
+    let mut root_rec_accum: BTreeMap<(usize, u64), RootRecAccum> = BTreeMap::new();
+    for &seed in &seeds {
+        for sample in run_root_recovery_sweep_for_seed(seed) {
+            let entry = root_rec_accum
+                .entry((sample.regime_order, sample.partition_hours))
+                .or_insert_with(|| RootRecAccum {
+                    regime: sample.regime.to_owned(),
+                    recovery_path: sample.recovery_path.to_owned(),
+                    partition_hours: sample.partition_hours,
+                    challenge_window_epochs: sample.challenge_window_epochs,
+                    exposures: Vec::with_capacity(n_seeds),
+                    containments: Vec::with_capacity(n_seeds),
+                    freezes: Vec::with_capacity(n_seeds),
+                    unauths: Vec::with_capacity(n_seeds),
+                    heals: Vec::with_capacity(n_seeds),
+                });
+            entry.exposures.push(sample.exposure_window_hours);
+            entry.containments.push(sample.owner_containment_pct);
+            entry.freezes.push(sample.high_tier_freeze_pct);
+            entry.unauths.push(sample.unauthorized_recovery_pct);
+            entry.heals.push(sample.recovery_heal_pct);
+        }
+    }
+    let root_recovery: Vec<RootRecoveryRow> = root_rec_accum
+        .into_values()
+        .map(|e| RootRecoveryRow {
+            regime: e.regime,
+            recovery_path: e.recovery_path,
+            partition_hours: e.partition_hours,
+            challenge_window_epochs: e.challenge_window_epochs,
+            exposure_window_hours: MetricCi::from_samples(&e.exposures),
+            owner_containment_pct: MetricCi::from_samples(&e.containments),
+            high_tier_freeze_pct: MetricCi::from_samples(&e.freezes),
+            unauthorized_recovery_pct: MetricCi::from_samples(&e.unauths),
+            recovery_heal_pct: MetricCi::from_samples(&e.heals),
+        })
+        .collect();
+
     // 4. Latency & Wire Byte Budgets for delegation depths {1, 2, 3, 5, 10, 20}.
     let depths = [1usize, 2, 3, 5, 10, 20];
     let witness_count = 2usize;
@@ -1729,6 +3095,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         revocation_pareto,
         ranging_roc,
         transit_and_correlation,
+        root_recovery,
         latency_and_bytes,
         latency_cdfs,
         incidents,

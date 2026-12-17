@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod enrollment;
 pub mod gossip;
 pub mod handler;
 pub mod rotation;
@@ -25,14 +26,15 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::Gossip;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use sim_core::{
-    CapabilityBundle, CompactCborBundle, DaemonKeypair, Did, KeyRegistry, NodeState,
-    SignedRevocation,
+    CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did, NodeState,
+    SignedRevocation, SignedUserPresenceAttestation, Timestamp, UserPresenceBody,
 };
 use sim_policy::PolicyEngine;
 use thiserror::Error;
 use tokio::time::timeout;
 
 use crate::cache::CidCache;
+use crate::enrollment::{EnrollmentError, VerifiedTrustManifest};
 use crate::gossip::{GossipError, GossipHandle, SignedFaultEvidence, revocation_topic_id};
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
 use crate::rotation::{
@@ -46,13 +48,16 @@ use crate::wire::{
     read_frame, write_frame,
 };
 use crate::witness::{
-    Clock, DAEMON_WITNESS_ALPN, RangingSensor, StaticRangingSensor, WitnessChallenge, WitnessError,
-    WitnessHandler, WitnessResponse, request_witness_over_quic,
+    Clock, DAEMON_WITNESS_ALPN, DEFAULT_MAX_BOUND_RTT_NS, RangingSensor, StaticRangingSensor,
+    WitnessChallenge, WitnessError, WitnessHandler, WitnessResponse, request_witness_over_quic,
+    request_witness_over_quic_with_echo_delay,
 };
 
 /// Errors surfaced by `DaemonNode` lifecycle and client invocation helpers.
 #[derive(Debug, Error)]
 pub enum NodeError {
+    #[error("enrollment manifest error: {0}")]
+    Enrollment(#[from] EnrollmentError),
     #[error("transport setup failed: {0}")]
     Transport(#[from] TransportError),
     #[error("policy engine initialization failed: {0}")]
@@ -94,45 +99,54 @@ pub struct InvokeOutcome {
 }
 
 /// Configuration for spawning a live offline-first `DaemonNode`.
+///
+/// Trust anchors (`KeyRegistry`, `trusted_witnesses`, `trusted_authenticators`, `root_did`,
+/// gossip `TopicId`, and symmetric `mesh_gossip_key`) are bootstrapped exclusively from
+/// `trust_manifest` (verified via [`crate::enrollment::RootTrustManifest::verify`]).
 pub struct DaemonNodeConfig {
     pub did: Did,
     pub secret_seed: [u8; 32],
+    /// Verified owner-root trust manifest bootstrapping keys, roles, and symmetric gossip key.
+    pub trust_manifest: VerifiedTrustManifest,
+    /// Initial `NodeState` parameters (`local_clock`, `known_epochs`, thresholds);
+    /// `trusted_witnesses` and `trusted_authenticators` are overwritten from `trust_manifest`.
     pub initial_state: NodeState,
-    pub registry: KeyRegistry,
     pub transport_mode: TransportMode,
     pub transport_hook: Option<Arc<dyn TransportAdapterHook>>,
     pub clock: Arc<dyn Clock>,
-    /// Root authority identity bytes used to derive the deterministic gossip `TopicId`.
-    pub root_did_bytes: Vec<u8>,
-    /// Optional trusted root authority DID authorized to sign recovery `KeyRotationRecord`s.
-    pub root_did: Option<Did>,
     /// Initial peer `EndpointId`s to bootstrap gossip membership.
     pub gossip_bootstrap: Vec<EndpointId>,
     /// Optional pre-built `PolicyEngine` (defaults to `PolicyEngine::default_embedded()`).
     pub policy_engine: Option<Arc<PolicyEngine>>,
     /// Optional physical proximity `RangingSensor` for `DAEMON_WITNESS_ALPN` (fail-closed `Unavailable` if `None`).
     pub ranging_sensor: Option<Arc<dyn RangingSensor>>,
+    /// Optional upper bound on timed nonce-echo distance-bounding RTT in nanoseconds
+    /// (defaults to `DEFAULT_MAX_BOUND_RTT_NS`).
+    pub max_bound_rtt_ns: Option<u64>,
 }
 
 impl fmt::Debug for DaemonNodeConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonNodeConfig")
             .field("did", &self.did)
+            .field("root_did", &self.trust_manifest.root_did())
             .field("transport_mode", &self.transport_mode)
-            .field("root_did", &self.root_did)
             .field("gossip_bootstrap", &self.gossip_bootstrap)
             .field("has_ranging_sensor", &self.ranging_sensor.is_some())
+            .field("max_bound_rtt_ns", &self.max_bound_rtt_ns)
             .finish_non_exhaustive()
     }
 }
 
 /// High-level facade owning an offline Iroh 1.7 `Endpoint`, single shared `Router`
-/// (`DAEMON_AUTH_ALPN` + `DAEMON_WITNESS_ALPN` + `iroh_gossip::ALPN`), CRDT `GossipHandle`,
-/// `CidCache`, synchronized `KeyRotationLedger`, and verified `sim-core` / `sim-policy` state.
+/// (`DAEMON_AUTH_ALPN` + `DAEMON_WITNESS_ALPN` + `iroh_gossip::ALPN`), blinded CRDT
+/// `GossipHandle`, `CidCache`, synchronized `KeyRotationLedger`, verified `VerifiedTrustManifest`,
+/// and unmodified `sim-core` / `sim-policy` state.
 #[derive(Debug)]
 pub struct DaemonNode {
     did: Did,
     keypair: DaemonKeypair,
+    trust_manifest: VerifiedTrustManifest,
     router: Router,
     gossip: GossipHandle,
     ctx: SharedDaemonContext,
@@ -142,8 +156,10 @@ pub struct DaemonNode {
 }
 
 impl DaemonNode {
-    /// Bind an offline Iroh endpoint, spawn `Gossip` + `DaemonAuthHandler` + `WitnessHandler`
-    /// on one shared `Router`, and start the background CRDT gossip & key-rotation worker.
+    /// Bind an offline Iroh endpoint, bootstrap `KeyRegistry`, `trusted_witnesses`,
+    /// `trusted_authenticators`, and `mesh_gossip_key` from `config.trust_manifest`, spawn
+    /// `Gossip` + `DaemonAuthHandler` + `WitnessHandler` on one shared `Router`, and start
+    /// the background blinded CRDT gossip & key-rotation worker.
     pub async fn spawn(config: DaemonNodeConfig) -> Result<Self, NodeError> {
         let keypair = DaemonKeypair::from_seed(config.did, config.secret_seed);
         let iroh_secret = SecretKey::from_bytes(&config.secret_seed);
@@ -162,10 +178,20 @@ impl DaemonNode {
             bind_offline_endpoint(iroh_secret, config.transport_mode, config.transport_hook)
                 .await?;
 
+        // Bootstrap all cryptographic trust exclusively from the verified owner-root manifest.
+        let registry = config.trust_manifest.build_key_registry();
+        let mut initial_state = config.initial_state;
+        initial_state.trusted_witnesses = config.trust_manifest.trusted_witnesses().to_vec();
+        initial_state.trusted_authenticators =
+            config.trust_manifest.trusted_authenticators().to_vec();
+        let root_did = Some(config.trust_manifest.root_did());
+        let topic_id = revocation_topic_id(config.trust_manifest.root_did_bytes());
+        let mesh_gossip_key = *config.trust_manifest.mesh_gossip_key();
+
         let ctx = SharedDaemonContext {
-            state: Arc::new(RwLock::new(config.initial_state)),
-            registry: Arc::new(RwLock::new(config.registry)),
-            rotation_ledger: Arc::new(RwLock::new(KeyRotationLedger::new(config.root_did))),
+            state: Arc::new(RwLock::new(initial_state)),
+            registry: Arc::new(RwLock::new(registry)),
+            rotation_ledger: Arc::new(RwLock::new(KeyRotationLedger::new(root_did))),
             cache: Arc::new(RwLock::new(CidCache::new())),
             policy_engine,
             clock: config.clock,
@@ -174,7 +200,13 @@ impl DaemonNode {
 
         let gossip_proto = Gossip::builder().spawn(bound.endpoint.clone());
         let auth_handler = DaemonAuthHandler::new(ctx.clone());
-        let witness_handler = WitnessHandler::new(keypair.clone(), ctx.clone(), ranging_sensor);
+        let max_bound_rtt_ns = config.max_bound_rtt_ns.unwrap_or(DEFAULT_MAX_BOUND_RTT_NS);
+        let witness_handler = WitnessHandler::with_max_bound_rtt_ns(
+            keypair.clone(),
+            ctx.clone(),
+            ranging_sensor,
+            max_bound_rtt_ns,
+        );
 
         let router = Router::builder(bound.endpoint.clone())
             .accept(DAEMON_AUTH_ALPN, auth_handler)
@@ -182,11 +214,12 @@ impl DaemonNode {
             .accept(iroh_gossip::ALPN, gossip_proto.clone())
             .spawn();
 
-        let topic_id = revocation_topic_id(&config.root_did_bytes);
         let gossip = GossipHandle::subscribe_and_spawn(
             gossip_proto,
             topic_id,
             config.gossip_bootstrap,
+            bound.endpoint.id(),
+            mesh_gossip_key,
             Arc::clone(&ctx.state),
             Arc::clone(&ctx.registry),
             Arc::clone(&ctx.rotation_ledger),
@@ -197,6 +230,7 @@ impl DaemonNode {
         Ok(Self {
             did: config.did,
             keypair,
+            trust_manifest: config.trust_manifest,
             router,
             gossip,
             ctx,
@@ -214,6 +248,11 @@ impl DaemonNode {
     #[must_use]
     pub const fn keypair(&self) -> &DaemonKeypair {
         &self.keypair
+    }
+
+    #[must_use]
+    pub const fn trust_manifest(&self) -> &VerifiedTrustManifest {
+        &self.trust_manifest
     }
 
     #[must_use]
@@ -258,13 +297,6 @@ impl DaemonNode {
         }
     }
 
-    /// Register an Ed25519 verifying key in this node's `KeyRegistry`.
-    pub fn register_key(&self, did: Did, key: VerifyingKey) {
-        if let Ok(mut reg) = self.ctx.registry.write() {
-            reg.register(did, key);
-        }
-    }
-
     /// Return the currently active Ed25519 verifying key for `did` from this node's `KeyRegistry`.
     #[must_use]
     pub fn registry_key(&self, did: Did) -> Option<VerifyingKey> {
@@ -296,7 +328,42 @@ impl DaemonNode {
         self.ctx.state_snapshot()
     }
 
-    /// Broadcast a signed revocation notice via `iroh-gossip`.
+    /// Sign a challenge-bound `SignedUserPresenceAttestation` at this node's current clock time.
+    pub fn attest_user_presence(
+        &self,
+        subject: Did,
+        challenge_cid: Cid,
+        user_verified: bool,
+    ) -> Result<SignedUserPresenceAttestation, CryptoError> {
+        self.attest_user_presence_at(
+            subject,
+            challenge_cid,
+            self.ctx.clock.now_unix_secs(),
+            user_verified,
+        )
+    }
+
+    /// Sign a challenge-bound `SignedUserPresenceAttestation` at an explicit `attested_at` timestamp.
+    pub fn attest_user_presence_at(
+        &self,
+        subject: Did,
+        challenge_cid: Cid,
+        attested_at: Timestamp,
+        user_verified: bool,
+    ) -> Result<SignedUserPresenceAttestation, CryptoError> {
+        SignedUserPresenceAttestation::sign(
+            &self.keypair,
+            UserPresenceBody {
+                authenticator: self.did,
+                subject,
+                challenge_cid,
+                attested_at,
+                user_verified,
+            },
+        )
+    }
+
+    /// Broadcast a signed revocation notice via `iroh-gossip` (sealed in a 256 B blinded envelope).
     pub async fn broadcast_revocation(
         &self,
         revocation: SignedRevocation,
@@ -305,7 +372,7 @@ impl DaemonNode {
         Ok(())
     }
 
-    /// Broadcast signed equivocation `FaultEvidence` via `iroh-gossip`.
+    /// Broadcast signed equivocation `FaultEvidence` via `iroh-gossip` (sealed in a 256 B blinded envelope).
     pub async fn broadcast_fault_evidence(
         &self,
         evidence: SignedFaultEvidence,
@@ -314,7 +381,7 @@ impl DaemonNode {
         Ok(())
     }
 
-    /// Broadcast an authenticated `KeyRotationRecord` via `iroh-gossip`.
+    /// Broadcast an authenticated `KeyRotationRecord` via `iroh-gossip` (sealed in a 256 B blinded envelope).
     pub async fn broadcast_key_rotation(&self, record: KeyRotationRecord) -> Result<(), NodeError> {
         self.gossip.broadcast_key_rotation(record).await?;
         Ok(())
@@ -335,7 +402,8 @@ impl DaemonNode {
         )
     }
 
-    /// Send a single `WitnessChallenge` to a peer witness `DaemonNode` over `DAEMON_WITNESS_ALPN`.
+    /// Send a single `WitnessChallenge` to a peer witness `DaemonNode` over `DAEMON_WITNESS_ALPN`,
+    /// completing the 2-step timed nonce-echo distance-bounding exchange.
     pub async fn request_witness_receipt(
         &self,
         target: impl Into<EndpointAddr>,
@@ -350,7 +418,25 @@ impl DaemonNode {
         .await
     }
 
-    /// Send a `0x02` Cold self-contained `CapabilityBundle` (~944 B) to `target`.
+    /// Send a single `WitnessChallenge` with an injected echo delay (for testing distance-bounding
+    /// timeout enforcement on `DAEMON_WITNESS_ALPN`).
+    pub async fn request_witness_receipt_with_echo_delay(
+        &self,
+        target: impl Into<EndpointAddr>,
+        challenge: WitnessChallenge,
+        echo_delay: Duration,
+    ) -> Result<(WitnessResponse, Option<ConnectionError>), WitnessError> {
+        request_witness_over_quic_with_echo_delay(
+            self.endpoint(),
+            target.into(),
+            challenge,
+            Duration::from_secs(3),
+            echo_delay,
+        )
+        .await
+    }
+
+    /// Send a `0x02` Cold self-contained `CapabilityBundle` to `target`.
     pub async fn invoke_cold(
         &self,
         target: impl Into<EndpointAddr>,
@@ -402,7 +488,7 @@ impl DaemonNode {
         })
     }
 
-    /// Send a `0x01` Warm `CompactCborBundle` (~452 B) to `target`, automatically completing
+    /// Send a `0x01` Warm `CompactCborBundle` to `target`, automatically completing
     /// 1-RTT blobs-only `0x03 NeedCidResponse` -> `0x05 HydrateBlobs` on the same bi-stream if needed.
     pub async fn invoke_warm(
         &self,

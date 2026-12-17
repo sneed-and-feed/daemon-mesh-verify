@@ -1089,12 +1089,22 @@ pub fn ingest_root_manifest(
             });
         }
 
-        // Confirm `candidate` originates from the same root key (or same verified parent chain)
-        // so unrelated external keys cannot trigger false equivocation.
+        // Confirm `candidate` originates from the same root key or a successor key
+        // cryptographically pre-committed by the stored parent manifest so unrelated
+        // external keypairs cannot trigger false equivocation.
         let same_root_key = verified.root_pubkey() == existing.root_pubkey();
-        let same_verified_parent =
-            cand_epoch > 0 && verified.prev_manifest_cid() == existing.prev_manifest_cid();
-        if !same_root_key && !same_verified_parent {
+        let parent_committed_successor = cand_epoch > 0
+            && root_ledger
+                .manifests_by_epoch
+                .get(&(cand_epoch - 1))
+                .is_some_and(|parent| {
+                    verified.prev_manifest_cid() == Some(parent.manifest_cid())
+                        && verify_successor_commitment(
+                            &verified.root_pubkey(),
+                            &parent.successor_commitment(),
+                        )
+                });
+        if !same_root_key && !parent_committed_successor {
             return Err(RootRecoveryError::UntrustedRootManifest);
         }
 
@@ -1317,4 +1327,148 @@ pub fn advance_checkpoint_epoch(
     state.current_checkpoint_epoch = new_checkpoint_epoch;
     key_ring.prune_expired(new_checkpoint_epoch);
     Ok(new_checkpoint_epoch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrollment::DeviceRole;
+    use sim_core::compute_successor_commitment;
+
+    fn test_seed(tag: u8, salt: u8) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        for (i, b) in s.iter_mut().enumerate() {
+            *b = tag
+                .wrapping_mul(37)
+                .wrapping_add(salt.wrapping_mul(17))
+                .wrapping_add((i as u8).wrapping_mul(11));
+        }
+        s
+    }
+
+    #[test]
+    fn unenrolled_keypair_cannot_trigger_root_equivocation_on_raw_ingest() {
+        let topic = b"did:daemon-mesh:root:1".to_vec();
+        let root0 = DaemonKeypair::from_seed(1, test_seed(1, 1));
+        let root1 = DaemonKeypair::from_seed(1, test_seed(1, 2));
+        let root2 = DaemonKeypair::from_seed(1, test_seed(1, 3));
+        let outsider = DaemonKeypair::from_seed(1, test_seed(99, 7));
+        let outsider_succ = DaemonKeypair::from_seed(1, test_seed(99, 8));
+        let dev = DaemonKeypair::from_seed(3, test_seed(3, 1));
+
+        let gk0 = RootTrustManifest::derive_mesh_gossip_key(1, &topic, b"epoch-0");
+        let gk1 = RootTrustManifest::derive_mesh_gossip_key(1, &topic, b"epoch-1");
+        let gk_alt = RootTrustManifest::derive_mesh_gossip_key(1, &topic, b"epoch-1-alt");
+        let gk_out = RootTrustManifest::derive_mesh_gossip_key(1, &topic, b"outsider");
+
+        let mut genesis = RootTrustManifest::new(
+            &root0,
+            topic.clone(),
+            gk0,
+            compute_successor_commitment(&root1.public_key_bytes()),
+        );
+        genesis
+            .enroll(
+                &root0,
+                dev.did(),
+                dev.public_key_bytes(),
+                [DeviceRole::Actuator],
+                1_000,
+            )
+            .expect("enroll dev");
+        genesis.sign(&root0).expect("sign genesis");
+        let verified_genesis = genesis.verify().expect("verify genesis");
+        let genesis_cid = verified_genesis.manifest_cid();
+
+        let mut m1 = RootTrustManifest::new_for_epoch(
+            &root1,
+            1,
+            genesis_cid,
+            topic.clone(),
+            gk1,
+            compute_successor_commitment(&root2.public_key_bytes()),
+        );
+        m1.enroll(
+            &root1,
+            dev.did(),
+            dev.public_key_bytes(),
+            [DeviceRole::Actuator],
+            2_000,
+        )
+        .expect("enroll dev m1");
+        m1.sign(&root1).expect("sign m1");
+        let verified_m1 = m1.verify().expect("verify m1");
+
+        let mut ledger = RootTrustLedger::new(verified_genesis);
+        ledger.manifests_by_epoch.insert(1, verified_m1.clone());
+        ledger.active_manifest = verified_m1.clone();
+
+        let state = NodeState {
+            local_clock: 2_000,
+            revoked_cids: Vec::new(),
+            revoked_dids: Vec::new(),
+            trusted_witnesses: Vec::new(),
+            trusted_authenticators: Vec::new(),
+            known_epochs: Vec::new(),
+            equivocators: Vec::new(),
+            quorum_k: 2,
+            max_chain_depth: 5,
+            radius_cm: 300,
+            max_witness_age_sec: 60,
+            max_presence_age_sec: 60,
+            active_root_epoch: 1,
+            active_manifest_hash: verified_m1.manifest_cid().to_hash53(),
+            active_successor_commitment: verified_m1.successor_commitment().to_hash53(),
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: 72,
+            current_checkpoint_epoch: 1,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: 24,
+            known_root_manifests: Vec::new(),
+        };
+        let state_lock = RwLock::new(state);
+        let ledger_lock = RwLock::new(ledger);
+
+        // Fresh unenrolled keypair signs an epoch-1 manifest with the same topic tag & genesis CID:
+        // MUST fail closed with UntrustedRootManifest and MUST NOT set root_equivocated.
+        let mut forged = RootTrustManifest::new_for_epoch(
+            &outsider,
+            1,
+            genesis_cid,
+            topic.clone(),
+            gk_out,
+            compute_successor_commitment(&outsider_succ.public_key_bytes()),
+        );
+        forged.sign(&outsider).expect("sign forged");
+
+        let err = ingest_root_manifest(&state_lock, &ledger_lock, &forged)
+            .expect_err("unenrolled keypair must not trigger root equivocation");
+        assert!(matches!(err, RootRecoveryError::UntrustedRootManifest));
+        assert!(
+            !state_lock.read().expect("state").root_equivocated,
+            "root_equivocated must remain false after rejecting unenrolled manifest"
+        );
+
+        // By contrast, a conflicting epoch-1 manifest signed by the pre-committed successor root1
+        // MUST deterministically detect equivocation and freeze Tier::High.
+        let mut conflicting_m1 = RootTrustManifest::new_for_epoch(
+            &root1,
+            1,
+            genesis_cid,
+            topic,
+            gk_alt,
+            compute_successor_commitment(&root2.public_key_bytes()),
+        );
+        conflicting_m1.sign(&root1).expect("sign conflicting_m1");
+
+        let outcome = ingest_root_manifest(&state_lock, &ledger_lock, &conflicting_m1)
+            .expect("committed successor conflict must record equivocation");
+        assert!(matches!(
+            outcome,
+            RootTransitionOutcome::EquivocationDetected { .. }
+        ));
+        assert!(state_lock.read().expect("state").root_equivocated);
+    }
 }

@@ -28,7 +28,8 @@ use tracing::{debug, warn};
 use crate::cache::{CachedArtifact, CidCache, build_warm_cache_artifacts};
 use crate::rotation::KeyRotationLedger;
 use crate::wire::{
-    InvokeMeta, NeedCidResponse, PolicyReceiptFrame, WireFrame, read_frame, write_frame,
+    InvokeMeta, NeedCidResponse, PolicyReceiptFrame, WireFrame, compute_intent_challenge_cid,
+    read_frame, write_frame,
 };
 use crate::witness::Clock;
 
@@ -194,6 +195,32 @@ impl DaemonAuthHandler {
             .clone()
             .unwrap_or_else(|| leaf.body.scope.clone());
 
+        // Independently derive the deterministic intent challenge CID so presence attestations
+        // are cryptographically bound to this exact invocation (request_id, target_resource_id,
+        // invoker, tier, required_scope, history_merkle_root).
+        let expected_challenge_cid = match compute_intent_challenge_cid(
+            meta.request_id,
+            meta.target_resource_id,
+            invoker,
+            meta.tier,
+            &required_scope,
+            bundle.history_merkle_root,
+        ) {
+            Ok(cid) => cid,
+            Err(err) => {
+                return (
+                    Self::deny_receipt(
+                        meta.request_id,
+                        now,
+                        DenyReason::InvalidUserPresence,
+                        format!("intent-challenge-cid-error: {err}"),
+                    ),
+                    false,
+                    None,
+                );
+            }
+        };
+
         let intent = IntentRequest {
             request_id: meta.request_id,
             invoker,
@@ -203,13 +230,14 @@ impl DaemonAuthHandler {
             chain: sym_chain,
             witnesses: sym_witnesses,
             causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
-            intent_challenge_hash: sym_presence.map_or(0, |p| p.challenge_hash),
+            intent_challenge_hash: expected_challenge_cid.to_hash53(),
             presence: sym_presence,
             policy_forbid_flag: meta.policy_forbid_flag,
         };
 
-        // Snapshot NodeState under a short read lock, then run unmodified sim-policy Cedar engine.
-        let state_snapshot = match self.ctx.state.read() {
+        // Snapshot NodeState under a short read lock (monotonically reflecting the node's clock),
+        // then run unmodified sim-policy Cedar engine.
+        let mut state_snapshot = match self.ctx.state.read() {
             Ok(guard) => guard.clone(),
             Err(_) => {
                 return (
@@ -224,6 +252,9 @@ impl DaemonAuthHandler {
                 );
             }
         };
+        if now > state_snapshot.local_clock {
+            state_snapshot.local_clock = now;
+        }
 
         let cedar_receipt = match self.ctx.policy_engine.evaluate_intent(
             &oracle,

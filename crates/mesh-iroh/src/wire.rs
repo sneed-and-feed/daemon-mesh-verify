@@ -8,13 +8,18 @@
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    Decision, DecisionKind, DenyReason, Scope, Tier, WireError, from_dag_cbor, to_dag_cbor,
+    Cid, Decision, DecisionKind, DenyReason, Did, Scope, ScopeEntry, Tier, WireError, blake3_cid,
+    from_dag_cbor, to_dag_cbor,
 };
 use sim_policy::CedarPolicyReceipt;
 use thiserror::Error;
 
 /// ALPN identifier for offline-first daemon capability admission over Iroh QUIC.
 pub const DAEMON_AUTH_ALPN: &[u8] = b"/sneed-daemon/auth-cbor/1";
+
+/// Domain separation prefix for deterministic intent challenge CIDs bound by
+/// `SignedUserPresenceAttestation`.
+pub const DOMAIN_INTENT_CHALLENGE: &[u8] = b"daemon-mesh/intent-challenge/v1";
 
 /// Hard upper bound on any single wire frame (header + payload), enforced prior
 /// to CBOR deserialization.
@@ -35,9 +40,41 @@ pub const TAG_POLICY_RECEIPT: u8 = 0x04;
 pub const TAG_HYDRATE_BLOBS: u8 = 0x05;
 
 const FLAG_TIER_MASK: u8 = 0b0000_0011;
-const FLAG_BIOMETRIC_RECENT: u8 = 0b0000_0100;
 const FLAG_POLICY_FORBID: u8 = 0b0000_1000;
 const FLAG_EXPLICIT_SCOPE: u8 = 0b0001_0000;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IntentChallengeBody<'a> {
+    request_id: u64,
+    target_resource_id: u64,
+    invoker: Did,
+    tier: Tier,
+    required_scope: &'a [ScopeEntry],
+    history_merkle_root: Option<Cid>,
+}
+
+/// Compute the deterministic domain-separated BLAKE3 challenge CID binding an invocation
+/// for `SignedUserPresenceAttestation` challenge-response verification.
+pub fn compute_intent_challenge_cid(
+    request_id: u64,
+    target_resource_id: u64,
+    invoker: Did,
+    tier: Tier,
+    required_scope: &[ScopeEntry],
+    history_merkle_root: Option<Cid>,
+) -> Result<Cid, WireError> {
+    let body = IntentChallengeBody {
+        request_id,
+        target_resource_id,
+        invoker,
+        tier,
+        required_scope,
+        history_merkle_root,
+    };
+    let cbor = to_dag_cbor(&body)?;
+    Ok(blake3_cid(DOMAIN_INTENT_CHALLENGE, &cbor))
+}
 
 /// Errors produced while framing, encoding, decoding, or reading/writing wire frames.
 #[derive(Debug, Error)]
@@ -66,7 +103,6 @@ pub struct InvokeMeta {
     pub request_id: u64,
     pub target_resource_id: u64,
     pub tier: Tier,
-    pub biometric_recent: bool,
     pub policy_forbid_flag: bool,
     /// Optional explicit required scope. When `None`, defaults to the leaf delegation's scope.
     pub required_scope: Option<Scope>,
@@ -81,9 +117,6 @@ impl InvokeMeta {
             Tier::High => 2,
         };
         let mut flags = tier_bits;
-        if self.biometric_recent {
-            flags |= FLAG_BIOMETRIC_RECENT;
-        }
         if self.policy_forbid_flag {
             flags |= FLAG_POLICY_FORBID;
         }
@@ -122,15 +155,11 @@ impl InvokeMeta {
                 )));
             }
         };
-        if (flags
-            & !(FLAG_TIER_MASK | FLAG_BIOMETRIC_RECENT | FLAG_POLICY_FORBID | FLAG_EXPLICIT_SCOPE))
-            != 0
-        {
+        if (flags & !(FLAG_TIER_MASK | FLAG_POLICY_FORBID | FLAG_EXPLICIT_SCOPE)) != 0 {
             return Err(WireFrameError::MalformedMeta(format!(
                 "reserved flag bits set: 0x{flags:02x}"
             )));
         }
-        let biometric_recent = (flags & FLAG_BIOMETRIC_RECENT) != 0;
         let policy_forbid_flag = (flags & FLAG_POLICY_FORBID) != 0;
         let has_scope = (flags & FLAG_EXPLICIT_SCOPE) != 0;
 
@@ -162,7 +191,6 @@ impl InvokeMeta {
                 request_id,
                 target_resource_id,
                 tier,
-                biometric_recent,
                 policy_forbid_flag,
                 required_scope,
             },

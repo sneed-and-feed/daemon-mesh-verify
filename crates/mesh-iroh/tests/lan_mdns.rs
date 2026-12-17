@@ -1,8 +1,10 @@
-//! Live offline LAN mDNS zero-IP discovery test for `mesh-iroh`.
+//! Live offline LAN mDNS zero-IP discovery test for `mesh-iroh` (v0.0.4).
 //!
 //! Passes ONLY the responder's 32-byte `EndpointId` (zero `SocketAddr`, zero `MemoryLookup`,
-//! zero cloud DNS/Pkarr, `presets::Minimal` + `RelayMode::Disabled`) and verifies cold + warm
-//! Cedar `Permit` over mDNS-discovered direct LAN QUIC.
+//! zero cloud DNS/Pkarr, `presets::Minimal` + `RelayMode::Disabled`), bootstraps trust
+//! strictly from a verified owner-root `RootTrustManifest`, signs challenge-bound
+//! `SignedUserPresenceAttestation`s for `Tier::High`, and verifies cold + warm Cedar `Permit`
+//! over mDNS-discovered direct LAN QUIC.
 //!
 //! Environment controls:
 //! - `SIM_REQUIRE_MDNS=1`: fail hard if mDNS initialization or peer discovery fails.
@@ -16,15 +18,16 @@ use std::time::Duration;
 use iroh::EndpointAddr;
 use iroh_mdns_address_lookup::DiscoveryEvent;
 use mesh_iroh::cache::build_warm_cache_artifacts;
+use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest};
 use mesh_iroh::transport::TransportMode;
-use mesh_iroh::wire::InvokeMeta;
+use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{LoopbackWitnessProvider, VirtualClock, WitnessProvider};
 use mesh_iroh::{DaemonNode, DaemonNodeConfig};
 use n0_future::StreamExt;
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
-    Did, EpochHeader, KeyRegistry, NodeState, ScopeEntry, Sig, SignedDelegation, Tier, blake3_cid,
-    epoch_payload_hash,
+    Did, EpochHeader, NodeState, ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation,
+    Tier, UserPresenceBody, blake3_cid, epoch_payload_hash,
 };
 use tokio::time::timeout;
 
@@ -35,6 +38,7 @@ const PRESENTER_DID: Did = 3;
 const RESPONDER_DID: Did = 4;
 const WITNESS_1_DID: Did = 1001;
 const WITNESS_2_DID: Did = 1002;
+const AUTHENTICATOR_DID: Did = 2001;
 
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -70,6 +74,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     let seed_responder = deterministic_seed(RESPONDER_DID, 77);
     let seed_w1 = deterministic_seed(WITNESS_1_DID, 77);
     let seed_w2 = deterministic_seed(WITNESS_2_DID, 77);
+    let seed_auth = deterministic_seed(AUTHENTICATOR_DID, 77);
 
     let kp_root = DaemonKeypair::from_seed(ROOT_DID, seed_root);
     let kp_delegate = DaemonKeypair::from_seed(DELEGATE_DID, seed_delegate);
@@ -77,18 +82,69 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     let kp_responder = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder);
     let kp_w1 = DaemonKeypair::from_seed(WITNESS_1_DID, seed_w1);
     let kp_w2 = DaemonKeypair::from_seed(WITNESS_2_DID, seed_w2);
+    let kp_auth = DaemonKeypair::from_seed(AUTHENTICATOR_DID, seed_auth);
 
-    let mut registry = KeyRegistry::new();
-    for kp in [
-        &kp_root,
-        &kp_delegate,
-        &kp_presenter,
-        &kp_responder,
-        &kp_w1,
-        &kp_w2,
-    ] {
-        registry.register_keypair(kp);
-    }
+    let topic_tag = b"did:daemon-mesh:lan-root:1";
+    let gossip_key =
+        RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, topic_tag, b"lan-mdns-v004");
+    let mut manifest = RootTrustManifest::new(&kp_root, topic_tag.to_vec(), gossip_key);
+    manifest
+        .enroll(
+            &kp_root,
+            DELEGATE_DID,
+            kp_delegate.public_key_bytes(),
+            [DeviceRole::Presenter],
+            NOW_TS - 100,
+        )
+        .expect("enroll delegate");
+    manifest
+        .enroll(
+            &kp_root,
+            PRESENTER_DID,
+            kp_presenter.public_key_bytes(),
+            [DeviceRole::Presenter],
+            NOW_TS - 100,
+        )
+        .expect("enroll presenter");
+    manifest
+        .enroll(
+            &kp_root,
+            RESPONDER_DID,
+            kp_responder.public_key_bytes(),
+            [DeviceRole::Actuator],
+            NOW_TS - 100,
+        )
+        .expect("enroll responder");
+    manifest
+        .enroll(
+            &kp_root,
+            WITNESS_1_DID,
+            kp_w1.public_key_bytes(),
+            [DeviceRole::ProximityWitness],
+            NOW_TS - 100,
+        )
+        .expect("enroll w1");
+    manifest
+        .enroll(
+            &kp_root,
+            WITNESS_2_DID,
+            kp_w2.public_key_bytes(),
+            [DeviceRole::ProximityWitness],
+            NOW_TS - 100,
+        )
+        .expect("enroll w2");
+    manifest
+        .enroll(
+            &kp_root,
+            AUTHENTICATOR_DID,
+            kp_auth.public_key_bytes(),
+            [DeviceRole::UserPresenceAuthenticator],
+            NOW_TS - 100,
+        )
+        .expect("enroll authenticator");
+
+    let verified_manifest = manifest.verify().expect("verify owner-root manifest");
+    let registry = verified_manifest.build_key_registry();
 
     let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"mesh-iroh-lan-mdns-epoch-v1");
     let mut genesis_epoch = EpochHeader {
@@ -106,6 +162,10 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     };
     genesis_epoch.sig.payload_hash = epoch_payload_hash(&genesis_epoch);
 
+    let leaf_scope = vec![ScopeEntry {
+        action: 7,
+        resource_mask: 0x7F,
+    }];
     let d1 = SignedDelegation::sign(
         &kp_root,
         DelegationBody {
@@ -126,10 +186,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         DelegationBody {
             issuer: DELEGATE_DID,
             audience: PRESENTER_DID,
-            scope: vec![ScopeEntry {
-                action: 7,
-                resource_mask: 0x7F,
-            }],
+            scope: leaf_scope.clone(),
             not_before: NOW_TS - 3_599,
             expiry: NOW_TS + 86_399,
             parent_cid: Some(d1.cid),
@@ -144,24 +201,89 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         .collect_witnesses(PRESENTER_DID, epoch_cid, NOW_TS - 2)
         .expect("collect witnesses");
 
-    let bundle = CapabilityBundle {
+    let meta_cold = InvokeMeta {
+        request_id: 101,
+        target_resource_id: 1,
+        tier: Tier::High,
+        policy_forbid_flag: false,
+        required_scope: None,
+    };
+    let cold_challenge = compute_intent_challenge_cid(
+        meta_cold.request_id,
+        meta_cold.target_resource_id,
+        PRESENTER_DID,
+        meta_cold.tier,
+        &leaf_scope,
+        Some(epoch_cid),
+    )
+    .expect("cold challenge cid");
+    let cold_presence = SignedUserPresenceAttestation::sign(
+        &kp_auth,
+        UserPresenceBody {
+            authenticator: AUTHENTICATOR_DID,
+            subject: PRESENTER_DID,
+            challenge_cid: cold_challenge,
+            attested_at: NOW_TS - 1,
+            user_verified: true,
+        },
+    )
+    .expect("sign cold presence");
+
+    let bundle_cold = CapabilityBundle {
+        chain: vec![d1.clone(), d2.clone()],
+        witnesses: witnesses.clone(),
+        history_merkle_root: Some(epoch_cid),
+        presence: Some(cold_presence),
+    };
+    let warm_artifacts =
+        build_warm_cache_artifacts(&bundle_cold, &registry).expect("warm artifacts");
+
+    let meta_warm = InvokeMeta {
+        request_id: 102,
+        target_resource_id: 1,
+        tier: Tier::High,
+        policy_forbid_flag: false,
+        required_scope: None,
+    };
+    let warm_challenge = compute_intent_challenge_cid(
+        meta_warm.request_id,
+        meta_warm.target_resource_id,
+        PRESENTER_DID,
+        meta_warm.tier,
+        &leaf_scope,
+        Some(epoch_cid),
+    )
+    .expect("warm challenge cid");
+    let warm_presence = SignedUserPresenceAttestation::sign(
+        &kp_auth,
+        UserPresenceBody {
+            authenticator: AUTHENTICATOR_DID,
+            subject: PRESENTER_DID,
+            challenge_cid: warm_challenge,
+            attested_at: NOW_TS - 1,
+            user_verified: true,
+        },
+    )
+    .expect("sign warm presence");
+    let bundle_warm = CapabilityBundle {
         chain: vec![d1, d2],
         witnesses,
         history_merkle_root: Some(epoch_cid),
-        presence: None,
+        presence: Some(warm_presence),
     };
-    let warm_artifacts = build_warm_cache_artifacts(&bundle, &registry).expect("warm artifacts");
-    let compact = CompactCborBundle::from_capability_bundle(
-        &bundle,
+    let compact_warm = CompactCborBundle::from_capability_bundle(
+        &bundle_warm,
         warm_artifacts.issuer_card_cid,
         warm_artifacts.witness_set_cid,
     );
 
+    // Leave trusted_witnesses and trusted_authenticators empty here to prove
+    // DaemonNode::spawn bootstraps them strictly from VerifiedTrustManifest.
     let state = NodeState {
         local_clock: NOW_TS,
         revoked_cids: vec![],
         revoked_dids: vec![],
-        trusted_witnesses: vec![WITNESS_1_DID, WITNESS_2_DID],
+        trusted_witnesses: vec![],
         trusted_authenticators: vec![],
         known_epochs: vec![genesis_epoch],
         equivocators: vec![],
@@ -180,16 +302,15 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     let responder = DaemonNode::spawn(DaemonNodeConfig {
         did: RESPONDER_DID,
         secret_seed: seed_responder,
+        trust_manifest: verified_manifest.clone(),
         initial_state: state.clone(),
-        registry: registry.clone(),
         transport_mode: mode.clone(),
         transport_hook: None,
         clock: Arc::new(VirtualClock::new(NOW_TS)),
-        root_did_bytes: b"did:daemon-mesh:lan-root:1".to_vec(),
-        root_did: Some(ROOT_DID),
         gossip_bootstrap: vec![],
         policy_engine: None,
         ranging_sensor: None,
+        max_bound_rtt_ns: None,
     })
     .await
     .expect("spawn LAN mDNS responder");
@@ -197,16 +318,15 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     let presenter = DaemonNode::spawn(DaemonNodeConfig {
         did: PRESENTER_DID,
         secret_seed: seed_presenter,
+        trust_manifest: verified_manifest,
         initial_state: state,
-        registry,
         transport_mode: mode,
         transport_hook: None,
         clock: Arc::new(VirtualClock::new(NOW_TS)),
-        root_did_bytes: b"did:daemon-mesh:lan-root:1".to_vec(),
-        root_did: Some(ROOT_DID),
         gossip_bootstrap: vec![],
         policy_engine: None,
         ranging_sensor: None,
+        max_bound_rtt_ns: None,
     })
     .await
     .expect("spawn LAN mDNS presenter");
@@ -282,41 +402,30 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         responder_id.fmt_short()
     );
 
-    let meta_cold = InvokeMeta {
-        request_id: 101,
-        target_resource_id: 1,
-        tier: Tier::High,
-        biometric_recent: true,
-        policy_forbid_flag: false,
-        required_scope: None,
-    };
     let cold_out = timeout(
         Duration::from_secs(10),
-        presenter.invoke_cold(id_only_addr.clone(), meta_cold, &bundle),
+        presenter.invoke_cold(id_only_addr.clone(), meta_cold, &bundle_cold),
     )
     .await
     .expect("cold invoke over mDNS timed out")
     .expect("cold invoke over mDNS");
-    assert!(cold_out.initial_wire_bytes <= 1000);
+    assert!(cold_out.initial_wire_bytes <= 1250);
     assert_eq!(cold_out.receipt.decision, DecisionKind::Permit);
     assert_eq!(responder.cid_cache_len(), 2);
 
-    let meta_warm = InvokeMeta {
-        request_id: 102,
-        target_resource_id: 1,
-        tier: Tier::High,
-        biometric_recent: true,
-        policy_forbid_flag: false,
-        required_scope: None,
-    };
     let warm_out = timeout(
         Duration::from_secs(10),
-        presenter.invoke_warm(id_only_addr, meta_warm, &compact, &warm_artifacts.blobs),
+        presenter.invoke_warm(
+            id_only_addr,
+            meta_warm,
+            &compact_warm,
+            &warm_artifacts.blobs,
+        ),
     )
     .await
     .expect("warm invoke over mDNS timed out")
     .expect("warm invoke over mDNS");
-    assert!(warm_out.initial_wire_bytes <= 480);
+    assert!(warm_out.initial_wire_bytes <= 600);
     assert_eq!(warm_out.receipt.decision, DecisionKind::Permit);
     assert!(warm_out.hydrated_cids.is_empty());
 

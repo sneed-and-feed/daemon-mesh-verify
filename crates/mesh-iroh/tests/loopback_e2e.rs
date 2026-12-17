@@ -1,7 +1,9 @@
-//! Live offline-first loopback E2E tests for `mesh-iroh`.
+//! Live offline-first loopback E2E tests for `mesh-iroh` (v0.0.4).
 //!
-//! All tests run strictly on `127.0.0.1:0` with `presets::Minimal` + `RelayMode::Disabled`,
-//! `MemoryLookup`, virtual clocks, and bounded 10-second timeouts (zero external network).
+//! All 12 tests run strictly on `127.0.0.1:0` with `presets::Minimal` + `RelayMode::Disabled`,
+//! `MemoryLookup`, virtual clocks, verified owner-root `RootTrustManifest`s, signed
+//! challenge-bound `UserPresenceAttestation`s, 2-step timed nonce-echo distance-bounding on
+//! `DAEMON_WITNESS_ALPN`, and fixed-size 256 B authenticated encrypted gossip envelopes.
 
 #![forbid(unsafe_code)]
 
@@ -9,24 +11,29 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::ConnectionError;
 use mesh_iroh::cache::build_warm_cache_artifacts;
-use mesh_iroh::gossip::SignedFaultEvidence;
+use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest, VerifiedTrustManifest};
+use mesh_iroh::gossip::{
+    BLINDED_GOSSIP_WIRE_BYTES, BlindedGossipEnvelope, GossipDelta, SignedFaultEvidence,
+};
 use mesh_iroh::handler::{CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON};
 use mesh_iroh::rotation::{KeyRotationRecord, RotationError};
 use mesh_iroh::transport::TransportMode;
-use mesh_iroh::wire::InvokeMeta;
+use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{
     LoopbackWitnessProvider, QuicWitnessProvider, RangingSensor, StaticRangingSensor, VirtualClock,
-    WitnessChallenge, WitnessProvider, WitnessResponse,
+    WitnessChallenge, WitnessError, WitnessProvider, WitnessResponse,
 };
 use mesh_iroh::{DaemonNode, DaemonNodeConfig};
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind,
     DelegationBody, DenyReason, Did, EpochHeader, KeyRegistry, ListOracle, NodeState,
-    RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedRevocation, Tier, blake3_cid,
-    detect_equivocation, epoch_payload_hash,
+    RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedRevocation,
+    SignedUserPresenceAttestation, SignedWitnessReceipt, Tier, Timestamp, UserPresenceBody,
+    blake3_cid, detect_equivocation, epoch_payload_hash,
 };
 use tokio::time::timeout;
 
@@ -36,9 +43,10 @@ const DELEGATE_DID: Did = 2;
 const PRESENTER_DID: Did = 3;
 const RESPONDER_DID: Did = 4;
 const MONITOR_DID: Did = 5;
-const IMPOSTOR_DID: Did = 6;
+const OTHER_PEER_DID: Did = 6;
 const WITNESS_1_DID: Did = 1001;
 const WITNESS_2_DID: Did = 1002;
+const AUTHENTICATOR_DID: Did = 2001;
 const NOW_TS: u64 = 1_000_000;
 const ROOT_TOPIC_TAG: &[u8] = b"did:daemon-mesh:root:1";
 
@@ -55,23 +63,27 @@ struct TestFixture {
     kp_presenter: DaemonKeypair,
     kp_responder: DaemonKeypair,
     kp_monitor: DaemonKeypair,
-    kp_impostor: DaemonKeypair,
+    kp_other_peer: DaemonKeypair,
     kp_w1: DaemonKeypair,
     kp_w2: DaemonKeypair,
+    kp_auth: DaemonKeypair,
     seed_root: [u8; 32],
     seed_presenter: [u8; 32],
     seed_responder: [u8; 32],
     seed_monitor: [u8; 32],
-    seed_impostor: [u8; 32],
+    seed_other_peer: [u8; 32],
     seed_w1: [u8; 32],
     seed_w2: [u8; 32],
+    seed_auth: [u8; 32],
+    manifest: VerifiedTrustManifest,
     registry: KeyRegistry,
     epoch_cid: Cid,
     genesis_epoch: EpochHeader,
     d1: SignedDelegation,
     d2: SignedDelegation,
-    bundle: CapabilityBundle,
-    compact: CompactCborBundle,
+    witnesses: Vec<SignedWitnessReceipt>,
+    issuer_card_cid: Option<Cid>,
+    witness_set_cid: Option<Cid>,
     local_blobs: BTreeMap<[u8; 32], Vec<u8>>,
     base_state: NodeState,
 }
@@ -83,32 +95,101 @@ impl TestFixture {
         let seed_presenter = deterministic_seed(PRESENTER_DID, salt);
         let seed_responder = deterministic_seed(RESPONDER_DID, salt);
         let seed_monitor = deterministic_seed(MONITOR_DID, salt);
-        let seed_impostor = deterministic_seed(IMPOSTOR_DID, salt);
+        let seed_other_peer = deterministic_seed(OTHER_PEER_DID, salt);
         let seed_w1 = deterministic_seed(WITNESS_1_DID, salt);
         let seed_w2 = deterministic_seed(WITNESS_2_DID, salt);
+        let seed_auth = deterministic_seed(AUTHENTICATOR_DID, salt);
 
         let kp_root = DaemonKeypair::from_seed(ROOT_DID, seed_root);
         let kp_delegate = DaemonKeypair::from_seed(DELEGATE_DID, seed_delegate);
         let kp_presenter = DaemonKeypair::from_seed(PRESENTER_DID, seed_presenter);
         let kp_responder = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder);
         let kp_monitor = DaemonKeypair::from_seed(MONITOR_DID, seed_monitor);
-        let kp_impostor = DaemonKeypair::from_seed(IMPOSTOR_DID, seed_impostor);
+        let kp_other_peer = DaemonKeypair::from_seed(OTHER_PEER_DID, seed_other_peer);
         let kp_w1 = DaemonKeypair::from_seed(WITNESS_1_DID, seed_w1);
         let kp_w2 = DaemonKeypair::from_seed(WITNESS_2_DID, seed_w2);
+        let kp_auth = DaemonKeypair::from_seed(AUTHENTICATOR_DID, seed_auth);
 
-        let mut registry = KeyRegistry::new();
-        for kp in [
-            &kp_root,
-            &kp_delegate,
-            &kp_presenter,
-            &kp_responder,
-            &kp_monitor,
-            &kp_impostor,
-            &kp_w1,
-            &kp_w2,
-        ] {
-            registry.register_keypair(kp);
-        }
+        // Explicit owner-root enrollment ceremony producing a verified RootTrustManifest.
+        let gossip_key =
+            RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, ROOT_TOPIC_TAG, &[salt]);
+        let mut raw_manifest =
+            RootTrustManifest::new(&kp_root, ROOT_TOPIC_TAG.to_vec(), gossip_key);
+        raw_manifest
+            .enroll(
+                &kp_root,
+                DELEGATE_DID,
+                kp_delegate.public_key_bytes(),
+                [DeviceRole::Presenter],
+                NOW_TS - 500,
+            )
+            .expect("enroll delegate");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                PRESENTER_DID,
+                kp_presenter.public_key_bytes(),
+                [DeviceRole::Presenter],
+                NOW_TS - 500,
+            )
+            .expect("enroll presenter");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                RESPONDER_DID,
+                kp_responder.public_key_bytes(),
+                [DeviceRole::Actuator],
+                NOW_TS - 500,
+            )
+            .expect("enroll responder");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                MONITOR_DID,
+                kp_monitor.public_key_bytes(),
+                [DeviceRole::Actuator],
+                NOW_TS - 500,
+            )
+            .expect("enroll monitor");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                OTHER_PEER_DID,
+                kp_other_peer.public_key_bytes(),
+                [DeviceRole::Presenter],
+                NOW_TS - 500,
+            )
+            .expect("enroll other peer");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                WITNESS_1_DID,
+                kp_w1.public_key_bytes(),
+                [DeviceRole::ProximityWitness],
+                NOW_TS - 500,
+            )
+            .expect("enroll w1");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                WITNESS_2_DID,
+                kp_w2.public_key_bytes(),
+                [DeviceRole::ProximityWitness],
+                NOW_TS - 500,
+            )
+            .expect("enroll w2");
+        raw_manifest
+            .enroll(
+                &kp_root,
+                AUTHENTICATOR_DID,
+                kp_auth.public_key_bytes(),
+                [DeviceRole::UserPresenceAuthenticator],
+                NOW_TS - 500,
+            )
+            .expect("enroll authenticator");
+
+        let manifest = raw_manifest.verify().expect("verify owner-root manifest");
+        let registry = manifest.build_key_registry();
 
         let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"mesh-iroh-genesis-epoch-v1");
         let mut genesis_epoch = EpochHeader {
@@ -165,26 +246,22 @@ impl TestFixture {
             .collect_witnesses(PRESENTER_DID, epoch_cid, NOW_TS - 2)
             .expect("collect witnesses");
 
-        let bundle = CapabilityBundle {
+        let base_bundle = CapabilityBundle {
             chain: vec![d1.clone(), d2.clone()],
-            witnesses,
+            witnesses: witnesses.clone(),
             history_merkle_root: Some(epoch_cid),
             presence: None,
         };
-
         let warm_artifacts =
-            build_warm_cache_artifacts(&bundle, &registry).expect("build warm artifacts");
-        let compact = CompactCborBundle::from_capability_bundle(
-            &bundle,
-            warm_artifacts.issuer_card_cid,
-            warm_artifacts.witness_set_cid,
-        );
+            build_warm_cache_artifacts(&base_bundle, &registry).expect("build warm artifacts");
 
+        // Leave trusted_witnesses and trusted_authenticators empty so DaemonNode::spawn
+        // proves they are populated exclusively from VerifiedTrustManifest.
         let base_state = NodeState {
             local_clock: NOW_TS,
             revoked_cids: vec![],
             revoked_dids: vec![],
-            trusted_witnesses: vec![WITNESS_1_DID, WITNESS_2_DID],
+            trusted_witnesses: vec![],
             trusted_authenticators: vec![],
             known_epochs: vec![genesis_epoch.clone()],
             equivocators: vec![],
@@ -201,23 +278,27 @@ impl TestFixture {
             kp_presenter,
             kp_responder,
             kp_monitor,
-            kp_impostor,
+            kp_other_peer,
             kp_w1,
             kp_w2,
+            kp_auth,
             seed_root,
             seed_presenter,
             seed_responder,
             seed_monitor,
-            seed_impostor,
+            seed_other_peer,
             seed_w1,
             seed_w2,
+            seed_auth,
+            manifest,
             registry,
             epoch_cid,
             genesis_epoch,
             d1,
             d2,
-            bundle,
-            compact,
+            witnesses,
+            issuer_card_cid: warm_artifacts.issuer_card_cid,
+            witness_set_cid: warm_artifacts.witness_set_cid,
             local_blobs: warm_artifacts.blobs,
             base_state,
         }
@@ -228,10 +309,69 @@ impl TestFixture {
             request_id,
             target_resource_id: 1,
             tier: Tier::High,
-            biometric_recent: true,
             policy_forbid_flag: false,
             required_scope: None,
         }
+    }
+
+    fn challenge_cid_for(&self, meta: &InvokeMeta) -> Cid {
+        let scope = meta
+            .required_scope
+            .as_deref()
+            .unwrap_or(&self.d2.body.scope);
+        compute_intent_challenge_cid(
+            meta.request_id,
+            meta.target_resource_id,
+            PRESENTER_DID,
+            meta.tier,
+            scope,
+            Some(self.epoch_cid),
+        )
+        .expect("compute intent challenge cid")
+    }
+
+    fn sign_presence(
+        &self,
+        meta: &InvokeMeta,
+        signer: &DaemonKeypair,
+        attested_at: Timestamp,
+        user_verified: bool,
+    ) -> SignedUserPresenceAttestation {
+        let challenge_cid = self.challenge_cid_for(meta);
+        SignedUserPresenceAttestation::sign(
+            signer,
+            UserPresenceBody {
+                authenticator: signer.did(),
+                subject: PRESENTER_DID,
+                challenge_cid,
+                attested_at,
+                user_verified,
+            },
+        )
+        .expect("sign presence attestation")
+    }
+
+    fn bundle_for(&self, meta: &InvokeMeta) -> CapabilityBundle {
+        let presence = if meta.tier == Tier::High {
+            Some(self.sign_presence(meta, &self.kp_auth, NOW_TS - 1, true))
+        } else {
+            None
+        };
+        CapabilityBundle {
+            chain: vec![self.d1.clone(), self.d2.clone()],
+            witnesses: self.witnesses.clone(),
+            history_merkle_root: Some(self.epoch_cid),
+            presence,
+        }
+    }
+
+    fn compact_for(&self, meta: &InvokeMeta) -> CompactCborBundle {
+        let bundle = self.bundle_for(meta);
+        CompactCborBundle::from_capability_bundle(
+            &bundle,
+            self.issuer_card_cid,
+            self.witness_set_cid,
+        )
     }
 
     async fn spawn_loopback_node(
@@ -241,31 +381,41 @@ impl TestFixture {
         lookup: MemoryLookup,
         bootstrap: Vec<iroh::EndpointId>,
     ) -> DaemonNode {
-        self.spawn_loopback_node_with_sensor(did, seed, lookup, bootstrap, None)
-            .await
+        self.spawn_loopback_node_full(
+            did,
+            seed,
+            lookup,
+            bootstrap,
+            Arc::new(VirtualClock::new(NOW_TS)),
+            None,
+            None,
+        )
+        .await
     }
 
-    async fn spawn_loopback_node_with_sensor(
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_loopback_node_full(
         &self,
         did: Did,
         seed: [u8; 32],
         lookup: MemoryLookup,
         bootstrap: Vec<iroh::EndpointId>,
+        clock: Arc<VirtualClock>,
         ranging_sensor: Option<Arc<dyn RangingSensor>>,
+        max_bound_rtt_ns: Option<u64>,
     ) -> DaemonNode {
         DaemonNode::spawn(DaemonNodeConfig {
             did,
             secret_seed: seed,
+            trust_manifest: self.manifest.clone(),
             initial_state: self.base_state.clone(),
-            registry: self.registry.clone(),
             transport_mode: TransportMode::loopback_with(lookup),
             transport_hook: None,
-            clock: Arc::new(VirtualClock::new(NOW_TS)),
-            root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
-            root_did: Some(ROOT_DID),
+            clock,
             gossip_bootstrap: bootstrap,
             policy_engine: None,
             ranging_sensor,
+            max_bound_rtt_ns,
         })
         .await
         .expect("spawn loopback DaemonNode")
@@ -305,20 +455,26 @@ async fn test_cold_944b_warms_cache_then_warm_452b_permits() {
         lookup.add_endpoint_info(presenter.endpoint_addr());
 
         assert_eq!(responder.cid_cache_len(), 0);
+        // Verify trust manifest bootstrapped both witness and authenticator sets.
+        let snap = responder.state_snapshot();
+        assert_eq!(snap.trusted_witnesses, vec![WITNESS_1_DID, WITNESS_2_DID]);
+        assert_eq!(snap.trusted_authenticators, vec![AUTHENTICATOR_DID]);
 
-        // 1) Cold self-contained DAG-CBOR invocation (~944 B payload, <= 1000 B total wire frame).
+        // 1) Cold Tier::High with signed UserPresenceAttestation warms CidCache.
+        let meta_cold = TestFixture::meta(1);
+        let bundle_cold = fx.bundle_for(&meta_cold);
         let cold_out = presenter
-            .invoke_cold(responder.endpoint_id(), TestFixture::meta(1), &fx.bundle)
+            .invoke_cold(responder.endpoint_id(), meta_cold, &bundle_cold)
             .await
             .expect("cold invoke");
         println!(
-            "[loopback_e2e] cold_wire_bytes={} B (payload={} B)",
+            "[loopback_e2e] cold_with_presence_wire_bytes={} B (payload={} B)",
             cold_out.initial_wire_bytes,
-            fx.bundle.encode_dag_cbor().expect("cbor").len()
+            bundle_cold.encode_dag_cbor().expect("cbor").len()
         );
         assert!(
-            cold_out.initial_wire_bytes <= 1000,
-            "cold frame exceeded 1000 B: {} B",
+            cold_out.initial_wire_bytes <= 1250,
+            "cold frame with presence exceeded 1250 B: {} B",
             cold_out.initial_wire_bytes
         );
         assert_eq!(cold_out.receipt.decision, DecisionKind::Permit);
@@ -330,32 +486,69 @@ async fn test_cold_944b_warms_cache_then_warm_452b_permits() {
             "cold Permit must warm CidCache with issuer_card + witness_set"
         );
 
-        // 2) Warm CID-referenced CompactCborBundle (~452 B payload, <= 480 B total wire frame).
-        let warm_out = presenter
+        // 2) Warm Tier::High WITH signed UserPresenceAttestation (0-RTT cache hit).
+        let meta_warm_high = TestFixture::meta(2);
+        let compact_high = fx.compact_for(&meta_warm_high);
+        let warm_high = presenter
             .invoke_warm(
                 responder.endpoint_id(),
-                TestFixture::meta(2),
-                &fx.compact,
+                meta_warm_high,
+                &compact_high,
                 &fx.local_blobs,
             )
             .await
-            .expect("warm invoke");
+            .expect("warm Tier::High invoke");
         println!(
-            "[loopback_e2e] warm_wire_bytes={} B (payload={} B)",
-            warm_out.initial_wire_bytes,
-            fx.compact.encode_compact_cbor().expect("compact").len()
+            "[loopback_e2e] warm_with_presence_wire_bytes={} B (payload={} B)",
+            warm_high.initial_wire_bytes,
+            compact_high.encode_compact_cbor().expect("compact").len()
         );
         assert!(
-            warm_out.initial_wire_bytes <= 480,
-            "warm frame exceeded 480 B: {} B",
-            warm_out.initial_wire_bytes
+            warm_high.initial_wire_bytes <= 600,
+            "warm frame with presence exceeded 600 B: {} B",
+            warm_high.initial_wire_bytes
         );
-        assert_eq!(warm_out.receipt.decision, DecisionKind::Permit);
-        assert_eq!(warm_out.receipt.deny_reason, None);
+        assert_eq!(warm_high.receipt.decision, DecisionKind::Permit);
+        assert_eq!(warm_high.receipt.deny_reason, None);
         assert!(
-            warm_out.hydrated_cids.is_empty(),
+            warm_high.hydrated_cids.is_empty(),
             "warm call after cold warm-up must hit CidCache with zero hydration RTTs"
         );
+
+        // 3) Warm Tier::Medium WITHOUT presence stays exact 452 B compact payload (458 B total wire frame).
+        let meta_warm_med = InvokeMeta {
+            request_id: 3,
+            target_resource_id: 1,
+            tier: Tier::Medium,
+            policy_forbid_flag: false,
+            required_scope: None,
+        };
+        let compact_med = fx.compact_for(&meta_warm_med);
+        let warm_med = presenter
+            .invoke_warm(
+                responder.endpoint_id(),
+                meta_warm_med,
+                &compact_med,
+                &fx.local_blobs,
+            )
+            .await
+            .expect("warm Tier::Medium invoke");
+        let compact_med_payload = compact_med
+            .encode_compact_cbor()
+            .expect("compact med")
+            .len();
+        println!(
+            "[loopback_e2e] warm_without_presence_wire_bytes={} B (payload={} B)",
+            warm_med.initial_wire_bytes, compact_med_payload
+        );
+        assert_eq!(compact_med_payload, 452);
+        assert!(
+            warm_med.initial_wire_bytes <= 480,
+            "warm frame without presence exceeded 480 B: {} B",
+            warm_med.initial_wire_bytes
+        );
+        assert_eq!(warm_med.receipt.decision, DecisionKind::Permit);
+        assert!(warm_med.hydrated_cids.is_empty());
 
         presenter.shutdown().await.expect("shutdown presenter");
         responder.shutdown().await.expect("shutdown responder");
@@ -381,11 +574,13 @@ async fn test_cache_miss_triggers_1rtt_need_cid_hydration() {
         assert_eq!(responder.cid_cache_len(), 0);
 
         // Direct Warm invocation against empty cache triggers 1-RTT 0x03 -> 0x05 blobs-only on SAME bi-stream.
+        let meta_10 = TestFixture::meta(10);
+        let compact_10 = fx.compact_for(&meta_10);
         let out = presenter
             .invoke_warm(
                 responder.endpoint_id(),
-                TestFixture::meta(10),
-                &fx.compact,
+                meta_10,
+                &compact_10,
                 &fx.local_blobs,
             )
             .await
@@ -394,11 +589,10 @@ async fn test_cache_miss_triggers_1rtt_need_cid_hydration() {
             .hydration_wire_bytes
             .expect("expected 0x05 HydrateBlobs frame on cache miss");
         println!(
-            "[loopback_e2e] warm_0x01_bytes={} B, hydrate_0x05_blobs_only_bytes={} B (saved ~{} B vs duplicate warm bundle)",
-            out.initial_wire_bytes, hydrate_bytes, out.initial_wire_bytes
+            "[loopback_e2e] warm_0x01_with_presence_bytes={} B, hydrate_0x05_blobs_only_bytes={} B",
+            out.initial_wire_bytes, hydrate_bytes
         );
-        assert!(out.initial_wire_bytes <= 480);
-        // Blobs-only 0x05 omits the duplicate ~458 B warm bundle and InvokeMeta.
+        assert!(out.initial_wire_bytes <= 600);
         assert!(
             hydrate_bytes < out.initial_wire_bytes,
             "blobs-only 0x05 frame ({hydrate_bytes} B) must omit the ~{} B duplicate warm bundle",
@@ -418,11 +612,13 @@ async fn test_cache_miss_triggers_1rtt_need_cid_hydration() {
         assert_eq!(responder.cid_cache_len(), 2);
 
         // Second Warm invocation must be a pure 0-RTT cache hit.
+        let meta_11 = TestFixture::meta(11);
+        let compact_11 = fx.compact_for(&meta_11);
         let hit = presenter
             .invoke_warm(
                 responder.endpoint_id(),
-                TestFixture::meta(11),
-                &fx.compact,
+                meta_11,
+                &compact_11,
                 &fx.local_blobs,
             )
             .await
@@ -455,23 +651,20 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
         assert_eq!(responder.cid_cache_len(), 0);
 
         // 1) Flip 1 byte in one hydrated blob -> BLAKE3 digest mismatch -> Deny + 0 cache writes.
+        let meta_20 = TestFixture::meta(20);
+        let compact_20 = fx.compact_for(&meta_20);
         let tampered_out = presenter
-            .invoke_warm_with_hydrator(
-                responder.endpoint_id(),
-                TestFixture::meta(20),
-                &fx.compact,
-                |missing| {
-                    let mut out = Vec::with_capacity(missing.len());
-                    for (idx, cid) in missing.iter().enumerate() {
-                        let mut raw = fx.local_blobs.get(cid).expect("blob").clone();
-                        if idx == 0 {
-                            raw[0] ^= 0xFF;
-                        }
-                        out.push(raw);
+            .invoke_warm_with_hydrator(responder.endpoint_id(), meta_20, &compact_20, |missing| {
+                let mut out = Vec::with_capacity(missing.len());
+                for (idx, cid) in missing.iter().enumerate() {
+                    let mut raw = fx.local_blobs.get(cid).expect("blob").clone();
+                    if idx == 0 {
+                        raw[0] ^= 0xFF;
                     }
-                    out
-                },
-            )
+                    out.push(raw);
+                }
+                out
+            })
             .await
             .expect("tampered hydration invoke");
 
@@ -494,11 +687,12 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
         // 2) Even with valid BLAKE3 digests, Cedar Deny MUST NOT populate CidCache.
         let mut forbid_meta = TestFixture::meta(21);
         forbid_meta.policy_forbid_flag = true;
+        let compact_21 = fx.compact_for(&forbid_meta);
         let deny_out = presenter
             .invoke_warm(
                 responder.endpoint_id(),
                 forbid_meta,
-                &fx.compact,
+                &compact_21,
                 &fx.local_blobs,
             )
             .await
@@ -511,19 +705,32 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             "Cedar Deny MUST NOT populate CidCache"
         );
 
-        // 3) Unregistered peer attempting self-asserted IssuerCard hydration for an unknown DID
+        // 3) Unenrolled peer attempting self-asserted IssuerCard hydration for an unknown DID
         //    on Tier::Low MUST be rejected and MUST NOT poison CidCache.
-        let rogue_did: Did = 9999;
-        let rogue_seed = deterministic_seed(rogue_did, 33);
-        let kp_rogue = DaemonKeypair::from_seed(rogue_did, rogue_seed);
-        let mut rogue_reg = KeyRegistry::new();
-        rogue_reg.register_keypair(&kp_rogue);
+        let unenrolled_did: Did = 9999;
+        let unenrolled_seed = deterministic_seed(unenrolled_did, 33);
+        let kp_unenrolled = DaemonKeypair::from_seed(unenrolled_did, unenrolled_seed);
+        let mut unenrolled_reg = KeyRegistry::new();
+        unenrolled_reg.register_keypair(&kp_unenrolled);
 
-        let rogue_del = SignedDelegation::sign(
-            &kp_rogue,
+        let unenrolled_gossip_key = RootTrustManifest::derive_mesh_gossip_key(
+            unenrolled_did,
+            b"did:daemon-mesh:separate-root:9999",
+            b"separate",
+        );
+        let unenrolled_manifest = RootTrustManifest::new(
+            &kp_unenrolled,
+            b"did:daemon-mesh:separate-root:9999".to_vec(),
+            unenrolled_gossip_key,
+        )
+        .verify()
+        .expect("verify separate manifest");
+
+        let unenrolled_del = SignedDelegation::sign(
+            &kp_unenrolled,
             DelegationBody {
-                issuer: rogue_did,
-                audience: rogue_did,
+                issuer: unenrolled_did,
+                audience: unenrolled_did,
                 scope: vec![ScopeEntry {
                     action: 1,
                     resource_mask: 0x01,
@@ -533,57 +740,55 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
                 parent_cid: None,
             },
         )
-        .expect("sign rogue delegation");
-        let rogue_bundle = CapabilityBundle {
-            chain: vec![rogue_del],
+        .expect("sign unenrolled delegation");
+        let unenrolled_bundle = CapabilityBundle {
+            chain: vec![unenrolled_del],
             witnesses: vec![],
             history_merkle_root: None,
             presence: None,
         };
-        let rogue_warm =
-            build_warm_cache_artifacts(&rogue_bundle, &rogue_reg).expect("rogue warm artifacts");
-        let rogue_compact = CompactCborBundle::from_capability_bundle(
-            &rogue_bundle,
-            rogue_warm.issuer_card_cid,
-            rogue_warm.witness_set_cid,
+        let unenrolled_warm = build_warm_cache_artifacts(&unenrolled_bundle, &unenrolled_reg)
+            .expect("unenrolled warm artifacts");
+        let unenrolled_compact = CompactCborBundle::from_capability_bundle(
+            &unenrolled_bundle,
+            unenrolled_warm.issuer_card_cid,
+            unenrolled_warm.witness_set_cid,
         );
-        let rogue_node = DaemonNode::spawn(DaemonNodeConfig {
-            did: rogue_did,
-            secret_seed: rogue_seed,
+        let unenrolled_node = DaemonNode::spawn(DaemonNodeConfig {
+            did: unenrolled_did,
+            secret_seed: unenrolled_seed,
+            trust_manifest: unenrolled_manifest,
             initial_state: fx.base_state.clone(),
-            registry: rogue_reg,
             transport_mode: TransportMode::loopback_with(lookup.clone()),
             transport_hook: None,
             clock: Arc::new(VirtualClock::new(NOW_TS)),
-            root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
-            root_did: Some(ROOT_DID),
             gossip_bootstrap: vec![],
             policy_engine: None,
             ranging_sensor: None,
+            max_bound_rtt_ns: None,
         })
         .await
-        .expect("spawn rogue node");
+        .expect("spawn unenrolled node");
 
-        let rogue_meta = InvokeMeta {
+        let unenrolled_meta = InvokeMeta {
             request_id: 22,
             target_resource_id: 1,
             tier: Tier::Low,
-            biometric_recent: false,
             policy_forbid_flag: false,
             required_scope: None,
         };
-        let rogue_out = rogue_node
+        let unenrolled_out = unenrolled_node
             .invoke_warm(
                 responder.endpoint_id(),
-                rogue_meta,
-                &rogue_compact,
-                &rogue_warm.blobs,
+                unenrolled_meta,
+                &unenrolled_compact,
+                &unenrolled_warm.blobs,
             )
             .await
-            .expect("rogue invoke");
-        assert_eq!(rogue_out.receipt.decision, DecisionKind::Deny);
+            .expect("unenrolled invoke");
+        assert_eq!(unenrolled_out.receipt.decision, DecisionKind::Deny);
         assert_eq!(
-            rogue_out.receipt.deny_reason,
+            unenrolled_out.receipt.deny_reason,
             Some(DenyReason::InvalidSignature)
         );
         assert_eq!(
@@ -591,7 +796,10 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             0,
             "unauthenticated DID self-hydration MUST NOT poison CidCache"
         );
-        rogue_node.shutdown().await.expect("shutdown rogue");
+        unenrolled_node
+            .shutdown()
+            .await
+            .expect("shutdown unenrolled");
 
         presenter.shutdown().await.expect("shutdown presenter");
         responder.shutdown().await.expect("shutdown responder");
@@ -609,21 +817,23 @@ async fn test_channel_binding_rejects_mismatched_presenter_key() {
         let responder = fx
             .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
             .await;
-        // Connect with IMPOSTOR_DID's Ed25519 key while presenting PRESENTER_DID's valid chain.
-        let impostor = fx
-            .spawn_loopback_node(IMPOSTOR_DID, fx.seed_impostor, lookup.clone(), vec![])
+        // Connect with OTHER_PEER_DID's Ed25519 key while presenting PRESENTER_DID's valid chain.
+        let other_peer = fx
+            .spawn_loopback_node(OTHER_PEER_DID, fx.seed_other_peer, lookup.clone(), vec![])
             .await;
         lookup.add_endpoint_info(responder.endpoint_addr());
 
         assert_ne!(
-            impostor.keypair().public_key_bytes(),
+            other_peer.keypair().public_key_bytes(),
             fx.kp_presenter.public_key_bytes()
         );
 
-        let out = impostor
-            .invoke_cold(responder.endpoint_id(), TestFixture::meta(30), &fx.bundle)
+        let meta_30 = TestFixture::meta(30);
+        let bundle_30 = fx.bundle_for(&meta_30);
+        let out = other_peer
+            .invoke_cold(responder.endpoint_id(), meta_30, &bundle_30)
             .await
-            .expect("impostor invoke");
+            .expect("other peer invoke");
 
         assert_eq!(out.receipt.decision, DecisionKind::Deny);
         assert_eq!(out.receipt.deny_reason, Some(DenyReason::InvalidSignature));
@@ -645,7 +855,7 @@ async fn test_channel_binding_rejects_mismatched_presenter_key() {
         }
         assert_eq!(responder.cid_cache_len(), 0);
 
-        impostor.shutdown().await.expect("shutdown impostor");
+        other_peer.shutdown().await.expect("shutdown other peer");
         responder.shutdown().await.expect("shutdown responder");
     })
     .await
@@ -684,30 +894,35 @@ async fn test_gossip_crdt_revocation_propagates_and_blocks_warm_bundle() {
             .await;
         lookup.add_endpoint_info(revoker.endpoint_addr());
 
-        // Ensure gossip overlay links are active before timing revocation convergence.
         wait_for_neighbor_up(&responder).await;
         wait_for_neighbor_up(&revoker).await;
 
         // Warm cache & confirm initial Warm Permit.
+        let meta_40 = TestFixture::meta(40);
         let cold_ok = presenter
-            .invoke_cold(responder.endpoint_id(), TestFixture::meta(40), &fx.bundle)
+            .invoke_cold(
+                responder.endpoint_id(),
+                meta_40.clone(),
+                &fx.bundle_for(&meta_40),
+            )
             .await
             .expect("initial cold");
         assert_eq!(cold_ok.receipt.decision, DecisionKind::Permit);
 
+        let meta_41 = TestFixture::meta(41);
         let warm_ok = presenter
             .invoke_warm(
                 responder.endpoint_id(),
-                TestFixture::meta(41),
-                &fx.compact,
+                meta_41.clone(),
+                &fx.compact_for(&meta_41),
                 &fx.local_blobs,
             )
             .await
             .expect("initial warm");
-        assert!(warm_ok.initial_wire_bytes <= 480);
+        assert!(warm_ok.initial_wire_bytes <= 600);
         assert_eq!(warm_ok.receipt.decision, DecisionKind::Permit);
 
-        // Broadcast signed revocation of leaf delegation CID `d2.cid` from root authority.
+        // Broadcast signed revocation of leaf delegation CID `d2.cid` in a 256 B blinded envelope.
         let signed_rev = SignedRevocation::sign(
             &fx.kp_root,
             RevocationBody {
@@ -752,17 +967,18 @@ async fn test_gossip_crdt_revocation_propagates_and_blocks_warm_bundle() {
         assert!(convergence < Duration::from_secs(2));
         assert!(responder.gossip().metrics().applied_revocations >= 1);
 
-        // Re-sending the exact same warm CompactCborBundle must now Deny with RevokedCid.
+        // Re-sending warm CompactCborBundle must now Deny with RevokedCid.
+        let meta_42 = TestFixture::meta(42);
         let warm_blocked = presenter
             .invoke_warm(
                 responder.endpoint_id(),
-                TestFixture::meta(42),
-                &fx.compact,
+                meta_42.clone(),
+                &fx.compact_for(&meta_42),
                 &fx.local_blobs,
             )
             .await
             .expect("post-revocation warm invoke");
-        assert!(warm_blocked.initial_wire_bytes <= 480);
+        assert!(warm_blocked.initial_wire_bytes <= 600);
         assert_eq!(warm_blocked.receipt.decision, DecisionKind::Deny);
         assert_eq!(
             warm_blocked.receipt.deny_reason,
@@ -813,8 +1029,13 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
         wait_for_neighbor_up(&monitor).await;
 
         // 1) Baseline Tier::High with witnesses [1001, 1002] (quorum_k = 2) -> Permit.
+        let meta_50 = TestFixture::meta(50);
         let baseline = presenter
-            .invoke_cold(responder.endpoint_id(), TestFixture::meta(50), &fx.bundle)
+            .invoke_cold(
+                responder.endpoint_id(),
+                meta_50.clone(),
+                &fx.bundle_for(&meta_50),
+            )
             .await
             .expect("baseline cold");
         assert_eq!(baseline.receipt.decision, DecisionKind::Permit);
@@ -889,11 +1110,12 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
         assert!(responder.gossip().metrics().applied_faults >= 1);
 
         // 3a) Re-submitting with quarantined witness 1001 included -> Deny(EquivocatingActor).
+        let meta_51 = TestFixture::meta(51);
         let with_equiv = presenter
             .invoke_warm(
                 responder.endpoint_id(),
-                TestFixture::meta(51),
-                &fx.compact,
+                meta_51.clone(),
+                &fx.compact_for(&meta_51),
                 &fx.local_blobs,
             )
             .await
@@ -910,18 +1132,15 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
         let single_witness = single_witness_provider
             .collect_witnesses(PRESENTER_DID, fx.epoch_cid, NOW_TS - 1)
             .expect("single witness");
+        let meta_52 = TestFixture::meta(52);
         let reduced_bundle = CapabilityBundle {
             chain: vec![fx.d1.clone(), fx.d2.clone()],
             witnesses: single_witness,
             history_merkle_root: Some(fx.epoch_cid),
-            presence: None,
+            presence: Some(fx.sign_presence(&meta_52, &fx.kp_auth, NOW_TS - 1, true)),
         };
         let reduced_out = presenter
-            .invoke_cold(
-                responder.endpoint_id(),
-                TestFixture::meta(52),
-                &reduced_bundle,
-            )
+            .invoke_cold(responder.endpoint_id(), meta_52, &reduced_bundle)
             .await
             .expect("invoke with reduced witness set");
         assert_eq!(reduced_out.receipt.decision, DecisionKind::Deny);
@@ -930,13 +1149,13 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
             Some(DenyReason::InsufficientWitnessQuorum)
         );
 
-        // Keep unused fixture fields referenced for clarity.
         let _ = (
             &fx.kp_delegate,
             &fx.kp_responder,
-            &fx.kp_impostor,
+            &fx.kp_other_peer,
             &fx.kp_w1,
             &fx.genesis_epoch,
+            &fx.seed_auth,
         );
 
         monitor.shutdown().await.expect("shutdown monitor");
@@ -973,8 +1192,9 @@ async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_ke
         wait_for_neighbor_up(&old_glasses).await;
 
         // Baseline: old_glasses unlocks car with cold -> warm Permit.
+        let meta_70 = TestFixture::meta(70);
         let baseline_cold = old_glasses
-            .invoke_cold(car.endpoint_id(), TestFixture::meta(70), &fx.bundle)
+            .invoke_cold(car.endpoint_id(), meta_70.clone(), &fx.bundle_for(&meta_70))
             .await
             .expect("baseline cold");
         assert_eq!(baseline_cold.receipt.decision, DecisionKind::Permit);
@@ -994,8 +1214,9 @@ async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_ke
         lookup.add_endpoint_info(new_glasses.endpoint_addr());
 
         // Before rotation, new_glasses MUST fail channel binding on car (403).
+        let meta_71 = TestFixture::meta(71);
         let pre_rot_new = new_glasses
-            .invoke_cold(car.endpoint_id(), TestFixture::meta(71), &fx.bundle)
+            .invoke_cold(car.endpoint_id(), meta_71.clone(), &fx.bundle_for(&meta_71))
             .await
             .expect("pre-rotation new_glasses invoke");
         assert_eq!(pre_rot_new.receipt.decision, DecisionKind::Deny);
@@ -1011,7 +1232,7 @@ async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_ke
             other => panic!("expected pre-rotation 403 close, got {other:?}"),
         }
 
-        // Gossip signed KeyRotationRecord (signed by retiring key) from old_glasses -> car.
+        // Gossip signed KeyRotationRecord inside a 256 B blinded envelope from old_glasses -> car.
         let rotation = KeyRotationRecord::sign_by_retiring(
             &fx.kp_presenter,
             1,
@@ -1053,11 +1274,12 @@ async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_ke
         assert!(car.gossip().metrics().applied_rotations >= 1);
 
         // Post-rotation: old_glasses MUST immediately fail channel binding (403)!
+        let meta_72 = TestFixture::meta(72);
         let retired_out = old_glasses
             .invoke_warm(
                 car.endpoint_id(),
-                TestFixture::meta(72),
-                &fx.compact,
+                meta_72.clone(),
+                &fx.compact_for(&meta_72),
                 &fx.local_blobs,
             )
             .await
@@ -1083,26 +1305,28 @@ async fn test_offline_key_rotation_over_gossip_retires_old_key_and_admits_new_ke
             other => panic!("expected retired key 403 close, got {other:?}"),
         }
 
-        // Post-rotation: new_glasses (EndpointId == new_pubkey) unlocks car with cold -> warm 458 B Permit!
+        // Post-rotation: new_glasses (EndpointId == new_pubkey) unlocks car with cold -> warm Permit!
+        let meta_73 = TestFixture::meta(73);
         let new_cold = new_glasses
-            .invoke_cold(car.endpoint_id(), TestFixture::meta(73), &fx.bundle)
+            .invoke_cold(car.endpoint_id(), meta_73.clone(), &fx.bundle_for(&meta_73))
             .await
             .expect("new_glasses cold invoke");
         assert_eq!(new_cold.receipt.decision, DecisionKind::Permit);
         assert_eq!(new_cold.receipt.deny_reason, None);
 
+        let meta_74 = TestFixture::meta(74);
         let new_warm = new_glasses
             .invoke_warm(
                 car.endpoint_id(),
-                TestFixture::meta(74),
-                &fx.compact,
+                meta_74.clone(),
+                &fx.compact_for(&meta_74),
                 &fx.local_blobs,
             )
             .await
             .expect("new_glasses warm invoke");
         assert!(
-            new_warm.initial_wire_bytes <= 480,
-            "warm frame exceeded 480 B: {} B",
+            new_warm.initial_wire_bytes <= 600,
+            "warm frame exceeded 600 B: {} B",
             new_warm.initial_wire_bytes
         );
         assert_eq!(new_warm.receipt.decision, DecisionKind::Permit);
@@ -1217,7 +1441,6 @@ async fn test_conflicting_key_rotation_triggers_equivocation_quarantine() {
         .expect("rot_a did not converge within 2s");
         assert!(!car.state_snapshot().equivocators.contains(&PRESENTER_DID));
 
-        // Mark latest version seen before broadcasting conflicting rot_b.
         let _ = version_rx.borrow_and_update();
 
         // Broadcast conflicting rot_b for the same (PRESENTER_DID, seq=1) -> equivocation quarantine!
@@ -1241,10 +1464,10 @@ async fn test_conflicting_key_rotation_triggers_equivocation_quarantine() {
         .expect("equivocation quarantine did not converge within 2s");
         assert!(car.gossip().metrics().rotation_equivocations >= 1);
 
-        // Subsequent intent from new_glasses_1 (whose key matches car's registry) MUST fail closed
-        // with Deny(EquivocatingActor).
+        // Subsequent intent from new_glasses_1 MUST fail closed with Deny(EquivocatingActor).
+        let meta_80 = TestFixture::meta(80);
         let blocked = new_glasses_1
-            .invoke_cold(car.endpoint_id(), TestFixture::meta(80), &fx.bundle)
+            .invoke_cold(car.endpoint_id(), meta_80.clone(), &fx.bundle_for(&meta_80))
             .await
             .expect("quarantined invoke");
         assert_eq!(blocked.receipt.decision, DecisionKind::Deny);
@@ -1294,21 +1517,25 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
             .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
             .await;
         let witness_1 = fx
-            .spawn_loopback_node_with_sensor(
+            .spawn_loopback_node_full(
                 WITNESS_1_DID,
                 fx.seed_w1,
                 lookup.clone(),
                 vec![],
+                Arc::new(VirtualClock::new(NOW_TS)),
                 Some(Arc::new(StaticRangingSensor::new(110))),
+                None,
             )
             .await;
         let witness_2 = fx
-            .spawn_loopback_node_with_sensor(
+            .spawn_loopback_node_full(
                 WITNESS_2_DID,
                 fx.seed_w2,
                 lookup.clone(),
                 vec![],
+                Arc::new(VirtualClock::new(NOW_TS)),
                 Some(Arc::new(StaticRangingSensor::new(125))),
+                None,
             )
             .await;
         let glasses = fx
@@ -1320,40 +1547,53 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
         lookup.add_endpoint_info(witness_2.endpoint_addr());
         lookup.add_endpoint_info(glasses.endpoint_addr());
 
-        // 1) Verify an unregistered caller querying witness-1 is rejected via channel binding (403).
-        let rogue_did: Did = 9999;
-        let rogue_seed = deterministic_seed(rogue_did, 99);
-        let rogue_node = DaemonNode::spawn(DaemonNodeConfig {
-            did: rogue_did,
-            secret_seed: rogue_seed,
+        // 1) Verify an unenrolled caller querying witness-1 is rejected via channel binding (403).
+        let unenrolled_did: Did = 9999;
+        let unenrolled_seed = deterministic_seed(unenrolled_did, 99);
+        let kp_unenrolled = DaemonKeypair::from_seed(unenrolled_did, unenrolled_seed);
+        let sep_key = RootTrustManifest::derive_mesh_gossip_key(
+            unenrolled_did,
+            b"did:daemon-mesh:separate:9999",
+            b"sep",
+        );
+        let sep_manifest = RootTrustManifest::new(
+            &kp_unenrolled,
+            b"did:daemon-mesh:separate:9999".to_vec(),
+            sep_key,
+        )
+        .verify()
+        .expect("verify separate manifest");
+
+        let unenrolled_node = DaemonNode::spawn(DaemonNodeConfig {
+            did: unenrolled_did,
+            secret_seed: unenrolled_seed,
+            trust_manifest: sep_manifest,
             initial_state: fx.base_state.clone(),
-            registry: KeyRegistry::new(),
             transport_mode: TransportMode::loopback_with(lookup.clone()),
             transport_hook: None,
             clock: Arc::new(VirtualClock::new(NOW_TS)),
-            root_did_bytes: ROOT_TOPIC_TAG.to_vec(),
-            root_did: Some(ROOT_DID),
             gossip_bootstrap: vec![],
             policy_engine: None,
             ranging_sensor: None,
+            max_bound_rtt_ns: None,
         })
         .await
-        .expect("spawn rogue caller");
+        .expect("spawn unenrolled caller");
 
-        let spoofed_challenge =
+        let mismatched_subject_challenge =
             WitnessChallenge::new(PRESENTER_DID, [0x42; 16], fx.epoch_cid, NOW_TS);
-        let (rogue_resp, rogue_close) = rogue_node
-            .request_witness_receipt(witness_1.endpoint_id(), spoofed_challenge)
+        let (unauth_resp, unauth_close) = unenrolled_node
+            .request_witness_receipt(witness_1.endpoint_id(), mismatched_subject_challenge)
             .await
-            .expect("rogue witness query");
+            .expect("unenrolled witness query");
         assert_eq!(
-            rogue_resp,
+            unauth_resp,
             WitnessResponse::Rejected {
                 code: CHANNEL_BINDING_CLOSE_CODE,
                 reason: "channel-binding-mismatch".to_owned(),
             }
         );
-        match rogue_close {
+        match unauth_close {
             Some(ConnectionError::ApplicationClosed(close)) => {
                 assert_eq!(close.error_code, CHANNEL_BINDING_CLOSE_CODE.into());
                 assert_eq!(close.reason.as_ref(), CHANNEL_BINDING_CLOSE_REASON);
@@ -1364,8 +1604,8 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
         }
 
         let unknown_did_challenge =
-            WitnessChallenge::new(rogue_did, [0x43; 16], fx.epoch_cid, NOW_TS);
-        let (unknown_resp, _) = rogue_node
+            WitnessChallenge::new(unenrolled_did, [0x43; 16], fx.epoch_cid, NOW_TS);
+        let (unknown_resp, _) = unenrolled_node
             .request_witness_receipt(witness_1.endpoint_id(), unknown_did_challenge)
             .await
             .expect("unknown DID witness query");
@@ -1376,10 +1616,13 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
                 reason: "channel-binding-mismatch".to_owned(),
             }
         );
-        rogue_node.shutdown().await.expect("shutdown rogue");
+        unenrolled_node
+            .shutdown()
+            .await
+            .expect("shutdown unenrolled");
 
         // 2) glasses collects 2 live Ed25519-signed WitnessReceipts concurrently over DAEMON_WITNESS_ALPN
-        //    using QuicWitnessProvider (implementing WitnessProvider) — holding ZERO witness private keys.
+        //    (completing the 2-step timed nonce-echo handshake!) with ZERO witness private keys.
         let quic_provider = QuicWitnessProvider::new(
             glasses.endpoint().clone(),
             vec![witness_1.endpoint_addr(), witness_2.endpoint_addr()],
@@ -1400,33 +1643,33 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
                 .expect("live witness receipt signature must verify");
         }
 
-        // 3) Assemble CapabilityBundle + CompactCborBundle using live receipts and unlock car
-        //    with a warm 458 B bundle + Cedar Permit!
-        let live_bundle = CapabilityBundle {
+        // 3) Assemble CapabilityBundle + CompactCborBundle using live receipts + signed presence
+        //    and unlock car with warm bundle + Cedar Permit!
+        let meta_90 = TestFixture::meta(90);
+        let live_bundle_90 = CapabilityBundle {
             chain: vec![fx.d1.clone(), fx.d2.clone()],
-            witnesses: live_receipts,
+            witnesses: live_receipts.clone(),
             history_merkle_root: Some(fx.epoch_cid),
-            presence: None,
+            presence: Some(fx.sign_presence(&meta_90, &fx.kp_auth, NOW_TS - 1, true)),
         };
         let live_warm_artifacts =
-            build_warm_cache_artifacts(&live_bundle, &fx.registry).expect("warm artifacts");
-        let live_compact = CompactCborBundle::from_capability_bundle(
-            &live_bundle,
+            build_warm_cache_artifacts(&live_bundle_90, &fx.registry).expect("warm artifacts");
+        let live_compact_90 = CompactCborBundle::from_capability_bundle(
+            &live_bundle_90,
             live_warm_artifacts.issuer_card_cid,
             live_warm_artifacts.witness_set_cid,
         );
 
-        // First call hydrates via 1-RTT blobs-only 0x05 and warms car's CidCache.
         let hydrate_out = glasses
             .invoke_warm(
                 car.endpoint_id(),
-                TestFixture::meta(90),
-                &live_compact,
+                meta_90,
+                &live_compact_90,
                 &live_warm_artifacts.blobs,
             )
             .await
             .expect("live witness warm invoke with hydration");
-        assert!(hydrate_out.initial_wire_bytes <= 480);
+        assert!(hydrate_out.initial_wire_bytes <= 600);
         assert_eq!(hydrate_out.receipt.decision, DecisionKind::Permit);
         assert_eq!(hydrate_out.receipt.deny_reason, None);
         assert_eq!(
@@ -1438,18 +1681,30 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
             2
         );
 
-        // Second call is a 0-RTT warm 458 B cache hit with Cedar Permit!
+        // Second call is a 0-RTT warm cache hit with Cedar Permit!
+        let meta_91 = TestFixture::meta(91);
+        let live_bundle_91 = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: live_receipts,
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(fx.sign_presence(&meta_91, &fx.kp_auth, NOW_TS - 1, true)),
+        };
+        let live_compact_91 = CompactCborBundle::from_capability_bundle(
+            &live_bundle_91,
+            live_warm_artifacts.issuer_card_cid,
+            live_warm_artifacts.witness_set_cid,
+        );
         let warm_hit = glasses
             .invoke_warm(
                 car.endpoint_id(),
-                TestFixture::meta(91),
-                &live_compact,
+                meta_91,
+                &live_compact_91,
                 &live_warm_artifacts.blobs,
             )
             .await
             .expect("live witness warm 0-RTT hit");
         println!(
-            "[loopback_e2e] live_quic_witness_warm_bytes={} B, verified_witnesses={}",
+            "[loopback_e2e] live_quic_witness_warm_with_presence_bytes={} B, verified_witnesses={}",
             warm_hit.initial_wire_bytes,
             warm_hit
                 .receipt
@@ -1457,7 +1712,7 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
                 .receipt
                 .verified_witness_count
         );
-        assert!(warm_hit.initial_wire_bytes <= 480);
+        assert!(warm_hit.initial_wire_bytes <= 600);
         assert!(warm_hit.hydrated_cids.is_empty());
         assert_eq!(warm_hit.receipt.decision, DecisionKind::Permit);
         assert_eq!(warm_hit.receipt.deny_reason, None);
@@ -1474,6 +1729,581 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
         witness_1.shutdown().await.expect("shutdown witness_1");
         witness_2.shutdown().await.expect("shutdown witness_2");
         car.shutdown().await.expect("shutdown car");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_presence_attestation_guards_tier_high() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(10);
+        let lookup = MemoryLookup::new();
+
+        let responder_clock = Arc::new(VirtualClock::new(NOW_TS));
+        let responder = fx
+            .spawn_loopback_node_full(
+                RESPONDER_DID,
+                fx.seed_responder,
+                lookup.clone(),
+                vec![],
+                Arc::clone(&responder_clock),
+                None,
+                None,
+            )
+            .await;
+        let presenter = fx
+            .spawn_loopback_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        let authenticator = fx
+            .spawn_loopback_node(AUTHENTICATOR_DID, fx.seed_auth, lookup.clone(), vec![])
+            .await;
+
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        // 1) Tier::Low and Tier::Medium WITHOUT presence -> Permit.
+        for (req_id, tier) in [(100, Tier::Low), (101, Tier::Medium)] {
+            let meta = InvokeMeta {
+                request_id: req_id,
+                target_resource_id: 1,
+                tier,
+                policy_forbid_flag: false,
+                required_scope: None,
+            };
+            let bundle = CapabilityBundle {
+                chain: vec![fx.d1.clone(), fx.d2.clone()],
+                witnesses: vec![],
+                history_merkle_root: Some(fx.epoch_cid),
+                presence: None,
+            };
+            let out = presenter
+                .invoke_cold(responder.endpoint_id(), meta, &bundle)
+                .await
+                .expect("low/med invoke");
+            assert_eq!(
+                out.receipt.decision,
+                DecisionKind::Permit,
+                "{tier:?} must not require user presence"
+            );
+        }
+
+        // 2) Tier::High with missing presence -> MissingUserPresence.
+        let meta_missing = TestFixture::meta(102);
+        let bundle_missing = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: fx.witnesses.clone(),
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: None,
+        };
+        let out_missing = presenter
+            .invoke_cold(responder.endpoint_id(), meta_missing, &bundle_missing)
+            .await
+            .expect("missing presence invoke");
+        assert_eq!(out_missing.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            out_missing.receipt.deny_reason,
+            Some(DenyReason::MissingUserPresence)
+        );
+
+        // 3) Tier::High with stale presence (age 61 s > max_presence_age_sec 60 s) -> StaleUserPresence.
+        let meta_stale = TestFixture::meta(103);
+        let stale_presence = fx.sign_presence(&meta_stale, &fx.kp_auth, NOW_TS - 61, true);
+        let bundle_stale = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: fx.witnesses.clone(),
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(stale_presence),
+        };
+        let out_stale = presenter
+            .invoke_cold(responder.endpoint_id(), meta_stale, &bundle_stale)
+            .await
+            .expect("stale presence invoke");
+        assert_eq!(out_stale.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            out_stale.receipt.deny_reason,
+            Some(DenyReason::StaleUserPresence)
+        );
+
+        // 4) Tier::High with wrong challenge binding (signed for request_id=999, presented for 104) -> InvalidUserPresence.
+        let meta_wrong_ch = TestFixture::meta(104);
+        let other_meta = TestFixture::meta(999);
+        let wrong_ch_presence = fx.sign_presence(&other_meta, &fx.kp_auth, NOW_TS - 1, true);
+        let bundle_wrong_ch = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: fx.witnesses.clone(),
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(wrong_ch_presence),
+        };
+        let out_wrong_ch = presenter
+            .invoke_cold(responder.endpoint_id(), meta_wrong_ch, &bundle_wrong_ch)
+            .await
+            .expect("wrong challenge invoke");
+        assert_eq!(out_wrong_ch.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            out_wrong_ch.receipt.deny_reason,
+            Some(DenyReason::InvalidUserPresence)
+        );
+
+        // 5) Tier::High signed by a device NOT enrolled with UserPresenceAuthenticator role -> InvalidUserPresence.
+        let meta_unenrolled_auth = TestFixture::meta(105);
+        let non_auth_presence =
+            fx.sign_presence(&meta_unenrolled_auth, &fx.kp_presenter, NOW_TS - 1, true);
+        let bundle_non_auth = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: fx.witnesses.clone(),
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(non_auth_presence),
+        };
+        let out_non_auth = presenter
+            .invoke_cold(
+                responder.endpoint_id(),
+                meta_unenrolled_auth,
+                &bundle_non_auth,
+            )
+            .await
+            .expect("non-authenticator signer invoke");
+        assert_eq!(out_non_auth.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            out_non_auth.receipt.deny_reason,
+            Some(DenyReason::InvalidUserPresence)
+        );
+
+        // 6) Tier::High with user_verified == false -> InvalidUserPresence.
+        let meta_unverified = TestFixture::meta(106);
+        let unverified_presence =
+            fx.sign_presence(&meta_unverified, &fx.kp_auth, NOW_TS - 1, false);
+        let bundle_unverified = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: fx.witnesses.clone(),
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(unverified_presence),
+        };
+        let out_unverified = presenter
+            .invoke_cold(responder.endpoint_id(), meta_unverified, &bundle_unverified)
+            .await
+            .expect("unverified presence invoke");
+        assert_eq!(out_unverified.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            out_unverified.receipt.deny_reason,
+            Some(DenyReason::InvalidUserPresence)
+        );
+
+        // 7) Valid, enrolled, challenge-bound, fresh presence signed by live authenticator DaemonNode -> Permit!
+        let meta_valid = TestFixture::meta(107);
+        let challenge_cid = fx.challenge_cid_for(&meta_valid);
+        let valid_presence = authenticator
+            .attest_user_presence(PRESENTER_DID, challenge_cid, true)
+            .expect("live authenticator sign presence");
+        let bundle_valid = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: fx.witnesses.clone(),
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(valid_presence),
+        };
+        let compact_valid = CompactCborBundle::from_capability_bundle(
+            &bundle_valid,
+            fx.issuer_card_cid,
+            fx.witness_set_cid,
+        );
+        let out_valid = presenter
+            .invoke_warm(
+                responder.endpoint_id(),
+                meta_valid,
+                &compact_valid,
+                &fx.local_blobs,
+            )
+            .await
+            .expect("valid presence warm invoke");
+        assert_eq!(out_valid.receipt.decision, DecisionKind::Permit);
+        assert_eq!(out_valid.receipt.deny_reason, None);
+
+        authenticator
+            .shutdown()
+            .await
+            .expect("shutdown authenticator");
+        presenter.shutdown().await.expect("shutdown presenter");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_timed_distance_bounding_rejects_excess_transit_delay() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(11);
+        let lookup = MemoryLookup::new();
+
+        // Configure a 25 ms timed nonce-echo RTT bound on witness-1 and witness-2.
+        let bound_ns: u64 = 25_000_000;
+        let car = fx
+            .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        let witness_1 = fx
+            .spawn_loopback_node_full(
+                WITNESS_1_DID,
+                fx.seed_w1,
+                lookup.clone(),
+                vec![],
+                Arc::new(VirtualClock::new(NOW_TS)),
+                Some(Arc::new(StaticRangingSensor::new(110))),
+                Some(bound_ns),
+            )
+            .await;
+        let witness_2 = fx
+            .spawn_loopback_node_full(
+                WITNESS_2_DID,
+                fx.seed_w2,
+                lookup.clone(),
+                vec![],
+                Arc::new(VirtualClock::new(NOW_TS)),
+                Some(Arc::new(StaticRangingSensor::new(120))),
+                Some(bound_ns),
+            )
+            .await;
+        let glasses = fx
+            .spawn_loopback_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+
+        lookup.add_endpoint_info(car.endpoint_addr());
+        lookup.add_endpoint_info(witness_1.endpoint_addr());
+        lookup.add_endpoint_info(witness_2.endpoint_addr());
+        lookup.add_endpoint_info(glasses.endpoint_addr());
+
+        // 1) Baseline: prompt local echo completes within 25 ms bound -> 2 live receipts collected.
+        let prompt_provider = QuicWitnessProvider::new(
+            glasses.endpoint().clone(),
+            vec![witness_1.endpoint_addr(), witness_2.endpoint_addr()],
+            2,
+        )
+        .with_registry(fx.registry.clone());
+        let ok_receipts = prompt_provider
+            .collect_witnesses_async(PRESENTER_DID, fx.epoch_cid, NOW_TS)
+            .await
+            .expect("prompt local echo should satisfy 25 ms bound");
+        assert_eq!(ok_receipts.len(), 2);
+
+        // 2) Single witness with excess transit delay (60 ms > 25 ms) -> WitnessError::BoundTimeout!
+        let delayed_challenge =
+            WitnessChallenge::new(PRESENTER_DID, [0x77; 16], fx.epoch_cid, NOW_TS);
+        let timeout_err = glasses
+            .request_witness_receipt_with_echo_delay(
+                witness_1.endpoint_id(),
+                delayed_challenge,
+                Duration::from_millis(60),
+            )
+            .await
+            .expect_err("60 ms echo delay MUST exceed 25 ms distance bound");
+        match timeout_err {
+            WitnessError::BoundTimeout {
+                rtt_ns,
+                max_bound_rtt_ns,
+            } => {
+                println!(
+                    "[loopback_e2e] distance_bound_rejected: rtt_ns={rtt_ns} > max_bound_rtt_ns={max_bound_rtt_ns}"
+                );
+                assert_eq!(max_bound_rtt_ns, bound_ns);
+                assert!(rtt_ns > bound_ns);
+            }
+            other => panic!("expected WitnessError::BoundTimeout, got {other:?}"),
+        }
+
+        // 3) Multi-witness quorum collection with excess transit delay fails closed!
+        let delayed_provider = QuicWitnessProvider::new(
+            glasses.endpoint().clone(),
+            vec![witness_1.endpoint_addr(), witness_2.endpoint_addr()],
+            2,
+        )
+        .with_registry(fx.registry.clone())
+        .with_echo_delay(Duration::from_millis(60));
+        let quorum_err = delayed_provider
+            .collect_witnesses_async(PRESENTER_DID, fx.epoch_cid, NOW_TS)
+            .await
+            .expect_err("delayed echo MUST fail quorum closed");
+        match quorum_err {
+            WitnessError::InsufficientQuorum {
+                collected,
+                required,
+                detail,
+            } => {
+                assert_eq!(collected, 0);
+                assert_eq!(required, 2);
+                assert!(
+                    detail.contains("exceeded bound"),
+                    "unexpected failure detail: {detail}"
+                );
+            }
+            other => panic!("expected InsufficientQuorum due to BoundTimeout, got {other:?}"),
+        }
+
+        // 4) Even if one witness succeeds and the other rejects via BoundTimeout, presenting
+        //    only 1 receipt to car fails closed with InsufficientWitnessQuorum.
+        let meta_110 = TestFixture::meta(110);
+        let partial_bundle = CapabilityBundle {
+            chain: vec![fx.d1.clone(), fx.d2.clone()],
+            witnesses: vec![ok_receipts[0]],
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: Some(fx.sign_presence(&meta_110, &fx.kp_auth, NOW_TS - 1, true)),
+        };
+        let car_out = glasses
+            .invoke_cold(car.endpoint_id(), meta_110, &partial_bundle)
+            .await
+            .expect("partial witness invoke");
+        assert_eq!(car_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            car_out.receipt.deny_reason,
+            Some(DenyReason::InsufficientWitnessQuorum)
+        );
+
+        glasses.shutdown().await.expect("shutdown glasses");
+        witness_1.shutdown().await.expect("shutdown witness_1");
+        witness_2.shutdown().await.expect("shutdown witness_2");
+        car.shutdown().await.expect("shutdown car");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(12);
+        let lookup = MemoryLookup::new();
+
+        let responder = fx
+            .spawn_loopback_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let revoker = fx
+            .spawn_loopback_node(
+                ROOT_DID,
+                fx.seed_root,
+                lookup.clone(),
+                vec![responder.endpoint_id()],
+            )
+            .await;
+        lookup.add_endpoint_info(revoker.endpoint_addr());
+
+        // Third node subscribes to the SAME gossip TopicId (same ROOT_TOPIC_TAG) but holds a
+        // DIFFERENT symmetric mesh_gossip_key.
+        let wrong_did: Did = 77;
+        let wrong_seed = deterministic_seed(wrong_did, 12);
+        let kp_wrong = DaemonKeypair::from_seed(wrong_did, wrong_seed);
+        let wrong_gossip_key = RootTrustManifest::derive_mesh_gossip_key(
+            ROOT_DID,
+            ROOT_TOPIC_TAG,
+            b"different-mesh-gossip-key",
+        );
+        assert_ne!(&wrong_gossip_key, fx.manifest.mesh_gossip_key());
+        let wrong_manifest =
+            RootTrustManifest::new(&kp_wrong, ROOT_TOPIC_TAG.to_vec(), wrong_gossip_key)
+                .verify()
+                .expect("verify wrong-key manifest");
+
+        let wrong_key_node = DaemonNode::spawn(DaemonNodeConfig {
+            did: wrong_did,
+            secret_seed: wrong_seed,
+            trust_manifest: wrong_manifest,
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![responder.endpoint_id(), revoker.endpoint_id()],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+        })
+        .await
+        .expect("spawn wrong-key gossip peer");
+        lookup.add_endpoint_info(wrong_key_node.endpoint_addr());
+
+        assert_eq!(
+            wrong_key_node.gossip().topic_id(),
+            responder.gossip().topic_id(),
+            "wrong-key node must share topic_id to test cryptographic envelope isolation"
+        );
+
+        wait_for_neighbor_up(&responder).await;
+        wait_for_neighbor_up(&revoker).await;
+        wait_for_neighbor_up(&wrong_key_node).await;
+
+        // 1) Inspect raw sealed wire envelopes for all 3 delta types:
+        //    assert exact 256 B wire size and zero cleartext DID/CID bytes!
+        let distinct_did: Did = 0x1122_3344_5566_7788;
+        let signed_rev = SignedRevocation::sign(
+            &fx.kp_root,
+            RevocationBody {
+                target_cid: Some(fx.d2.cid),
+                target_did: Some(distinct_did),
+                issuer: ROOT_DID,
+                timestamp: NOW_TS,
+            },
+        )
+        .expect("sign revocation");
+        let target_hash53 = fx.d2.cid.to_hash53();
+
+        let env_rev = revoker
+            .gossip()
+            .seal_delta(&GossipDelta::RevocationNotice(signed_rev))
+            .expect("seal revocation");
+        let raw_rev = env_rev.to_bytes();
+        assert_eq!(raw_rev.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(raw_rev.len(), 256);
+
+        // Zero cleartext CID or DID bytes may appear anywhere in the 256 B wire frame.
+        assert!(
+            !raw_rev.windows(32).any(|w| w == fx.d2.cid.as_bytes()),
+            "256 B gossip frame must hide target_cid"
+        );
+        assert!(
+            !raw_rev.windows(8).any(|w| w == &fx.d2.cid.as_bytes()[..8]),
+            "256 B gossip frame must not leak target_cid prefix"
+        );
+        assert!(
+            !raw_rev.windows(8).any(|w| w == distinct_did.to_le_bytes()),
+            "256 B gossip frame must hide target_did (LE)"
+        );
+        assert!(
+            !raw_rev.windows(8).any(|w| w == distinct_did.to_be_bytes()),
+            "256 B gossip frame must hide target_did (BE)"
+        );
+        assert!(
+            !raw_rev.windows(6).any(|w| w == b"revoca"),
+            "256 B gossip frame must contain zero cleartext CBOR tag strings"
+        );
+
+        let rot_kp = DaemonKeypair::from_seed(PRESENTER_DID, deterministic_seed(PRESENTER_DID, 99));
+        let rot = KeyRotationRecord::sign_by_retiring(
+            &fx.kp_presenter,
+            1,
+            rot_kp.public_key_bytes(),
+            NOW_TS,
+        )
+        .expect("sign rotation");
+        let env_rot = revoker
+            .gossip()
+            .seal_delta(&GossipDelta::KeyRotation(rot))
+            .expect("seal rotation");
+        let raw_rot = env_rot.to_bytes();
+        assert_eq!(raw_rot.len(), 256);
+        assert!(
+            !raw_rot.windows(32).any(|w| w == rot_kp.public_key_bytes()),
+            "256 B rotation frame must hide new_pubkey"
+        );
+
+        println!(
+            "[loopback_e2e] blinded_gossip_wire_bytes={} B (revocation={} B, rotation={} B)",
+            BLINDED_GOSSIP_WIRE_BYTES,
+            raw_rev.len(),
+            raw_rot.len()
+        );
+
+        // 2) Wrong mesh_gossip_key envelope broadcast over live iroh-gossip MUST be rejected
+        //    before state locking (revoked_cids remains empty).
+        let mut version_rx = responder.gossip().subscribe_state_version();
+        wrong_key_node
+            .broadcast_revocation(signed_rev)
+            .await
+            .expect("broadcast wrong-key revocation");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if responder.gossip().metrics().rejected_invalid_messages >= 1 {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("responder did not observe wrong-key gossip rejection within 2s");
+        assert!(
+            !responder
+                .state_snapshot()
+                .revoked_cids
+                .contains(&target_hash53),
+            "wrong-key gossip MUST NOT modify NodeState"
+        );
+        assert_eq!(responder.gossip().metrics().applied_revocations, 0);
+
+        // 3) Tampered 256 B envelope (1-bit ciphertext flip on valid-key envelope) MUST also be rejected.
+        let prev_rejected = responder.gossip().metrics().rejected_invalid_messages;
+        let _ = version_rx.borrow_and_update();
+        let mut tampered_wire = raw_rev;
+        tampered_wire[64] ^= 0x01;
+        assert!(
+            BlindedGossipEnvelope::open(fx.manifest.mesh_gossip_key(), &tampered_wire).is_err()
+        );
+        revoker
+            .gossip()
+            .broadcast_raw_envelope(Bytes::copy_from_slice(&tampered_wire))
+            .await
+            .expect("broadcast tampered envelope");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if responder.gossip().metrics().rejected_invalid_messages > prev_rejected {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("responder did not observe tampered envelope rejection within 2s");
+        assert!(
+            !responder
+                .state_snapshot()
+                .revoked_cids
+                .contains(&target_hash53),
+            "tampered gossip envelope MUST NOT modify NodeState"
+        );
+
+        // 4) Genuine 256 B envelope under valid mesh_gossip_key converges < 2 s!
+        let _ = version_rx.borrow_and_update();
+        let t0 = Instant::now();
+        revoker
+            .broadcast_revocation(signed_rev)
+            .await
+            .expect("broadcast valid blinded revocation");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if responder
+                    .state_snapshot()
+                    .revoked_cids
+                    .contains(&target_hash53)
+                    && responder
+                        .state_snapshot()
+                        .revoked_dids
+                        .contains(&distinct_did)
+                    && responder.gossip().metrics().applied_revocations >= 1
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("valid blinded gossip did not converge within 2s");
+        let convergence = t0.elapsed();
+        println!(
+            "[loopback_e2e] blinded_gossip_convergence_ms={:.2}",
+            convergence.as_secs_f64() * 1000.0
+        );
+        assert!(convergence < Duration::from_secs(2));
+
+        wrong_key_node
+            .shutdown()
+            .await
+            .expect("shutdown wrong_key_node");
+        revoker.shutdown().await.expect("shutdown revoker");
+        responder.shutdown().await.expect("shutdown responder");
     })
     .await
     .expect("test timed out");

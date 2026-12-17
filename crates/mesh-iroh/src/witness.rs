@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
 use iroh::endpoint::{Connection, ConnectionError};
@@ -38,6 +38,15 @@ pub const TAG_WITNESS_CHALLENGE: u8 = 0x10;
 
 /// Leading wire tag for `WitnessResponse` frames on `DAEMON_WITNESS_ALPN`.
 pub const TAG_WITNESS_RESPONSE: u8 = 0x11;
+
+/// Leading wire tag for `WitnessEchoChallenge` frames (Step 2a: witness -> presenter).
+pub const TAG_WITNESS_ECHO_CHALLENGE: u8 = 0x12;
+
+/// Leading wire tag for `WitnessEchoResponse` frames (Step 2b: presenter -> witness).
+pub const TAG_WITNESS_ECHO_RESPONSE: u8 = 0x13;
+
+/// Default upper bound on timed nonce-echo round-trip latency in nanoseconds (500 ms).
+pub const DEFAULT_MAX_BOUND_RTT_NS: u64 = 500_000_000;
 
 mod serde_bytes_16 {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -118,6 +127,8 @@ pub enum WitnessError {
     Transport(String),
     #[error("witness rejected challenge (code {code}): {reason}")]
     Rejected { code: u32, reason: String },
+    #[error("distance-bounding nonce-echo RTT {rtt_ns} ns exceeded bound {max_bound_rtt_ns} ns")]
+    BoundTimeout { rtt_ns: u64, max_bound_rtt_ns: u64 },
     #[error("witness response integrity error: {0}")]
     InvalidResponse(String),
     #[error(
@@ -206,16 +217,52 @@ impl WitnessChallenge {
     }
 }
 
+/// Step 2a distance-bounding echo challenge emitted by the witness immediately before
+/// starting its monotonic RTT timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WitnessEchoChallenge {
+    #[serde(with = "serde_bytes_16")]
+    pub echo_nonce: [u8; 16],
+}
+
+/// Step 2b distance-bounding echo response returned immediately by the presenter on the
+/// same bidirectional QUIC stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WitnessEchoResponse {
+    #[serde(with = "serde_bytes_16")]
+    pub echo_nonce: [u8; 16],
+}
+
+/// Pure distance-bounding RTT check enforcing `rtt_ns <= max_bound_rtt_ns`.
+pub const fn enforce_distance_bound(
+    rtt_ns: u64,
+    max_bound_rtt_ns: u64,
+) -> Result<(), WitnessError> {
+    if rtt_ns <= max_bound_rtt_ns {
+        Ok(())
+    } else {
+        Err(WitnessError::BoundTimeout {
+            rtt_ns,
+            max_bound_rtt_ns,
+        })
+    }
+}
+
 /// Response returned by a witness `DaemonNode` over `DAEMON_WITNESS_ALPN`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum WitnessResponse {
-    /// Witness verified channel binding, ranged the peer, and signed a receipt with its own key.
+    /// Witness verified channel binding, enforced distance-bounding RTT, ranged the peer,
+    /// and signed a receipt with its own key.
     Receipt {
         #[serde(with = "serde_bytes_16")]
         nonce: [u8; 16],
         receipt: SignedWitnessReceipt,
     },
+    /// Witness rejected the exchange because timed nonce-echo RTT exceeded `max_bound_rtt_ns`.
+    BoundTimeout { rtt_ns: u64, max_bound_rtt_ns: u64 },
     /// Witness rejected the challenge fail-closed (e.g., `403 channel-binding-mismatch`).
     Rejected { code: u32, reason: String },
 }
@@ -226,12 +273,16 @@ pub struct WitnessHandler {
     keypair: DaemonKeypair,
     ctx: SharedDaemonContext,
     ranging_sensor: Arc<dyn RangingSensor>,
+    max_bound_rtt_ns: u64,
+    echo_secret: [u8; 32],
+    echo_counter: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for WitnessHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WitnessHandler")
             .field("did", &self.keypair.did())
+            .field("max_bound_rtt_ns", &self.max_bound_rtt_ns)
             .finish_non_exhaustive()
     }
 }
@@ -243,11 +294,55 @@ impl WitnessHandler {
         ctx: SharedDaemonContext,
         ranging_sensor: Arc<dyn RangingSensor>,
     ) -> Self {
+        Self::with_max_bound_rtt_ns(keypair, ctx, ranging_sensor, DEFAULT_MAX_BOUND_RTT_NS)
+    }
+
+    /// Construct a `WitnessHandler` enforcing an explicit timed nonce-echo RTT upper bound.
+    #[must_use]
+    pub fn with_max_bound_rtt_ns(
+        keypair: DaemonKeypair,
+        ctx: SharedDaemonContext,
+        ranging_sensor: Arc<dyn RangingSensor>,
+        max_bound_rtt_ns: u64,
+    ) -> Self {
+        let mut seed_material = Vec::with_capacity(48);
+        seed_material.extend_from_slice(&keypair.did().to_le_bytes());
+        seed_material.extend_from_slice(&keypair.public_key_bytes());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        seed_material.extend_from_slice(&nanos.to_le_bytes());
+        let echo_secret = blake3::derive_key("daemon-mesh/witness-echo-secret/v1", &seed_material);
         Self {
             keypair,
             ctx,
             ranging_sensor,
+            max_bound_rtt_ns,
+            echo_secret,
+            echo_counter: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    fn next_echo_nonce(&self, challenge: &WitnessChallenge, remote_id: EndpointId) -> [u8; 16] {
+        let seq = self.echo_counter.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = blake3::Hasher::new_keyed(&self.echo_secret);
+        hasher.update(b"daemon-mesh/witness-echo-nonce/v1");
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&challenge.nonce);
+        hasher.update(remote_id.as_bytes());
+        let digest = hasher.finalize();
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&digest.as_bytes()[..16]);
+        nonce
+    }
+
+    async fn send_echo_challenge(
+        send: &mut iroh::endpoint::SendStream,
+        echo: &WitnessEchoChallenge,
+    ) -> Result<(), WitnessError> {
+        let payload = to_dag_cbor(echo)?;
+        let _ = write_raw_tagged_frame(send, TAG_WITNESS_ECHO_CHALLENGE, &payload).await?;
+        Ok(())
     }
 
     async fn send_response(
@@ -378,7 +473,126 @@ impl ProtocolHandler for WitnessHandler {
             return Ok(());
         }
 
-        // 3. Measure physical distance via the isolated `RangingSensor` HAL seam.
+        // 3. Timed nonce-echo distance-bounding exchange on the same bi-stream:
+        //    generate fresh 16-byte echo_nonce, start monotonic Instant::now(), send
+        //    WitnessEchoChallenge, read WitnessEchoResponse, and enforce rtt_ns <= max_bound_rtt_ns.
+        let echo_nonce = self.next_echo_nonce(&challenge, remote_id);
+        let echo_challenge = WitnessEchoChallenge { echo_nonce };
+        let t0 = Instant::now();
+        if let Err(err) = Self::send_echo_challenge(&mut send, &echo_challenge).await {
+            debug!(error = %err, "failed to send WitnessEchoChallenge");
+            return Ok(());
+        }
+
+        // Allow modest slack over max_bound_rtt_ns on stream read so delayed peers receive a
+        // deterministic BoundTimeout response rather than an abrupt stream stall.
+        let read_wait =
+            Duration::from_nanos(self.max_bound_rtt_ns).saturating_add(Duration::from_millis(500));
+        let echo_frame = match timeout(read_wait, read_raw_tagged_frame(&mut recv)).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(err)) => {
+                debug!(error = %err, "failed to read WitnessEchoResponse");
+                let _ = Self::send_response(
+                    &mut send,
+                    &WitnessResponse::Rejected {
+                        code: 400,
+                        reason: format!("echo-read-error: {err}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+            Err(_) => {
+                let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                warn!(
+                    subject = challenge.subject,
+                    rtt_ns,
+                    max_bound_rtt_ns = self.max_bound_rtt_ns,
+                    "distance-bounding echo read timed out"
+                );
+                let _ = Self::send_response(
+                    &mut send,
+                    &WitnessResponse::BoundTimeout {
+                        rtt_ns,
+                        max_bound_rtt_ns: self.max_bound_rtt_ns,
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+        };
+
+        let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let (echo_tag, echo_payload, _) = echo_frame;
+        if echo_tag != TAG_WITNESS_ECHO_RESPONSE {
+            let _ = Self::send_response(
+                &mut send,
+                &WitnessResponse::Rejected {
+                    code: 400,
+                    reason: format!("unexpected-echo-tag-0x{echo_tag:02x}"),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+            return Ok(());
+        }
+        let echo_resp: WitnessEchoResponse = match from_dag_cbor(&echo_payload) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = Self::send_response(
+                    &mut send,
+                    &WitnessResponse::Rejected {
+                        code: 400,
+                        reason: format!("echo-cbor-decode-error: {err}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+        };
+        if echo_resp.echo_nonce != echo_nonce {
+            let _ = Self::send_response(
+                &mut send,
+                &WitnessResponse::Rejected {
+                    code: 403,
+                    reason: "echo-nonce-mismatch".to_owned(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+            return Ok(());
+        }
+        if let Err(WitnessError::BoundTimeout {
+            rtt_ns,
+            max_bound_rtt_ns,
+        }) = enforce_distance_bound(rtt_ns, self.max_bound_rtt_ns)
+        {
+            warn!(
+                subject = challenge.subject,
+                rtt_ns, max_bound_rtt_ns, "distance-bounding echo RTT exceeded limit"
+            );
+            let _ = Self::send_response(
+                &mut send,
+                &WitnessResponse::BoundTimeout {
+                    rtt_ns,
+                    max_bound_rtt_ns,
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+            return Ok(());
+        }
+
+        // 4. Measure physical distance via the isolated `RangingSensor` HAL seam.
         let distance_cm = match self.ranging_sensor.measure_distance_cm(remote_id) {
             Ok(d) => d,
             Err(err) => {
@@ -396,7 +610,7 @@ impl ProtocolHandler for WitnessHandler {
             }
         };
 
-        // 4. Sign real `SignedWitnessReceipt` using this witness node's OWN private Ed25519 key.
+        // 5. Sign real `SignedWitnessReceipt` using this witness node's OWN private Ed25519 key.
         let witness_ts = self.ctx.clock.now_unix_secs();
         let response = match SignedWitnessReceipt::sign(
             &self.keypair,
@@ -425,13 +639,33 @@ impl ProtocolHandler for WitnessHandler {
     }
 }
 
-/// Query a single live witness `DaemonNode` over `DAEMON_WITNESS_ALPN`, returning both the
-/// decoded `WitnessResponse` and any QUIC application close error (such as `403` channel binding).
+/// Query a single live witness `DaemonNode` over `DAEMON_WITNESS_ALPN`, completing the 2-step
+/// timed nonce-echo distance-bounding handshake and returning the decoded `WitnessResponse`
+/// and any QUIC application close error (such as `403` channel binding).
 pub async fn request_witness_over_quic(
     endpoint: &Endpoint,
     target: EndpointAddr,
     challenge: WitnessChallenge,
     per_peer_timeout: Duration,
+) -> Result<(WitnessResponse, Option<ConnectionError>), WitnessError> {
+    request_witness_over_quic_with_echo_delay(
+        endpoint,
+        target,
+        challenge,
+        per_peer_timeout,
+        Duration::ZERO,
+    )
+    .await
+}
+
+/// Same as [`request_witness_over_quic`] with an optional caller-controlled delay before
+/// returning `WitnessEchoResponse` (used to verify distance-bounding timeout enforcement).
+pub async fn request_witness_over_quic_with_echo_delay(
+    endpoint: &Endpoint,
+    target: EndpointAddr,
+    challenge: WitnessChallenge,
+    per_peer_timeout: Duration,
+    echo_delay: Duration,
 ) -> Result<(WitnessResponse, Option<ConnectionError>), WitnessError> {
     let payload = to_dag_cbor(&challenge)?;
     timeout(per_peer_timeout, async move {
@@ -444,17 +678,56 @@ pub async fn request_witness_over_quic(
             .await
             .map_err(|e| WitnessError::Transport(format!("open_bi failed: {e:#}")))?;
 
+        // Step 1: send WitnessChallenge (keep send stream open for Step 2b echo response).
         let _ = write_raw_tagged_frame(&mut send, TAG_WITNESS_CHALLENGE, &payload).await?;
-        let _ = send.finish();
 
-        let (tag, resp_payload, _len) = read_raw_tagged_frame(&mut recv).await?;
-        if tag != TAG_WITNESS_RESPONSE {
+        // Step 2: receive either WitnessEchoChallenge (normal path) or early WitnessResponse
+        // (e.g. 403 channel-binding-mismatch rejection before echo).
+        let (first_tag, first_payload, _len) = read_raw_tagged_frame(&mut recv).await?;
+        let resp: WitnessResponse = if first_tag == TAG_WITNESS_ECHO_CHALLENGE {
+            let echo_challenge: WitnessEchoChallenge = from_dag_cbor(&first_payload)?;
+            if !echo_delay.is_zero() {
+                tokio::time::sleep(echo_delay).await;
+            }
+            let echo_resp = WitnessEchoResponse {
+                echo_nonce: echo_challenge.echo_nonce,
+            };
+            let echo_resp_payload = to_dag_cbor(&echo_resp)?;
+            let _ =
+                write_raw_tagged_frame(&mut send, TAG_WITNESS_ECHO_RESPONSE, &echo_resp_payload)
+                    .await?;
+            let _ = send.finish();
+
+            let (final_tag, final_payload, _) = read_raw_tagged_frame(&mut recv).await?;
+            if final_tag != TAG_WITNESS_RESPONSE {
+                conn.close(0u32.into(), b"unexpected-tag");
+                return Err(WitnessError::InvalidResponse(format!(
+                    "expected witness response tag 0x{TAG_WITNESS_RESPONSE:02x}, got 0x{final_tag:02x}"
+                )));
+            }
+            from_dag_cbor(&final_payload)?
+        } else if first_tag == TAG_WITNESS_RESPONSE {
+            let _ = send.finish();
+            from_dag_cbor(&first_payload)?
+        } else {
+            let _ = send.finish();
             conn.close(0u32.into(), b"unexpected-tag");
             return Err(WitnessError::InvalidResponse(format!(
-                "expected witness response tag 0x{TAG_WITNESS_RESPONSE:02x}, got 0x{tag:02x}"
+                "expected witness echo (0x{TAG_WITNESS_ECHO_CHALLENGE:02x}) or response (0x{TAG_WITNESS_RESPONSE:02x}), got 0x{first_tag:02x}"
             )));
+        };
+
+        if let WitnessResponse::BoundTimeout {
+            rtt_ns,
+            max_bound_rtt_ns,
+        } = resp
+        {
+            conn.close(0u32.into(), b"bound-timeout");
+            return Err(WitnessError::BoundTimeout {
+                rtt_ns,
+                max_bound_rtt_ns,
+            });
         }
-        let resp: WitnessResponse = from_dag_cbor(&resp_payload)?;
 
         let close_err = match &resp {
             WitnessResponse::Rejected { code, reason }
@@ -497,6 +770,7 @@ pub struct QuicWitnessProvider {
     witness_peers: Vec<EndpointAddr>,
     quorum_k: usize,
     per_peer_timeout: Duration,
+    echo_delay: Duration,
     expected_registry: Option<Arc<KeyRegistry>>,
     nonce_counter: AtomicU64,
     runtime: tokio::runtime::Handle,
@@ -508,6 +782,7 @@ impl fmt::Debug for QuicWitnessProvider {
             .field("peer_count", &self.witness_peers.len())
             .field("quorum_k", &self.quorum_k)
             .field("per_peer_timeout", &self.per_peer_timeout)
+            .field("echo_delay", &self.echo_delay)
             .finish()
     }
 }
@@ -523,6 +798,7 @@ impl QuicWitnessProvider {
             witness_peers,
             quorum_k,
             per_peer_timeout: Duration::from_secs(3),
+            echo_delay: Duration::ZERO,
             expected_registry: None,
             nonce_counter: AtomicU64::new(1),
             runtime: tokio::runtime::Handle::current(),
@@ -541,6 +817,13 @@ impl QuicWitnessProvider {
     #[must_use]
     pub const fn with_timeout(mut self, per_peer_timeout: Duration) -> Self {
         self.per_peer_timeout = per_peer_timeout;
+        self
+    }
+
+    /// Configure an artificial echo-response delay (for testing distance-bounding RTT limits).
+    #[must_use]
+    pub const fn with_echo_delay(mut self, echo_delay: Duration) -> Self {
+        self.echo_delay = echo_delay;
         self
     }
 
@@ -582,11 +865,17 @@ impl QuicWitnessProvider {
             let nonce = self.derive_nonce(subject, epoch_cid, now, peer_id);
             let challenge = WitnessChallenge::new(subject, nonce, epoch_cid, now);
             let per_peer_timeout = self.per_peer_timeout;
+            let echo_delay = self.echo_delay;
 
             tasks.spawn(async move {
-                let (resp, _close) =
-                    request_witness_over_quic(&endpoint, peer_addr, challenge, per_peer_timeout)
-                        .await?;
+                let (resp, _close) = request_witness_over_quic_with_echo_delay(
+                    &endpoint,
+                    peer_addr,
+                    challenge,
+                    per_peer_timeout,
+                    echo_delay,
+                )
+                .await?;
                 match resp {
                     WitnessResponse::Receipt {
                         nonce: echoed_nonce,
@@ -631,6 +920,13 @@ impl QuicWitnessProvider {
                         })?;
                         Ok(receipt)
                     }
+                    WitnessResponse::BoundTimeout {
+                        rtt_ns,
+                        max_bound_rtt_ns,
+                    } => Err(WitnessError::BoundTimeout {
+                        rtt_ns,
+                        max_bound_rtt_ns,
+                    }),
                     WitnessResponse::Rejected { code, reason } => {
                         Err(WitnessError::Rejected { code, reason })
                     }
@@ -733,5 +1029,41 @@ impl WitnessProvider for LoopbackWitnessProvider {
             receipts.push(receipt);
         }
         Ok(receipts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance_bound_rtt_check_enforces_upper_limit() {
+        assert!(enforce_distance_bound(1_000, 1_000).is_ok());
+        assert!(enforce_distance_bound(500, 1_000).is_ok());
+        let err = enforce_distance_bound(1_001, 1_000).expect_err("must reject excess RTT");
+        assert!(matches!(
+            err,
+            WitnessError::BoundTimeout {
+                rtt_ns: 1_001,
+                max_bound_rtt_ns: 1_000
+            }
+        ));
+    }
+
+    #[test]
+    fn witness_echo_frames_roundtrip_cbor() {
+        let ch = WitnessEchoChallenge {
+            echo_nonce: [0x5A; 16],
+        };
+        let encoded = to_dag_cbor(&ch).expect("encode echo challenge");
+        let decoded: WitnessEchoChallenge = from_dag_cbor(&encoded).expect("decode echo challenge");
+        assert_eq!(ch, decoded);
+
+        let resp = WitnessEchoResponse {
+            echo_nonce: [0xA5; 16],
+        };
+        let r_enc = to_dag_cbor(&resp).expect("encode echo response");
+        let r_dec: WitnessEchoResponse = from_dag_cbor(&r_enc).expect("decode echo response");
+        assert_eq!(resp, r_dec);
     }
 }

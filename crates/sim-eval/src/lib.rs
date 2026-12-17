@@ -1,5 +1,5 @@
 //! `sim-eval` — Deterministic protocol evaluation harness comparing five protocol
-//! stacks across seven distributed fault-injection scenarios, with multi-seed 95% CI
+//! stacks across eight distributed fault-injection scenarios, with multi-seed 95% CI
 //! telemetry export, structured JSONL incident traces, pure-Rust SVG chart
 //! generation, Criterion microbenchmarks, and Lean-Rust-Cedar differential parity.
 
@@ -27,7 +27,7 @@ pub use outputs::{EvalMetadata, OutputError, write_all_outputs};
 pub use plots::{PlotError, generate_all_charts};
 pub use scenarios::{
     FaultMatrixRow, FullEvalReport, LatencyAndBytesRow, MetricCi, RangingRocRow,
-    RevocationParetoRow, TransitAndCorrelationRow, run_full_evaluation,
+    RevocationParetoRow, RootRecoveryRow, TransitAndCorrelationRow, run_full_evaluation,
 };
 pub use wire::{
     CompactDelegation, CompactInvocationBundle, CompactWitnessReceipt, EMBEDDED_CEDAR_POLICY,
@@ -68,7 +68,7 @@ impl ProtocolStack {
     }
 }
 
-/// Seven deterministic fault-injection scenarios.
+/// Eight deterministic fault-injection scenarios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FaultScenario {
     WanOutage24h,
@@ -78,10 +78,11 @@ pub enum FaultScenario {
     OutOfBoundsIntent,
     DeviceLossRevocation,
     TransitDelayAndCorrelation,
+    RootCompromiseRecovery,
 }
 
 impl FaultScenario {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::WanOutage24h,
         Self::RangingErrorSweep,
         Self::CompromisedNodeIsolation,
@@ -89,6 +90,7 @@ impl FaultScenario {
         Self::OutOfBoundsIntent,
         Self::DeviceLossRevocation,
         Self::TransitDelayAndCorrelation,
+        Self::RootCompromiseRecovery,
     ];
 
     #[must_use]
@@ -101,6 +103,7 @@ impl FaultScenario {
             Self::OutOfBoundsIntent => "OutOfBoundsIntent",
             Self::DeviceLossRevocation => "DeviceLossRevocation",
             Self::TransitDelayAndCorrelation => "TransitDelayAndCorrelation",
+            Self::RootCompromiseRecovery => "RootCompromiseRecovery",
         }
     }
 }
@@ -166,15 +169,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_differential_suite_covers_all_19_deny_reasons_with_100pct_parity() {
+    fn synthetic_differential_suite_covers_all_23_deny_reasons_with_100pct_parity() {
         let suite = build_synthetic_fixture_suite();
         let engine = PolicyEngine::from_str_pair(EMBEDDED_CEDAR_SCHEMA, EMBEDDED_CEDAR_POLICY)
             .expect("embedded Cedar schema/policy must validate");
         let report =
-            verify_vector_suite(&suite, &engine, 20).expect("100% synthetic parity required");
+            verify_vector_suite(&suite, &engine, 24).expect("100% synthetic parity required");
         assert_eq!(report.permit_count, 1);
-        assert_eq!(report.deny_count, 19);
-        assert_eq!(report.distinct_deny_reasons, 19);
+        assert_eq!(report.deny_count, 23);
+        assert_eq!(report.distinct_deny_reasons, 23);
     }
 
     #[test]
@@ -217,7 +220,59 @@ mod tests {
     #[test]
     fn candidate_local_mesh_enforces_zero_accept_and_out_of_bounds_guards() {
         let report = run_full_evaluation(42, 1);
-        assert_eq!(report.fault_matrix.len(), 35);
+        assert_eq!(report.fault_matrix.len(), 40);
+        assert_eq!(report.root_recovery.len(), 35);
+
+        // Scenario 8: RootCompromiseRecovery — verify fast-path containment, honest losing
+        // rows under 168h isolation & no-successor guardian veto race, 100% split-brain freeze,
+        // and 0% homogeneous-guardian unauthorized recovery.
+        let root_candidate = report
+            .fault_matrix
+            .iter()
+            .find(|r| {
+                r.scenario == FaultScenario::RootCompromiseRecovery
+                    && r.stack == ProtocolStack::CandidateLocalMesh
+            })
+            .expect("RootCompromiseRecovery candidate row");
+        assert!(root_candidate.availability_pct.mean > 95.0);
+        assert!(root_candidate.containment_pct.mean > 80.0);
+
+        let isolated_168 = report
+            .root_recovery
+            .iter()
+            .find(|r| {
+                r.regime == "ByzantineRootHolder_IsolatedPartition" && r.partition_hours == 168
+            })
+            .expect("isolated 168h honest losing row");
+        assert!(isolated_168.exposure_window_hours.mean >= 167.0);
+        assert!(isolated_168.owner_containment_pct.mean < 20.0);
+
+        let no_succ_24 = report
+            .root_recovery
+            .iter()
+            .find(|r| {
+                r.regime == "ByzantineRootHolder_GuardianRace_NoSuccessor"
+                    && r.partition_hours == 24
+            })
+            .expect("no-successor guardian race 24h honest losing row");
+        assert!(no_succ_24.owner_containment_pct.mean < 5.0);
+
+        let split_72 = report
+            .root_recovery
+            .iter()
+            .find(|r| r.regime == "SplitBrainPartition" && r.partition_hours == 72)
+            .expect("split-brain 72h row");
+        assert!((split_72.high_tier_freeze_pct.mean - 100.0).abs() < 1e-12);
+        assert!((split_72.recovery_heal_pct.mean - 100.0).abs() < 1e-12);
+
+        for r in report
+            .root_recovery
+            .iter()
+            .filter(|r| r.regime == "MixedGuardianQuorum_HomogeneousRejected")
+        {
+            assert!((r.unauthorized_recovery_pct.mean - 0.0).abs() < 1e-12);
+            assert!((r.recovery_heal_pct.mean - 100.0).abs() < 1e-12);
+        }
 
         // Scenario 7: TransitDelayAndCorrelation — UWB distance-bounding enforces physical radius
         // while software-RTT stacks cannot reject nanosecond/microsecond excess transit delays.
@@ -325,6 +380,7 @@ mod tests {
         assert_eq!(r1.revocation_pareto, r2.revocation_pareto);
         assert_eq!(r1.ranging_roc, r2.ranging_roc);
         assert_eq!(r1.transit_and_correlation, r2.transit_and_correlation);
+        assert_eq!(r1.root_recovery, r2.root_recovery);
         assert_eq!(r1.latency_and_bytes, r2.latency_and_bytes);
         assert_eq!(r1.incidents, r2.incidents);
     }

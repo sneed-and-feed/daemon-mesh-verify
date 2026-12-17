@@ -19,7 +19,8 @@ use sim_channel::{
 };
 use sim_core::{
     DOMAIN_USER_PRESENCE, DaemonKeypair, DecisionKind, Delegation, DenyReason, Did, EpochHeader,
-    Hash, IntentRequest, KeyRegistry, NodeState, NumericBound, ParamSchema, ScopeEntry, Sig,
+    Hash, IntentRequest, KeyRegistry, NodeState, NumericBound, ParamSchema, RecoveryVeto,
+    RootFaultEvidence, RootManifest, RootTransition, ScopeEntry, Sig,
     SignedUserPresenceAttestation, Tier, UserPresenceBody, WitnessReceipt, blake3_cid,
     delegation_payload_hash, epoch_payload_hash, evaluate_intent, witness_payload_hash,
 };
@@ -790,6 +791,65 @@ impl CandidateLocalMesh {
         self.gossip.ingest_epoch_at(target, epoch)
     }
 
+    /// Ingest a signed `RootManifest` at `target` via `GossipNetwork::ingest_root_manifest_at`.
+    pub fn ingest_root_manifest_at(
+        &mut self,
+        target: Did,
+        manifest: &RootManifest,
+        register_sig: bool,
+    ) -> Option<RootFaultEvidence> {
+        if register_sig {
+            self.gossip
+                .register_signature(manifest.root_did, manifest.sig.payload_hash);
+        }
+        self.gossip.ingest_root_manifest_at(target, manifest)
+    }
+
+    /// Validate and apply a `RootTransition` at `target` via `sim-core::valid_root_transition`.
+    pub fn apply_root_transition_at<F: Fn(Did) -> Hash>(
+        &mut self,
+        target: Did,
+        prev: &RootManifest,
+        tr: &RootTransition,
+        commit_fn: F,
+    ) -> bool {
+        self.gossip
+            .apply_root_transition_at(target, prev, tr, commit_fn)
+    }
+
+    /// Start a guardian recovery challenge window at `target`.
+    pub fn start_recovery_at(&mut self, target: Did, start_checkpoint_epoch: u64) -> bool {
+        self.gossip
+            .start_recovery_at(target, start_checkpoint_epoch)
+    }
+
+    /// Apply an active-root-signed `RecoveryVeto` at `target`.
+    pub fn apply_recovery_veto_at(
+        &mut self,
+        target: Did,
+        active_root_did: Did,
+        veto: &RecoveryVeto,
+        register_sig: bool,
+    ) -> Option<RootFaultEvidence> {
+        if register_sig {
+            self.gossip
+                .register_signature(veto.root_did, veto.sig.payload_hash);
+        }
+        self.gossip
+            .apply_recovery_veto_at(target, active_root_did, veto)
+    }
+
+    /// Evaluate `req` through both `sim-core::evaluate_intent` and `cedar-policy 4.15.0`
+    /// using explicit `(intent_root_epoch, manifest_epoch)` metadata.
+    pub fn evaluate_with_root_epochs(
+        &mut self,
+        req: &SimEvalRequest,
+        intent_root_epoch: u64,
+        manifest_epoch: u64,
+    ) -> EvalOutcome {
+        self.evaluate_internal(req, intent_root_epoch, manifest_epoch)
+    }
+
     fn build_node_state(&self, genesis: EpochHeader) -> NodeState {
         NodeState {
             local_clock: 0,
@@ -848,60 +908,12 @@ impl CandidateLocalMesh {
         self.gossip.register_signature(issuer, del.sig.payload_hash);
         del
     }
-}
-
-impl ProtocolAdapter for CandidateLocalMesh {
-    fn stack(&self) -> ProtocolStack {
-        ProtocolStack::CandidateLocalMesh
-    }
-
-    fn reset(&mut self, seed: u64) {
-        self.auth_keypair = DaemonKeypair::from_u64_seed(standard_dids::PHONE, seed ^ 0xA070_0001);
-        self.auth_registry = KeyRegistry::new();
-        self.auth_registry.register_keypair(&self.auth_keypair);
-        self.gossip = GossipNetwork::new(GossipConfig {
-            gossip_radius_m: 10.0,
-            sync_interval_ns: 5 * NS_PER_SEC,
-            wan_connected: true,
-        });
-        self.last_grant_sec.clear();
-        self.request_counter = 0;
-
-        let mut genesis = EpochHeader {
-            author: standard_dids::PHONE,
-            seq: 0,
-            parents: Vec::new(),
-            witness_countersigs: Vec::new(),
-            timestamp: 0,
-            root_hash: self.genesis_anchor,
-            sig: Sig {
-                signer: standard_dids::PHONE,
-                payload_hash: 0,
-                tag: 1,
-            },
-        };
-        genesis.sig.payload_hash = epoch_payload_hash(&genesis);
-        self.gossip
-            .register_signature(genesis.author, genesis.sig.payload_hash);
-
-        for did in default_mesh_dids() {
-            self.gossip
-                .insert_node(did, self.build_node_state(genesis.clone()));
-            self.last_grant_sec.insert(did, 0);
-        }
-    }
-
-    fn on_gossip_sync(&mut self, time_ns: u64, peer_a: Did, peer_b: Did) {
-        let _ = self.gossip.exchange_pair(time_ns, peer_a, peer_b);
-    }
-
-    fn on_device_revoked(&mut self, time_ns: u64, did: Did, cid: Option<Hash>) {
-        // Revocation originates at owner's Phone and propagates via opportunistic CRDT gossip.
-        self.gossip
-            .inject_revocation_at(standard_dids::PHONE, Some(did), cid, time_ns);
-    }
-
-    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+    fn evaluate_internal(
+        &mut self,
+        req: &SimEvalRequest,
+        intent_root_epoch: u64,
+        manifest_epoch: u64,
+    ) -> EvalOutcome {
         self.request_counter = self.request_counter.saturating_add(1);
         let now_sec = req.time_ns / NS_PER_SEC;
         let latency_us = stack_latency_us(self.stack(), req.wan_connected);
@@ -1013,8 +1025,8 @@ impl ProtocolAdapter for CandidateLocalMesh {
             intent_challenge_hash,
             presence,
             policy_forbid_flag: req.is_out_of_bounds_params,
-            intent_root_epoch: 0,
-            manifest_epoch: 0,
+            intent_root_epoch,
+            manifest_epoch,
         };
 
         let mut target_state = self
@@ -1050,6 +1062,62 @@ impl ProtocolAdapter for CandidateLocalMesh {
             wire_bytes,
             receipt: Some(cedar_receipt),
         }
+    }
+}
+
+impl ProtocolAdapter for CandidateLocalMesh {
+    fn stack(&self) -> ProtocolStack {
+        ProtocolStack::CandidateLocalMesh
+    }
+
+    fn reset(&mut self, seed: u64) {
+        self.auth_keypair = DaemonKeypair::from_u64_seed(standard_dids::PHONE, seed ^ 0xA070_0001);
+        self.auth_registry = KeyRegistry::new();
+        self.auth_registry.register_keypair(&self.auth_keypair);
+        self.gossip = GossipNetwork::new(GossipConfig {
+            gossip_radius_m: 10.0,
+            sync_interval_ns: 5 * NS_PER_SEC,
+            wan_connected: true,
+        });
+        self.last_grant_sec.clear();
+        self.request_counter = 0;
+
+        let mut genesis = EpochHeader {
+            author: standard_dids::PHONE,
+            seq: 0,
+            parents: Vec::new(),
+            witness_countersigs: Vec::new(),
+            timestamp: 0,
+            root_hash: self.genesis_anchor,
+            sig: Sig {
+                signer: standard_dids::PHONE,
+                payload_hash: 0,
+                tag: 1,
+            },
+        };
+        genesis.sig.payload_hash = epoch_payload_hash(&genesis);
+        self.gossip
+            .register_signature(genesis.author, genesis.sig.payload_hash);
+
+        for did in default_mesh_dids() {
+            self.gossip
+                .insert_node(did, self.build_node_state(genesis.clone()));
+            self.last_grant_sec.insert(did, 0);
+        }
+    }
+
+    fn on_gossip_sync(&mut self, time_ns: u64, peer_a: Did, peer_b: Did) {
+        let _ = self.gossip.exchange_pair(time_ns, peer_a, peer_b);
+    }
+
+    fn on_device_revoked(&mut self, time_ns: u64, did: Did, cid: Option<Hash>) {
+        // Revocation originates at owner's Phone and propagates via opportunistic CRDT gossip.
+        self.gossip
+            .inject_revocation_at(standard_dids::PHONE, Some(did), cid, time_ns);
+    }
+
+    fn evaluate(&mut self, req: &SimEvalRequest) -> EvalOutcome {
+        self.evaluate_internal(req, 0, 0)
     }
 }
 

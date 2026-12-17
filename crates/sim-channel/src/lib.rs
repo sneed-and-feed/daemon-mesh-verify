@@ -477,4 +477,131 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn root_manifest_gossip_propagates_rotation_equivocation_and_healing() {
+        use sim_core::{
+            GuardianClass, GuardianEntry, RecoveryVeto, RootManifest, recovery_veto_payload_hash,
+            root_manifest_payload_hash,
+        };
+        use standard_dids::*;
+
+        let witnesses = vec![WITNESS_HOME, WITNESS_OFFICE, WITNESS_MOBILE_BADGE];
+        let mut net = GossipNetwork::new(GossipConfig {
+            gossip_radius_m: 10.0,
+            sync_interval_ns: NS_PER_SEC,
+            wan_connected: false,
+        });
+        let peers = [PHONE, HOME_HUB, OFFICE_WORKSTATION];
+        for did in peers {
+            net.insert_node(did, make_base_state(witnesses.clone()));
+        }
+
+        let make_manifest = |net: &mut GossipNetwork,
+                             epoch: u64,
+                             root_did: u64,
+                             manifest_hash: u64,
+                             prev_hash: Option<u64>,
+                             successor_commitment: u64| {
+            let mut m = RootManifest {
+                epoch,
+                root_did,
+                manifest_hash,
+                prev_manifest_hash: prev_hash,
+                successor_commitment,
+                guardians: vec![
+                    GuardianEntry {
+                        did: 401,
+                        gclass: GuardianClass::Human,
+                    },
+                    GuardianEntry {
+                        did: 402,
+                        gclass: GuardianClass::Device,
+                    },
+                ],
+                guardian_threshold: 2,
+                carried_devices: vec![WEARABLE, PHONE],
+                recovery_delay_epochs: 72,
+                veto_cooldown_epochs: 24,
+                sig: Sig {
+                    signer: root_did,
+                    payload_hash: 0,
+                    tag: 1,
+                },
+            };
+            m.sig.payload_hash = root_manifest_payload_hash(&m);
+            net.register_signature(root_did, m.sig.payload_hash);
+            m
+        };
+
+        let m0 = make_manifest(&mut net, 0, 100, 1_000, None, 9_001);
+        for did in peers {
+            assert!(net.ingest_root_manifest_at(did, &m0).is_none());
+        }
+
+        // Recovery initiation and active-root veto propagation.
+        assert!(net.start_recovery_at(HOME_HUB, 10));
+        let mut veto = RecoveryVeto {
+            root_did: 100,
+            epoch: 0,
+            target_manifest_hash: 1_001,
+            veto_checkpoint_epoch: 15,
+            sig: Sig {
+                signer: 100,
+                payload_hash: 0,
+                tag: 1,
+            },
+        };
+        veto.sig.payload_hash = recovery_veto_payload_hash(&veto);
+        net.register_signature(100, veto.sig.payload_hash);
+        assert!(net.apply_recovery_veto_at(HOME_HUB, 100, &veto).is_some());
+        assert!(!net.node(HOME_HUB).expect("hub").state.recovery_pending);
+        assert_eq!(
+            net.node(HOME_HUB).expect("hub").state.last_veto_epoch,
+            Some(15)
+        );
+
+        // Split-brain conflicting equal-epoch manifests at epoch 1.
+        let m1_a = make_manifest(&mut net, 1, 101, 1_001, Some(1_000), 9_002);
+        let m1_b = make_manifest(&mut net, 1, 101, 1_002, Some(1_000), 9_003);
+        assert!(net.ingest_root_manifest_at(HOME_HUB, &m1_a).is_none());
+        assert!(
+            net.ingest_root_manifest_at(OFFICE_WORKSTATION, &m1_b)
+                .is_none()
+        );
+        assert!(!net.node(HOME_HUB).expect("hub").state.root_equivocated);
+
+        // When HOME_HUB and OFFICE_WORKSTATION gossip, equal-epoch conflict freezes both!
+        let _ = net.exchange_pair(10 * NS_PER_SEC, HOME_HUB, OFFICE_WORKSTATION);
+        assert!(net.node(HOME_HUB).expect("hub").state.root_equivocated);
+        assert!(
+            net.node(OFFICE_WORKSTATION)
+                .expect("office")
+                .state
+                .root_equivocated
+        );
+        assert!(net.root_equivocation_coverage(&[HOME_HUB, OFFICE_WORKSTATION]) >= 1.0 - 1e-9);
+
+        // Higher verified epoch 2 heals the split-brain lock deterministically upon gossip.
+        let m2 = make_manifest(&mut net, 2, 102, 2_001, Some(1_001), 9_004);
+        assert!(net.ingest_root_manifest_at(PHONE, &m2).is_none());
+        let _ = net.exchange_pair(20 * NS_PER_SEC, PHONE, HOME_HUB);
+        let _ = net.exchange_pair(25 * NS_PER_SEC, HOME_HUB, OFFICE_WORKSTATION);
+        assert_eq!(net.node(HOME_HUB).expect("hub").state.active_root_epoch, 2);
+        assert!(!net.node(HOME_HUB).expect("hub").state.root_equivocated);
+        assert_eq!(
+            net.node(OFFICE_WORKSTATION)
+                .expect("office")
+                .state
+                .active_root_epoch,
+            2
+        );
+        assert!(
+            !net.node(OFFICE_WORKSTATION)
+                .expect("office")
+                .state
+                .root_equivocated
+        );
+        assert!((net.root_epoch_coverage(&peers, 2) - 1.0).abs() < 1e-9);
+    }
 }

@@ -27,6 +27,7 @@ pub const SIM_DURATION_NS: u64 = SIM_DURATION_DAYS * NS_PER_DAY;
 pub enum NodeFault {
     Healthy,
     Byzantine,
+    ByzantineRootHolder,
     Lost,
     Offline,
 }

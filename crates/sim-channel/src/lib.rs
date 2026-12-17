@@ -41,12 +41,14 @@ mod tests {
             revoked_cids: Vec::new(),
             revoked_dids: Vec::new(),
             trusted_witnesses,
+            trusted_authenticators: Vec::new(),
             known_epochs: Vec::new(),
             equivocators: Vec::new(),
             quorum_k: 2,
             max_chain_depth: 10,
             radius_cm: 300,
             max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
         }
     }
 

@@ -18,28 +18,30 @@ pub use cbor::{WireError, from_dag_cbor, to_dag_cbor};
 pub use crypto::{
     CapabilityBundle, Cid, CompactCborBundle, CompactCborDelegation, CompactCborWitness,
     CryptoError, DOMAIN_AGENT_CARD, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
-    DOMAIN_WITNESS, DOMAIN_WITNESS_SET, DaemonKeypair, DelegationBody, EpochHeaderBody,
-    KeyRegistry, RevocationBody, SignedDelegation, SignedEpochHeader, SignedRevocation,
-    SignedWitnessReceipt, WitnessReceiptBody, blake3_cid, decode_hex, decode_hex_32, encode_hex,
-    verify_cid, verify_ed25519, verifying_key_from_hex,
+    DOMAIN_USER_PRESENCE, DOMAIN_WITNESS, DOMAIN_WITNESS_SET, DaemonKeypair, DelegationBody,
+    EpochHeaderBody, KeyRegistry, RevocationBody, SignedDelegation, SignedEpochHeader,
+    SignedRevocation, SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody,
+    WitnessReceiptBody, blake3_cid, decode_hex, decode_hex_32, encode_hex, verify_cid,
+    verify_ed25519, verifying_key_from_hex,
 };
 pub use dolev_yao::{
     ListOracle, SignedPayload, VerifyOracle, delegation_payload_hash, epoch_payload_hash,
-    payload_hash, revocation_payload_hash, verify_sig, witness_payload_hash,
+    payload_hash, presence_payload_hash, revocation_payload_hash, verify_sig, witness_payload_hash,
 };
 pub use kernel::{
-    admit, advance_clock, causal_anchor_resolved, detect_equivocation, epoch_sig_valid,
-    evaluate_intent, has_known_epoch, ingest_epoch, is_qualified_witness, list_set_eq,
-    merge_equivocators, merge_revocations, merge_state, qualified_witness_dids, security_sets_eq,
-    valid_chain, valid_epoch_checkpoint, validate_chain, validate_witnesses, witness_fresh,
-    witness_in_range, witness_sig_valid,
+    admit, advance_clock, causal_anchor_resolved, chain_structural_sigs_and_scope_valid,
+    detect_equivocation, epoch_sig_valid, evaluate_intent, has_known_epoch, ingest_epoch,
+    is_qualified_witness, list_set_eq, merge_equivocators, merge_revocations, merge_state,
+    presence_fresh, presence_key_enrolled, presence_sig_valid, qualified_witness_dids,
+    security_sets_eq, valid_chain, valid_epoch_checkpoint, validate_chain, validate_presence,
+    validate_witnesses, witness_fresh, witness_in_range, witness_sig_valid,
 };
 pub use types::{
     Action, Decision, DecisionKind, Delegation, DenyReason, Did, DistanceCm,
     EXPECTED_LEAN_TOOLCHAIN, EpochHeader, FaultEvidence, GoldenVector, GoldenVectorSuite, Hash,
     IntentRequest, NodeState, OracleEntry, PolicyReceipt, ResourceMask, Scope, ScopeEntry, SeqNo,
-    Sig, Tier, Timestamp, VECTOR_SCHEMA_VERSION, VectorError, WitnessReceipt, scope_entry_sub,
-    scope_sub,
+    Sig, Tier, Timestamp, UserPresenceAttestation, VECTOR_SCHEMA_VERSION, VectorError,
+    WitnessReceipt, scope_entry_sub, scope_sub,
 };
 
 #[cfg(test)]
@@ -118,17 +120,34 @@ mod tests {
         w2.sig.payload_hash = witness_payload_hash(&w2);
         oracle.insert(11, w2.sig.payload_hash);
 
+        let mut att = UserPresenceAttestation {
+            authenticator: 301,
+            subject: 2,
+            challenge_hash: 7777,
+            attested_at: 98,
+            user_verified: true,
+            sig: Sig {
+                signer: 301,
+                payload_hash: 0,
+                tag: 3,
+            },
+        };
+        att.sig.payload_hash = presence_payload_hash(&att);
+        oracle.insert(301, att.sig.payload_hash);
+
         let st = NodeState {
             local_clock: 100,
             revoked_cids: vec![],
             revoked_dids: vec![],
             trusted_witnesses: vec![10, 11],
+            trusted_authenticators: vec![301],
             known_epochs: vec![genesis],
             equivocators: vec![],
             quorum_k: 2,
             max_chain_depth: 10,
             radius_cm: 300,
             max_witness_age_sec: 30,
+            max_presence_age_sec: 30,
         };
 
         let req = IntentRequest {
@@ -143,7 +162,8 @@ mod tests {
             chain: vec![del],
             witnesses: vec![w1, w2],
             causal_anchor: Some(500),
-            biometric_recent: true,
+            intent_challenge_hash: 7777,
+            presence: Some(att),
             policy_forbid_flag: false,
         };
         assert_eq!(admit(&oracle, &st, &req), Decision::Permit);
@@ -180,12 +200,14 @@ mod tests {
             revoked_cids: vec![1, 2],
             revoked_dids: vec![10],
             trusted_witnesses: vec![100, 101],
+            trusted_authenticators: vec![301],
             known_epochs: vec![],
             equivocators: vec![50],
             quorum_k: 2,
             max_chain_depth: 10,
             radius_cm: 300,
             max_witness_age_sec: 30,
+            max_presence_age_sec: 30,
         };
         let peer_a = NodeState {
             local_clock: 12,
@@ -256,6 +278,7 @@ mod tests {
             chain: vec![d1],
             witnesses: vec![w1],
             history_merkle_root: Some(epoch_cid),
+            presence: None,
         };
         let bytes = bundle.encode_dag_cbor().expect("encode DAG-CBOR");
         let decoded = CapabilityBundle::decode_dag_cbor(&bytes).expect("decode DAG-CBOR");
@@ -372,13 +395,15 @@ mod tests {
             chain: vec![d1, d2],
             witnesses: vec![w1, w2],
             history_merkle_root: Some(epoch_cid),
+            presence: None,
         };
         let full_cbor = bundle.encode_dag_cbor().expect("full cbor");
         let compact = CompactCborBundle::from_bundle_with_registry(&bundle, &reg).expect("compact");
         let compact_cbor = compact.encode_compact_cbor().expect("compact cbor");
-        assert!(
-            compact_cbor.len() < 480,
-            "CompactCborBundle depth-2 + 2 witnesses exceeded 480 B: {} B",
+        assert_eq!(
+            compact_cbor.len(),
+            452,
+            "warm CompactCborBundle without presence must stay exact 452 B: got {} B",
             compact_cbor.len()
         );
 
@@ -414,6 +439,40 @@ mod tests {
             "serialization diverged across Miri seeds (compact_len={}, full_len={})",
             compact_cbor.len(),
             full_cbor.len()
+        );
+        // Also exercise SignedUserPresenceAttestation inside CompactCborBundle under Miri.
+        let kp_auth = DaemonKeypair::from_u64_seed(301, 2026);
+        reg.register_keypair(&kp_auth);
+        let chal_cid = blake3_cid(DOMAIN_USER_PRESENCE, b"miri-intent-challenge-v1");
+        let signed_presence = SignedUserPresenceAttestation::sign(
+            &kp_auth,
+            UserPresenceBody {
+                authenticator: 301,
+                subject: 3,
+                challenge_cid: chal_cid,
+                attested_at: 999_999,
+                user_verified: true,
+            },
+        )
+        .expect("sign presence");
+        let mut bundle_with_presence = bundle;
+        bundle_with_presence.presence = Some(signed_presence);
+        let compact_with_presence =
+            CompactCborBundle::from_bundle_with_registry(&bundle_with_presence, &reg)
+                .expect("compact with presence");
+        let compact_with_presence_cbor = compact_with_presence
+            .encode_compact_cbor()
+            .expect("encode compact with presence");
+        let decoded_wp = CompactCborBundle::decode_compact_cbor(&compact_with_presence_cbor)
+            .expect("decode compact with presence");
+        let expanded_wp = decoded_wp
+            .verify_with_registry(&reg)
+            .expect("verify compact with presence");
+        assert_eq!(expanded_wp, bundle_with_presence);
+        assert!(
+            compact_with_presence_cbor.len() < 600,
+            "warm CompactCborBundle with signed user presence exceeded 600 B: {} B",
+            compact_with_presence_cbor.len()
         );
     }
 }

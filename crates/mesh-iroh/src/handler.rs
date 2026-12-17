@@ -187,7 +187,8 @@ impl DaemonAuthHandler {
         }
 
         // Verify all Ed25519 signatures and domain-separated BLAKE3 CIDs via unmodified sim-core.
-        let (sym_chain, sym_witnesses, oracle) = bundle.verify_to_symbolic(&effective_registry);
+        let (sym_chain, sym_witnesses, sym_presence, oracle) =
+            bundle.verify_to_symbolic_with_presence(&effective_registry);
         let required_scope = meta
             .required_scope
             .clone()
@@ -202,7 +203,8 @@ impl DaemonAuthHandler {
             chain: sym_chain,
             witnesses: sym_witnesses,
             causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
-            biometric_recent: meta.biometric_recent,
+            intent_challenge_hash: sym_presence.map_or(0, |p| p.challenge_hash),
+            presence: sym_presence,
             policy_forbid_flag: meta.policy_forbid_flag,
         };
 

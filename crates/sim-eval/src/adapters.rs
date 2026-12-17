@@ -466,22 +466,35 @@ impl ProtocolAdapter for SpiffeMtlsCedar {
         // (InvokeLow since SPIFFE/mTLS has no physical proximity quorum or causal DAG anchor).
         let revoked = self.local_crl_dids.contains(&req.actor);
         let policy_forbid_flag = req.is_out_of_bounds_params || schema_violation;
+        let now_sec = req.time_ns / NS_PER_SEC;
         let summary = PolicySummary {
             request_id: self.request_counter,
             invoker: req.actor,
             target_resource_id: req.target,
             tier: Tier::Low,
-            evaluated_at: req.time_ns / NS_PER_SEC,
+            now_sec,
+            local_clock_sec: now_sec,
+            min_chain_expiry: now_sec.saturating_add(self.svid_ttl_ns / NS_PER_SEC),
+            max_chain_not_before: 0,
             chain_depth: 1,
-            chain_valid: true,
-            revoked,
+            max_depth: 10,
+            chain_sigs_and_scope_valid: true,
+            has_revoked_actor_or_cid: revoked,
             has_equivocator: false,
             causal_anchored: false,
+            distinct_verified_witnesses: 0,
             quorum_k: 0,
-            witness_count: 0,
-            witness_in_range: true,
-            witness_fresh: true,
-            biometric_recent: true,
+            max_witness_distance_cm: 0,
+            radius_cm: 300,
+            oldest_witness_age_sec: 0,
+            max_witness_age_sec: 30,
+            presence_present: false,
+            presence_key_enrolled: false,
+            presence_challenge_bound: false,
+            presence_sig_valid: false,
+            presence_user_verified: false,
+            presence_attested_at: 0,
+            max_presence_age_sec: 60,
             policy_forbid_flag,
             kernel_deny_reason: if revoked {
                 Some(DenyReason::RevokedIssuer)
@@ -760,12 +773,14 @@ impl CandidateLocalMesh {
             revoked_cids: Vec::new(),
             revoked_dids: Vec::new(),
             trusted_witnesses: self.trusted_witnesses.clone(),
+            trusted_authenticators: vec![standard_dids::PHONE],
             known_epochs: vec![genesis],
             equivocators: Vec::new(),
             quorum_k: 2,
             max_chain_depth: 10,
             radius_cm: self.radius_cm,
             max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
         }
     }
 
@@ -927,7 +942,8 @@ impl ProtocolAdapter for CandidateLocalMesh {
             chain: vec![del],
             witnesses,
             causal_anchor,
-            biometric_recent: true,
+            intent_challenge_hash: self.request_counter,
+            presence: None,
             policy_forbid_flag: req.is_out_of_bounds_params,
         };
 

@@ -108,12 +108,14 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         revoked_cids: vec![],
         revoked_dids: vec![],
         trusted_witnesses: vec![101, 102],
+        trusted_authenticators: vec![301],
         known_epochs: vec![genesis],
         equivocators: vec![],
         quorum_k: 2,
         max_chain_depth: 5,
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 60,
     };
 
     // Real Ed25519 + BLAKE3 depth-2 attenuated chain: 1 -> 2 -> 3
@@ -175,6 +177,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         chain: vec![d1.clone(), d2.clone()],
         witnesses: vec![w1, w2],
         history_merkle_root: Some(epoch_cid),
+        presence: None,
     };
 
     // Verify wire round-trips (both self-contained DAG-CBOR and < 480 B CompactCborBundle).
@@ -218,7 +221,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
                 chain: sym_chain,
                 witnesses: sym_witnesses,
                 causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
-                biometric_recent: true,
+                intent_challenge_hash: 0,
+                presence: None,
                 policy_forbid_flag: false,
             };
 
@@ -354,6 +358,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         chain: vec![d1, d2],
         witnesses: vec![w1],
         history_merkle_root: Some(epoch_cid),
+        presence: None,
     };
     assert_bridge_parity(
         "insufficient-witness-quorum",

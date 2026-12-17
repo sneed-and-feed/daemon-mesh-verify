@@ -3,7 +3,7 @@
 
 use crate::types::{
     Delegation, Did, DistanceCm, EpochHeader, Hash, OracleEntry, ScopeEntry, SeqNo, Sig, Timestamp,
-    WitnessReceipt,
+    UserPresenceAttestation, WitnessReceipt,
 };
 
 const FNV_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
@@ -41,6 +41,13 @@ pub enum SignedPayload<'a> {
         target_did: Option<Did>,
         issuer: Did,
         timestamp: Timestamp,
+    },
+    UserPresence {
+        authenticator: Did,
+        subject: Did,
+        challenge_hash: Hash,
+        attested_at: Timestamp,
+        user_verified: bool,
     },
 }
 
@@ -147,6 +154,20 @@ pub fn payload_hash(payload: &SignedPayload<'_>) -> Hash {
             let h = fnv_mix_u64(h, issuer);
             fnv_mix_u64(h, timestamp)
         }
+        SignedPayload::UserPresence {
+            authenticator,
+            subject,
+            challenge_hash,
+            attested_at,
+            user_verified,
+        } => {
+            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 5);
+            let h = fnv_mix_u64(h, authenticator);
+            let h = fnv_mix_u64(h, subject);
+            let h = fnv_mix_u64(h, challenge_hash);
+            let h = fnv_mix_u64(h, attested_at);
+            fnv_mix_u64(h, u64::from(user_verified))
+        }
     };
     raw & HASH_MASK_53
 }
@@ -199,6 +220,18 @@ pub fn revocation_payload_hash(
         target_did,
         issuer,
         timestamp,
+    })
+}
+
+/// Deterministic symbolic hash for a user-presence attestation mirroring `presencePayloadHash`.
+#[must_use]
+pub fn presence_payload_hash(a: &UserPresenceAttestation) -> Hash {
+    payload_hash(&SignedPayload::UserPresence {
+        authenticator: a.authenticator,
+        subject: a.subject,
+        challenge_hash: a.challenge_hash,
+        attested_at: a.attested_at,
+        user_verified: a.user_verified,
     })
 }
 

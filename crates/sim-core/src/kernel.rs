@@ -4,11 +4,13 @@
 //! `PolicyKernel.lean`, and `StateMachine.lean` with identical `DenyReason` precedence.
 
 use crate::dolev_yao::{
-    VerifyOracle, delegation_payload_hash, epoch_payload_hash, verify_sig, witness_payload_hash,
+    VerifyOracle, delegation_payload_hash, epoch_payload_hash, presence_payload_hash, verify_sig,
+    witness_payload_hash,
 };
 use crate::types::{
     Decision, Delegation, DenyReason, Did, EpochHeader, FaultEvidence, Hash, IntentRequest,
-    NodeState, PolicyReceipt, ScopeEntry, Tier, Timestamp, WitnessReceipt, scope_sub,
+    NodeState, PolicyReceipt, ScopeEntry, Tier, Timestamp, UserPresenceAttestation, WitnessReceipt,
+    scope_sub,
 };
 
 fn chain_links_well_formed(chain: &[Delegation]) -> bool {
@@ -62,6 +64,24 @@ fn chain_scope_valid(chain: &[Delegation], required_scope: &[ScopeEntry]) -> boo
         .windows(2)
         .all(|w| scope_sub(&w[1].scope, &w[0].scope))
         && scope_sub(required_scope, &leaf.scope)
+}
+
+/// Structural, acyclic, cryptographic signature, adjacent-link monotonicity, and scope
+/// attenuation check for a delegation chain (excluding numeric depth, validity-window bounds,
+/// revocations, and equivocation checks, which Cedar enforces directly over raw evidence).
+#[must_use]
+pub fn chain_structural_sigs_and_scope_valid<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    chain: &[Delegation],
+    invoker: Did,
+    required_scope: &[ScopeEntry],
+) -> bool {
+    chain_well_formed(chain, invoker)
+        && !has_duplicate_cids(chain)
+        && chain_sigs_valid(oracle, chain)
+        && chain.windows(2).all(|w| w[0].not_before <= w[1].not_before)
+        && chain.windows(2).all(|w| w[1].expiry <= w[0].expiry)
+        && chain_scope_valid(chain, required_scope)
 }
 
 /// Validates a root-to-leaf delegation chain following canonical precedence rules 1–10.
@@ -283,6 +303,54 @@ pub fn validate_witnesses<O: VerifyOracle + ?Sized>(
     }
 }
 
+/// Verify the cryptographic signature on a `UserPresenceAttestation`.
+#[must_use]
+pub fn presence_sig_valid<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    a: &UserPresenceAttestation,
+) -> bool {
+    a.sig.signer == a.authenticator && verify_sig(oracle, &a.sig, presence_payload_hash(a))
+}
+
+/// Returns `true` iff `a.authenticator` is enrolled and neither revoked nor equivocating.
+#[must_use]
+pub fn presence_key_enrolled(st: &NodeState, a: &UserPresenceAttestation) -> bool {
+    st.trusted_authenticators.contains(&a.authenticator)
+        && !st.revoked_dids.contains(&a.authenticator)
+        && !st.equivocators.contains(&a.authenticator)
+}
+
+/// Returns `true` iff `a.attested_at <= st.local_clock` and
+/// `st.local_clock - a.attested_at <= st.max_presence_age_sec`.
+#[must_use]
+pub const fn presence_fresh(st: &NodeState, a: &UserPresenceAttestation) -> bool {
+    a.attested_at <= st.local_clock && (st.local_clock - a.attested_at) <= st.max_presence_age_sec
+}
+
+/// Validate user-presence attestation for `Tier::High` requests following canonical precedence 13a–13c.
+#[must_use]
+pub fn validate_presence<O: VerifyOracle + ?Sized>(
+    oracle: &O,
+    st: &NodeState,
+    req: &IntentRequest,
+) -> Option<DenyReason> {
+    let Some(a) = req.presence.as_ref() else {
+        return Some(DenyReason::MissingUserPresence);
+    };
+    if !presence_sig_valid(oracle, a)
+        || !presence_key_enrolled(st, a)
+        || a.subject != req.invoker
+        || a.challenge_hash != req.intent_challenge_hash
+        || !a.user_verified
+    {
+        Some(DenyReason::InvalidUserPresence)
+    } else if !presence_fresh(st, a) {
+        Some(DenyReason::StaleUserPresence)
+    } else {
+        None
+    }
+}
+
 /// Pure total authorization kernel mirroring `DaemonSpec.PolicyKernel.admit` 1:1.
 #[must_use]
 pub fn admit<O: VerifyOracle + ?Sized>(
@@ -328,7 +396,10 @@ pub fn admit<O: VerifyOracle + ?Sized>(
             if let Some(reason) = validate_witnesses(oracle, st, req, anchor_hash) {
                 return Decision::Deny(reason);
             }
-            if req.policy_forbid_flag || !req.biometric_recent {
+            if let Some(reason) = validate_presence(oracle, st, req) {
+                return Decision::Deny(reason);
+            }
+            if req.policy_forbid_flag {
                 Decision::Deny(DenyReason::PolicyForbid)
             } else {
                 Decision::Permit
@@ -378,12 +449,14 @@ pub fn merge_state(a: &NodeState, b: &NodeState) -> NodeState {
         revoked_cids: union_unique(&a.revoked_cids, &b.revoked_cids),
         revoked_dids: union_unique(&a.revoked_dids, &b.revoked_dids),
         trusted_witnesses: a.trusted_witnesses.clone(),
+        trusted_authenticators: a.trusted_authenticators.clone(),
         known_epochs: a.known_epochs.clone(),
         equivocators: union_unique(&a.equivocators, &b.equivocators),
         quorum_k: a.quorum_k,
         max_chain_depth: a.max_chain_depth,
         radius_cm: a.radius_cm,
         max_witness_age_sec: a.max_witness_age_sec,
+        max_presence_age_sec: a.max_presence_age_sec,
     }
 }
 

@@ -534,12 +534,14 @@ mod tests {
             revoked_cids: vec![],
             revoked_dids: vec![],
             trusted_witnesses: vec![],
+            trusted_authenticators: vec![],
             known_epochs: vec![],
             equivocators: vec![],
             quorum_k: 2,
             max_chain_depth: 10,
             radius_cm: 300,
             max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
         }
     }
 

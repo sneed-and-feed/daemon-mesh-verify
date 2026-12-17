@@ -3,9 +3,16 @@
 //!
 //! Proves three formal properties directly over `policies/daemon.cedar` +
 //! `policies/daemon.cedarschema` across all 64-bit `Long`, `String`, and `Bool` inputs:
-//! 1. No dead, pairwise-subsumed, or operationally redundant `forbid` rules (and zero eval errors).
-//! 2. No `InvokeHigh` permit without valid chain + causal anchor + non-revoked + non-equivocator
-//!    + witness quorum >= k (with k >= 1) + witnessInRange + witnessFresh + biometricRecent.
+//! 1. No dead, pairwise-subsumed, or operationally redundant `forbid` rules (and zero eval
+//!    errors / 64-bit Long overflow errors).
+//! 2. No `InvokeHigh` permit if ANY numeric bound or security guard fails:
+//!    chain structural/sig/scope, depth `[1, maxDepth]`, validity window
+//!    `0 <= maxChainNotBefore <= nowSec <= minChainExpiry`, causal anchor, non-revoked,
+//!    non-equivocator, witness quorum `quorumK >= 1 && distinctVerifiedWitnesses >= quorumK`,
+//!    distance `0 <= maxWitnessDistanceCm <= radiusCm`, witness freshness
+//!    `0 <= oldestWitnessAgeSec <= maxWitnessAgeSec`, and signed user-presence attestation
+//!    (`presencePresent`, enrolled, challenge-bound, sig valid, user-verified, and
+//!    `0 <= presenceAttestedAt <= localClockSec && localClockSec - presenceAttestedAt <= maxPresenceAgeSec`).
 //! 3. Every `forbid` rule strictly dominates all `permit` rules (zero escalation paths).
 
 #![cfg(feature = "symcc")]
@@ -63,6 +70,102 @@ fn build_augmented_policy_set(engine: &PolicyEngine) -> PolicySet {
     PolicySet::from_policies(augmented_policies).expect("build augmented PolicySet")
 }
 
+fn build_safe_and_unsafe_high_specs() -> (PolicySet, PolicySet) {
+    let safe_high_spec = PolicySet::from_str(
+        r#"
+        permit (
+          principal is DaemonMesh::Daemon,
+          action == DaemonMesh::Action::"InvokeHigh",
+          resource is DaemonMesh::IntentTarget
+        )
+        when {
+          context.chainSigsAndScopeValid &&
+          context.causalAnchored &&
+          context.chainDepth >= 1 &&
+          context.maxDepth >= 1 &&
+          context.chainDepth <= context.maxDepth &&
+          context.nowSec >= 0 &&
+          context.maxChainNotBefore >= 0 &&
+          context.minChainExpiry >= 0 &&
+          context.nowSec >= context.maxChainNotBefore &&
+          context.nowSec <= context.minChainExpiry &&
+          !principal.revoked &&
+          !context.hasRevokedActorOrCid &&
+          !principal.equivocating &&
+          !context.hasEquivocator &&
+          !context.policyForbidFlag &&
+          context.quorumK >= 1 &&
+          context.distinctVerifiedWitnesses >= context.quorumK &&
+          context.radiusCm >= 0 &&
+          context.maxWitnessDistanceCm >= 0 &&
+          context.maxWitnessDistanceCm <= context.radiusCm &&
+          context.maxWitnessAgeSec >= 0 &&
+          context.oldestWitnessAgeSec >= 0 &&
+          context.oldestWitnessAgeSec <= context.maxWitnessAgeSec &&
+          context.presencePresent &&
+          context.presenceKeyEnrolled &&
+          context.presenceChallengeBound &&
+          context.presenceSigValid &&
+          context.presenceUserVerified &&
+          context.presenceAttestedAt >= 0 &&
+          context.localClockSec >= 0 &&
+          context.maxPresenceAgeSec >= 0 &&
+          context.presenceAttestedAt <= context.localClockSec &&
+          (context.localClockSec - context.presenceAttestedAt) <= context.maxPresenceAgeSec
+        };
+        "#,
+    )
+    .expect("parse safe_high_spec");
+
+    let unsafe_high_spec = PolicySet::from_str(
+        r#"
+        permit (
+          principal is DaemonMesh::Daemon,
+          action == DaemonMesh::Action::"InvokeHigh",
+          resource is DaemonMesh::IntentTarget
+        )
+        when {
+          !context.chainSigsAndScopeValid ||
+          !context.causalAnchored ||
+          context.chainDepth < 1 ||
+          context.maxDepth < 1 ||
+          context.chainDepth > context.maxDepth ||
+          context.nowSec < 0 ||
+          context.maxChainNotBefore < 0 ||
+          context.minChainExpiry < 0 ||
+          context.nowSec < context.maxChainNotBefore ||
+          context.nowSec > context.minChainExpiry ||
+          principal.revoked ||
+          context.hasRevokedActorOrCid ||
+          principal.equivocating ||
+          context.hasEquivocator ||
+          context.policyForbidFlag ||
+          context.quorumK < 1 ||
+          context.distinctVerifiedWitnesses < context.quorumK ||
+          context.radiusCm < 0 ||
+          context.maxWitnessDistanceCm < 0 ||
+          context.maxWitnessDistanceCm > context.radiusCm ||
+          context.maxWitnessAgeSec < 0 ||
+          context.oldestWitnessAgeSec < 0 ||
+          context.oldestWitnessAgeSec > context.maxWitnessAgeSec ||
+          !context.presencePresent ||
+          !context.presenceKeyEnrolled ||
+          !context.presenceChallengeBound ||
+          !context.presenceSigValid ||
+          !context.presenceUserVerified ||
+          context.presenceAttestedAt < 0 ||
+          context.localClockSec < 0 ||
+          context.maxPresenceAgeSec < 0 ||
+          context.presenceAttestedAt > context.localClockSec ||
+          (context.localClockSec - context.presenceAttestedAt) > context.maxPresenceAgeSec
+        };
+        "#,
+    )
+    .expect("parse unsafe_high_spec");
+
+    (safe_high_spec, unsafe_high_spec)
+}
+
 #[test]
 fn symcc_compiles_schema_and_policies_without_solver() {
     let engine = PolicyEngine::default_embedded().expect("embedded schema and policies");
@@ -72,6 +175,8 @@ fn symcc_compiles_schema_and_policies_without_solver() {
     assert_eq!(envs.len(), 3);
 
     let augmented_pset = build_augmented_policy_set(&engine);
+    let (safe_high_spec, unsafe_high_spec) = build_safe_and_unsafe_high_specs();
+
     for (label, req_env) in &envs {
         let _compiled_pset =
             CompiledPolicySet::compile(engine.policies(), req_env, &compiled_schema)
@@ -85,6 +190,15 @@ fn symcc_compiles_schema_and_policies_without_solver() {
                 });
         }
     }
+
+    let (_, high_env) = envs
+        .iter()
+        .find(|(label, _)| *label == "InvokeHigh")
+        .expect("InvokeHigh env");
+    let _c_safe = CompiledPolicySet::compile(&safe_high_spec, high_env, &compiled_schema)
+        .expect("safe_high_spec must compile for SymCC");
+    let _c_unsafe = CompiledPolicySet::compile(&unsafe_high_spec, high_env, &compiled_schema)
+        .expect("unsafe_high_spec must compile for SymCC");
 }
 
 #[test]
@@ -103,15 +217,15 @@ fn symcc_invariant_1_no_dead_subsumed_or_redundant_forbid_rules() {
         .collect();
     assert_eq!(
         forbids.len(),
-        6,
-        "expected 6 explicit forbid guards in daemon.cedar"
+        11,
+        "expected 11 explicit forbid guards in daemon.cedar"
     );
 
     block_on(async {
         let solver = LocalSolver::cvc5().expect("spawn cvc5");
         let mut compiler = CedarSymCompiler::new(solver).expect("init CedarSymCompiler");
 
-        // 1a. No policy in daemon.cedar can ever produce a runtime evaluation error.
+        // 1a. No policy in daemon.cedar can ever produce a runtime evaluation or overflow error.
         for (label, req_env) in &envs {
             for policy in engine.policies().policies() {
                 let c_pol = CompiledPolicy::compile(policy, req_env, &compiled_schema)
@@ -229,55 +343,7 @@ fn symcc_invariant_2_tier_high_requires_all_security_guards() {
         .find(|(label, _)| *label == "InvokeHigh")
         .expect("InvokeHigh env");
 
-    let safe_high_spec = PolicySet::from_str(
-        r#"
-        permit (
-          principal is DaemonMesh::Daemon,
-          action == DaemonMesh::Action::"InvokeHigh",
-          resource is DaemonMesh::IntentTarget
-        )
-        when {
-          context.chainValid &&
-          context.causalAnchored &&
-          !principal.revoked &&
-          !context.revoked &&
-          !principal.equivocating &&
-          !context.hasEquivocator &&
-          context.quorumK >= 1 &&
-          context.witnessCount >= context.quorumK &&
-          context.witnessInRange &&
-          context.witnessFresh &&
-          context.biometricRecent &&
-          !context.policyForbidFlag
-        };
-        "#,
-    )
-    .expect("parse safe_high_spec");
-
-    let unsafe_high_spec = PolicySet::from_str(
-        r#"
-        permit (
-          principal is DaemonMesh::Daemon,
-          action == DaemonMesh::Action::"InvokeHigh",
-          resource is DaemonMesh::IntentTarget
-        )
-        when {
-          !context.chainValid ||
-          !context.causalAnchored ||
-          principal.revoked ||
-          context.revoked ||
-          principal.equivocating ||
-          context.hasEquivocator ||
-          context.quorumK < 1 ||
-          context.witnessCount < context.quorumK ||
-          !context.witnessInRange ||
-          !context.witnessFresh ||
-          !context.biometricRecent ||
-          context.policyForbidFlag
-        };
-        "#,
-    )
-    .expect("parse unsafe_high_spec");
+    let (safe_high_spec, unsafe_high_spec) = build_safe_and_unsafe_high_specs();
 
     block_on(async {
         let solver = LocalSolver::cvc5().expect("spawn cvc5");
@@ -296,7 +362,7 @@ fn symcc_invariant_2_tier_high_requires_all_security_guards() {
             .expect("check_implies_opt");
         assert!(
             implies_safe,
-            "InvokeHigh permitted a request violating required safety invariants"
+            "InvokeHigh permitted a request violating required numeric/presence safety invariants"
         );
 
         let equiv_safe = compiler

@@ -211,6 +211,7 @@ pub fn build_admission_fixture(
         chain: signed_chain,
         witnesses: signed_witnesses,
         history_merkle_root: Some(epoch_cid),
+        presence: None,
     };
     let cbor_bundle_bytes = encode_cbor_bundle(&bundle)?;
     let compact_bundle = CompactCborBundle::from_bundle_with_registry(&bundle, &key_registry)?;
@@ -270,12 +271,14 @@ pub fn build_admission_fixture(
         revoked_cids: Vec::new(),
         revoked_dids: Vec::new(),
         trusted_witnesses,
+        trusted_authenticators: Vec::new(),
         known_epochs: vec![anchor_epoch],
         equivocators: Vec::new(),
         quorum_k: 2.min(witness_count as u64).max(1),
         max_chain_depth: (depth as u64).max(20),
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 60,
     };
 
     let policy_engine = PolicyEngine::default_embedded()?;
@@ -337,7 +340,8 @@ pub fn execute_end_to_end_admission(
         chain: sym_chain,
         witnesses: sym_witnesses,
         causal_anchor: frame.history_merkle_root,
-        biometric_recent: true,
+        intent_challenge_hash: 0,
+        presence: None,
         policy_forbid_flag: false,
     };
 

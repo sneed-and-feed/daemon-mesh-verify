@@ -7,9 +7,9 @@ import DaemonSpec.PolicyKernel
 /-!
 # DaemonSpec.ExportVectors — Deterministic Golden Vector Generator
 
-Generates >= 500 deterministic golden vectors (~265 structured boundary cases +
-255 seeded SplitMix64 PRNG fuzz cases with seed `20261214`) conforming strictly
-to `vectors/vector_schema.json`.
+Generates >= 560 deterministic golden vectors (~305 structured boundary cases +
+270 seeded SplitMix64 PRNG fuzz cases with seed `20261214`) conforming strictly
+to `vectors/vector_schema.json` (`schemaVersion: "2.0.0"`).
 -/
 
 namespace DaemonSpec.Export
@@ -78,6 +78,27 @@ def signEpoch (e : EpochHeader) (tag : Nat := 3) : EpochHeader × (Did × Hash) 
   let h := epochPayloadHash e
   let e' := { e with sig := { signer := e.author, payloadHash := h, tag := tag } }
   (e', (e.author, h))
+
+def signPresence (a : UserPresenceAttestation) (tag : Nat := 4) :
+    UserPresenceAttestation × (Did × Hash) :=
+  let h := presencePayloadHash a
+  let a' := { a with sig := { signer := a.authenticator, payloadHash := h, tag := tag } }
+  (a', (a.authenticator, h))
+
+def buildPresence
+    (authenticator subject : Did)
+    (challengeHash : Hash)
+    (attestedAt : Timestamp)
+    (userVerified : Bool := true)
+    (tag : Nat := 40) : UserPresenceAttestation × (Did × Hash) :=
+  signPresence {
+    authenticator := authenticator
+    subject := subject
+    challengeHash := challengeHash
+    attestedAt := attestedAt
+    userVerified := userVerified
+    sig := { signer := 0, payloadHash := 0, tag := 0 }
+  } tag
 
 def baseEpoch (rootHash : Hash := 9001) (author : Did := 10) (seq : SeqNo := 0) (ts : Timestamp := 900) :
     EpochHeader × (Did × Hash) :=
@@ -150,22 +171,26 @@ def defaultState (ep : EpochHeader) : NodeState :=
     revokedCids := []
     revokedDids := []
     trustedWitnesses := [201, 202, 203, 204]
+    trustedAuthenticators := [301, 302]
     knownEpochs := [ep]
     equivocators := []
     quorumK := 2
     maxChainDepth := 10
     radiusCm := 300
     maxWitnessAgeSec := 60
+    maxPresenceAgeSec := 60
   }
 
 def makeBaseValid (reqId : Nat) (depth : Nat) (tier : Tier) (now : Timestamp := 1000) :
     NodeState × IntentRequest × List (Did × Hash) :=
   let invoker : Did := 500
   let (ep, epSig) := baseEpoch 9001 10 0 900
-  let st := defaultState ep
+  let st := { defaultState ep with localClock := now }
   let (chain, chainSigs) := buildValidChain depth invoker defaultScope 500 2000 1000
   let (w1, wSig1) := buildWitness 201 invoker 9001 120 (now - 20) 21
   let (w2, wSig2) := buildWitness 202 invoker 9001 180 (now - 10) 22
+  let challenge : Hash := 7000 + reqId
+  let (att, attSig) := buildPresence 301 invoker challenge (now - 5) true 41
   let req : IntentRequest := {
     requestId := reqId
     invoker := invoker
@@ -175,10 +200,11 @@ def makeBaseValid (reqId : Nat) (depth : Nat) (tier : Tier) (now : Timestamp := 
     chain := chain
     witnesses := [w1, w2]
     causalAnchor := some 9001
-    biometricRecent := true
+    intentChallengeHash := challenge
+    presence := some att
     policyForbidFlag := false
   }
-  (st, req, epSig :: chainSigs ++ [wSig1, wSig2])
+  (st, req, epSig :: chainSigs ++ [wSig1, wSig2, attSig])
 
 /-- Replace element at index `idx` in `xs` using `f`. -/
 def modifyAt {α : Type} (xs : List α) (idx : Nat) (f : α → α) : List α :=
@@ -253,14 +279,14 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
     -- Quorum k=2 with duplicate witness plus second distinct witness
     (acc, idx) := addVec "Valid High quorumK=2 with duplicate witness DID plus distinct second witness"
       (sigs ++ [ws1, ws2]) st { req with witnesses := [w1, w1, w2] } acc idx
-    -- Valid Low with no causalAnchor, no witnesses, biometricRecent=false
+    -- Valid Low with no causalAnchor, no witnesses, no presence
     let (stL, reqL, sigsL) := makeBaseValid idx 2 .Low 1000
-    (acc, idx) := addVec "Valid Low without causalAnchor, witnesses, or biometricRecent"
-      sigsL stL { reqL with causalAnchor := none, witnesses := [], biometricRecent := false } acc idx
-    -- Valid Medium with no witnesses and biometricRecent=false
+    (acc, idx) := addVec "Valid Low without causalAnchor, witnesses, or user presence"
+      sigsL stL { reqL with causalAnchor := none, witnesses := [], presence := none } acc idx
+    -- Valid Medium with no witnesses and no presence
     let (stM, reqM, sigsM) := makeBaseValid idx 2 .Medium 1000
-    (acc, idx) := addVec "Valid Medium without witnesses or biometricRecent"
-      sigsM stM { reqM with witnesses := [], biometricRecent := false } acc idx
+    (acc, idx) := addVec "Valid Medium without witnesses or user presence"
+      sigsM stM { reqM with witnesses := [], presence := none } acc idx
     -- Valid strictly attenuated multi-hop chain (scope, notBefore, expiry tightening at every hop)
     let (ep, epSig) := baseEpoch 9001 10 0 900
     let stA := defaultState ep
@@ -282,14 +308,16 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
     let (chA, chSigsA) := resignChain [d0, d1, d2]
     let (wa1, wsa1) := buildWitness 201 500 9001 100 990 51
     let (wa2, wsa2) := buildWitness 202 500 9001 110 995 52
+    let (attA, attSigA) := buildPresence 301 500 7999 995 true 53
     let reqA : IntentRequest := {
       requestId := idx, invoker := 500, tier := .High,
       requiredScope := [{ action := 1, resourceMask := 0x05 }],
       now := 1000, chain := chA, witnesses := [wa1, wa2],
-      causalAnchor := some 9001, biometricRecent := true, policyForbidFlag := false
+      causalAnchor := some 9001, intentChallengeHash := 7999,
+      presence := some attA, policyForbidFlag := false
     }
     (acc, idx) := addVec "Valid High 3-hop strictly attenuated scope, notBefore, and expiry"
-      (epSig :: chSigsA ++ [wsa1, wsa2]) stA reqA acc idx
+      (epSig :: chSigsA ++ [wsa1, wsa2, attSigA]) stA reqA acc idx
     -- Valid empty requiredScope covered by any non-empty or empty leaf scope
     (acc, idx) := addVec "Valid Low with empty requiredScope"
       (epSig :: chSigsA) stA { reqA with tier := .Low, requiredScope := [] } acc idx
@@ -578,26 +606,104 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
       (acc, idx) := addVec "Rule 12g InsufficientWitnessQuorum witness epochHash != anchorHash"
         (wsWrongEp :: sigs) st { req with witnesses := [w0, wWrongEp] } acc idx
 
-  -- 16. Rule 13: PolicyForbid (12 cases)
+  -- 16. Rule 13a-13c: Signed User-Presence Attestation on High (34 cases)
+  do
+    -- 13a: MissingUserPresence on High (4 cases) + Low/Medium unaffected (2 cases)
+    for depth in [1, 2, 3, 5] do
+      let (st, req, sigs) := makeBaseValid idx depth .High
+      (acc, idx) := addVec s!"Rule 13a MissingUserPresence on High depth={depth}"
+        sigs st { req with presence := none } acc idx
+    for tier in [Tier.Low, Tier.Medium] do
+      let (st, req, sigs) := makeBaseValid idx 2 tier
+      (acc, idx) := addVec s!"Rule 13a presence=none permitted on {tier.toCanonicalString}"
+        sigs st { req with presence := none } acc idx
+
+    -- 13b: InvalidUserPresence (14 cases)
+    do
+      let (st, req, sigs) := makeBaseValid idx 2 .High 1000
+      let att := req.presence.getD { authenticator := 301, subject := 500, challengeHash := req.intentChallengeHash, attestedAt := 995, userVerified := true, sig := { signer := 0, payloadHash := 0, tag := 0 } }
+      -- Missing oracle entry
+      let filtered := sigs.filter (fun p => !(p.1 == att.authenticator && p.2 == presencePayloadHash att))
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence missing oracle signature"
+        filtered st req acc idx
+      -- Tampered payloadHash
+      let attTampered := { att with sig := { att.sig with payloadHash := att.sig.payloadHash + 1 } }
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence tampered sig payloadHash"
+        sigs st { req with presence := some attTampered } acc idx
+      -- Wrong sig.signer != authenticator
+      let attWrongSigner := { att with sig := { att.sig with signer := 302 } }
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence signer!=authenticator"
+        ((302, presencePayloadHash att) :: sigs) st { req with presence := some attWrongSigner } acc idx
+      -- Untrusted authenticator
+      let (attUntrust, sigUntrust) := buildPresence 399 req.invoker req.intentChallengeHash 995 true 81
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence untrusted authenticator DID=399"
+        (sigUntrust :: sigs) st { req with presence := some attUntrust } acc idx
+      -- Empty trustedAuthenticators
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence empty trustedAuthenticators"
+        sigs { st with trustedAuthenticators := [] } req acc idx
+      -- Revoked authenticator
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence revoked authenticator DID=301"
+        sigs { st with revokedDids := [301] } req acc idx
+      -- Equivocating authenticator
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence equivocating authenticator DID=301"
+        sigs { st with equivocators := [301] } req acc idx
+      -- Wrong subject != invoker
+      let (attWrongSubj, sigWrongSubj) := buildPresence 301 501 req.intentChallengeHash 995 true 82
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence subject!=invoker"
+        (sigWrongSubj :: sigs) st { req with presence := some attWrongSubj } acc idx
+      -- Wrong challengeHash != intentChallengeHash
+      let (attWrongChal, sigWrongChal) := buildPresence 301 req.invoker (req.intentChallengeHash + 1) 995 true 83
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence challengeHash mismatch"
+        (sigWrongChal :: sigs) st { req with presence := some attWrongChal } acc idx
+      -- userVerified == false
+      let (attNoUv, sigNoUv) := buildPresence 301 req.invoker req.intentChallengeHash 995 false 84
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence userVerified=false"
+        (sigNoUv :: sigs) st { req with presence := some attNoUv } acc idx
+      -- Second enrolled authenticator DID=302 PERMIT
+      let (att302, sig302) := buildPresence 302 req.invoker req.intentChallengeHash 995 true 85
+      (acc, idx) := addVec "Rule 13b Valid High with second enrolled authenticator DID=302"
+        (sig302 :: sigs) st { req with presence := some att302 } acc idx
+      -- Second enrolled authenticator DID=302 revoked DENY
+      (acc, idx) := addVec "Rule 13b InvalidUserPresence revoked second authenticator DID=302"
+        (sig302 :: sigs) { st with revokedDids := [302] } { req with presence := some att302 } acc idx
+      -- Low and Medium ignore invalid presence
+      let (stL, reqL, sigsL) := makeBaseValid idx 1 .Low 1000
+      (acc, idx) := addVec "Rule 13b invalid presence ignored on Low"
+        sigsL stL { reqL with presence := some attNoUv } acc idx
+      let (stM, reqM, sigsM) := makeBaseValid idx 1 .Medium 1000
+      (acc, idx) := addVec "Rule 13b invalid presence ignored on Medium"
+        sigsM stM { reqM with presence := some attNoUv } acc idx
+
+    -- 13c: StaleUserPresence + freshness boundaries (14 cases)
+    for (maxAge, clock, attTs, label) in [
+      (60, 1000, 940, "exact-maxAge-permit"),
+      (60, 1000, 1000, "zero-age-permit"),
+      (0, 1000, 1000, "zero-maxAge-exact-permit"),
+      (60, 1000, 939, "age=maxAge+1-stale"),
+      (60, 1000, 1001, "future-skew+1-stale"),
+      (60, 1000, 0, "attestedAt=0-stale"),
+      (0, 1000, 999, "zero-maxAge-age=1-stale"),
+      (10, 1000, 989, "age=11-maxAge=10-stale"),
+      (30, 1000, 970, "exact-30s-permit"),
+      (30, 1000, 969, "age=31-maxAge=30-stale"),
+      (60, 1050, 995, "localClock-1050-age=55-permit"),
+      (60, 1060, 995, "localClock-1060-age=65-stale"),
+      (60, 990, 995, "localClock-990-future-att-stale"),
+      (120, 1100, 980, "localClock-1100-exact-120s-permit")
+    ] do
+      let (st, req, sigs) := makeBaseValid idx 2 .High 1000
+      let (attB, sigB) := buildPresence 301 req.invoker req.intentChallengeHash attTs true 86
+      (acc, idx) := addVec s!"Rule 13c UserPresence freshness ({label}) clock={clock} attTs={attTs} maxAge={maxAge}"
+        (sigB :: sigs) { st with localClock := clock, maxPresenceAgeSec := maxAge } { req with presence := some attB } acc idx
+
+  -- 17. Rule 14: PolicyForbid (6 cases)
   for tier in [Tier.Low, Tier.Medium, Tier.High] do
     for depth in [1, 3] do
       let (st, req, sigs) := makeBaseValid idx depth tier
-      (acc, idx) := addVec s!"Rule 13 PolicyForbid policyForbidFlag=true on {tier.toCanonicalString} depth={depth}"
+      (acc, idx) := addVec s!"Rule 14 PolicyForbid policyForbidFlag=true on {tier.toCanonicalString} depth={depth}"
         sigs st { req with policyForbidFlag := true } acc idx
-  for depth in [1, 2, 5] do
-    let (st, req, sigs) := makeBaseValid idx depth .High
-    (acc, idx) := addVec s!"Rule 13 PolicyForbid High biometricRecent=false depth={depth}"
-      sigs st { req with biometricRecent := false } acc idx
-  for tier in [Tier.Low, Tier.Medium] do
-    let (st, req, sigs) := makeBaseValid idx 1 tier
-    (acc, idx) := addVec s!"Rule 13 biometricRecent=false permitted on {tier.toCanonicalString}"
-      sigs st { req with biometricRecent := false } acc idx
-  do
-    let (st, req, sigs) := makeBaseValid idx 2 .High
-    (acc, idx) := addVec "Rule 13 PolicyForbid both policyForbidFlag=true and biometricRecent=false"
-      sigs st { req with policyForbidFlag := true, biometricRecent := false } acc idx
 
-  -- 17. Canonical Precedence Pairs (15 cases: verifies strict 1 -> 13 ordering)
+  -- 18. Canonical Precedence Pairs (19 cases: verifies strict 1 -> 14 ordering)
   do
     let (st, req, sigs) := makeBaseValid idx 2 .High 1000
     -- 1 beats 13
@@ -650,6 +756,20 @@ def buildBoundaryVectors : List GoldenVector := Id.run do
     let (wFarStale, wsFS) := buildWitness 202 req.invoker 9001 500 800 91
     (acc, idx) := addVec "Precedence 12e>12f WitnessOutOfRange beats WitnessStale"
       (wsFS :: sigs) st { req with witnesses := [req.witnesses.getD 0 wFarStale, wFarStale] } acc idx
+    -- 12g beats 13a
+    (acc, idx) := addVec "Precedence 12g>13a InsufficientWitnessQuorum beats MissingUserPresence"
+      sigs st { req with witnesses := req.witnesses.take 1, presence := none } acc idx
+    -- 13a beats 14
+    (acc, idx) := addVec "Precedence 13a>14 MissingUserPresence beats PolicyForbid"
+      sigs st { req with presence := none, policyForbidFlag := true } acc idx
+    -- 13b beats 13c
+    let (attInvStale, sigInvStale) := buildPresence 301 req.invoker (req.intentChallengeHash + 99) 800 false 92
+    (acc, idx) := addVec "Precedence 13b>13c InvalidUserPresence beats StaleUserPresence"
+      (sigInvStale :: sigs) st { req with presence := some attInvStale } acc idx
+    -- 13c beats 14
+    let (attStale, sigStale) := buildPresence 301 req.invoker req.intentChallengeHash 800 true 93
+    (acc, idx) := addVec "Precedence 13c>14 StaleUserPresence beats PolicyForbid"
+      (sigStale :: sigs) st { req with presence := some attStale, policyForbidFlag := true } acc idx
 
   return acc.reverse
 
@@ -768,7 +888,24 @@ def buildFuzzVectors (count : Nat) (seed : UInt64) (startReqId : Nat) : List Gol
         sigs := wSigEntry :: sigs
     witnesses := witnesses.reverse
 
-    let (bioOk, r20) := rng.nextBool 5 6; rng := r20
+    let challenge : Hash := 80000 + reqId
+    let (presMode, r20) := rng.nextNat 12; rng := r20
+    let mut presence : Option UserPresenceAttestation := none
+    if presMode != 0 then
+      let (pAuthOff, r20a) := rng.nextNat 10; rng := r20a
+      let pAuth : Did := if pAuthOff == 9 then 399 else if pAuthOff < 5 then 301 else 302
+      let (pAgeOff, r20b) := rng.nextNat 75; rng := r20b
+      let pTs : Timestamp := if pAgeOff == 74 then 1005 else 1000 - pAgeOff
+      let (pUv, r20c) := rng.nextBool 9 10; rng := r20c
+      let (pBadChal, r20d) := rng.nextBool 1 12; rng := r20d
+      let pChal : Hash := if pBadChal then challenge + 1 else challenge
+      let (pSigned, pSigEntry) := buildPresence pAuth invoker pChal pTs pUv (200 + i)
+      let (pBadSig, r20e) := rng.nextBool 1 16; rng := r20e
+      if pBadSig then
+        presence := some { pSigned with sig := { pSigned.sig with payloadHash := pSigned.sig.payloadHash + 5 } }
+      else
+        presence := some pSigned
+        sigs := pSigEntry :: sigs
     let (forbidFlag, r21) := rng.nextBool 1 10; rng := r21
 
     let st : NodeState := {
@@ -776,12 +913,14 @@ def buildFuzzVectors (count : Nat) (seed : UInt64) (startReqId : Nat) : List Gol
       revokedCids := revCids
       revokedDids := revDids
       trustedWitnesses := [201, 202, 203, 204]
+      trustedAuthenticators := [301, 302]
       knownEpochs := [ep]
       equivocators := eqDids
       quorumK := if quorumK == 0 then 0 else quorumK
       maxChainDepth := maxDepth
       radiusCm := 300
       maxWitnessAgeSec := 60
+      maxPresenceAgeSec := 60
     }
     let req : IntentRequest := {
       requestId := reqId
@@ -792,7 +931,8 @@ def buildFuzzVectors (count : Nat) (seed : UInt64) (startReqId : Nat) : List Gol
       chain := chain
       witnesses := witnesses
       causalAnchor := anchor
-      biometricRecent := bioOk
+      intentChallengeHash := challenge
+      presence := presence
       policyForbidFlag := forbidFlag
     }
     let vec := mkVector
@@ -864,17 +1004,31 @@ def jEpoch (e : EpochHeader) : String :=
   ",\"rootHash\":" ++ jNat e.rootHash ++
   ",\"sig\":" ++ jSig e.sig ++ "}"
 
+def jUserPresence (a : UserPresenceAttestation) : String :=
+  "{\"authenticator\":" ++ jNat a.authenticator ++
+  ",\"subject\":" ++ jNat a.subject ++
+  ",\"challengeHash\":" ++ jNat a.challengeHash ++
+  ",\"attestedAt\":" ++ jNat a.attestedAt ++
+  ",\"userVerified\":" ++ jBool a.userVerified ++
+  ",\"sig\":" ++ jSig a.sig ++ "}"
+
+def jOptUserPresence : Option UserPresenceAttestation → String
+  | none => "null"
+  | some a => jUserPresence a
+
 def jNodeState (st : NodeState) : String :=
   "{\"localClock\":" ++ jNat st.localClock ++
   ",\"revokedCids\":" ++ jArr (st.revokedCids.map jNat) ++
   ",\"revokedDids\":" ++ jArr (st.revokedDids.map jNat) ++
   ",\"trustedWitnesses\":" ++ jArr (st.trustedWitnesses.map jNat) ++
+  ",\"trustedAuthenticators\":" ++ jArr (st.trustedAuthenticators.map jNat) ++
   ",\"knownEpochs\":" ++ jArr (st.knownEpochs.map jEpoch) ++
   ",\"equivocators\":" ++ jArr (st.equivocators.map jNat) ++
   ",\"quorumK\":" ++ jNat st.quorumK ++
   ",\"maxChainDepth\":" ++ jNat st.maxChainDepth ++
   ",\"radiusCm\":" ++ jNat st.radiusCm ++
-  ",\"maxWitnessAgeSec\":" ++ jNat st.maxWitnessAgeSec ++ "}"
+  ",\"maxWitnessAgeSec\":" ++ jNat st.maxWitnessAgeSec ++
+  ",\"maxPresenceAgeSec\":" ++ jNat st.maxPresenceAgeSec ++ "}"
 
 def jIntentRequest (req : IntentRequest) : String :=
   "{\"requestId\":" ++ jNat req.requestId ++
@@ -885,7 +1039,8 @@ def jIntentRequest (req : IntentRequest) : String :=
   ",\"chain\":" ++ jArr (req.chain.map jDelegation) ++
   ",\"witnesses\":" ++ jArr (req.witnesses.map jWitness) ++
   ",\"causalAnchor\":" ++ jOptNat req.causalAnchor ++
-  ",\"biometricRecent\":" ++ jBool req.biometricRecent ++
+  ",\"intentChallengeHash\":" ++ jNat req.intentChallengeHash ++
+  ",\"presence\":" ++ jOptUserPresence req.presence ++
   ",\"policyForbidFlag\":" ++ jBool req.policyForbidFlag ++ "}"
 
 def decisionKindString : Decision → String
@@ -919,7 +1074,7 @@ def jGoldenVector (v : GoldenVector) : String :=
 def renderSuiteJson (seed : Nat) (vectors : List GoldenVector) : String :=
   let header :=
     "{\n" ++
-    "  \"schemaVersion\": \"1.0.0\",\n" ++
+    "  \"schemaVersion\": \"2.0.0\",\n" ++
     "  \"leanToolchain\": \"leanprover/lean4:v4.36.0\",\n" ++
     "  \"seed\": " ++ jNat seed ++ ",\n" ++
     "  \"vectorCount\": " ++ jNat vectors.length ++ ",\n" ++
@@ -934,7 +1089,7 @@ def main (args : List String) : IO Unit := do
   let outPath := args.head?.getD "../vectors/lean_golden_vectors.json"
   let seed : UInt64 := 20261214
   let boundary := buildBoundaryVectors
-  let fuzz := buildFuzzVectors 255 seed (boundary.length + 1)
+  let fuzz := buildFuzzVectors 270 seed (boundary.length + 1)
   let all := boundary ++ fuzz
   let json := renderSuiteJson seed.toNat all
   IO.FS.writeFile outPath json

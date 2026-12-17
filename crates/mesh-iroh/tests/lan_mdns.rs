@@ -148,6 +148,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         chain: vec![d1, d2],
         witnesses,
         history_merkle_root: Some(epoch_cid),
+        presence: None,
     };
     let warm_artifacts = build_warm_cache_artifacts(&bundle, &registry).expect("warm artifacts");
     let compact = CompactCborBundle::from_capability_bundle(
@@ -161,12 +162,14 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         revoked_cids: vec![],
         revoked_dids: vec![],
         trusted_witnesses: vec![WITNESS_1_DID, WITNESS_2_DID],
+        trusted_authenticators: vec![],
         known_epochs: vec![genesis_epoch],
         equivocators: vec![],
         quorum_k: 2,
         max_chain_depth: 10,
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 60,
     };
 
     let mode = TransportMode::LanMdns {

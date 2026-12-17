@@ -1,18 +1,35 @@
-//! Exhaustive Cedar 4.15 decision-table equivalence verification (`tests/truth_table.rs`).
+//! Exhaustive Cedar 4.15 boundary & decision-table equivalence verification (`tests/truth_table.rs`).
 //!
-//! Iterates the full Cartesian product (3,072 combinations) of abstract policy attributes:
-//!   tier × chain_valid × revoked × has_equivocator × causal_anchored ×
-//!   (quorum_k, witness_count) × witness_in_range × witness_fresh ×
-//!   biometric_recent × policy_forbid_flag
-//! and asserts 100% decision & canonical `DenyReason` parity between `policies/daemon.cedar`
-//! and `sim-core`'s `PolicyKernel` mirror.
+//! Verifies 100% decision & canonical `DenyReason` parity between `policies/daemon.cedar`
+//! (with raw numeric inequalities + user-presence freshness) and `sim-core`'s `PolicyKernel` mirror:
+//! 1. Exhaustive Cartesian truth table across tier, chain validity/depth/window, revocations,
+//!    equivocators, causal anchor, witness quorum/distance/freshness, user-presence states,
+//!    and policy forbid flag.
+//! 2. Exact boundary numeric combinations (depth == maxDepth vs +1, now == notBefore/expiry vs +/-1,
+//!    distance == radius vs +1, age == maxAge vs +1 & future skew, localClock - attestedAt == maxAge vs +1).
+//! 3. All 19 canonical `DenyReason`s + all 570 Lean 4 golden vectors (`vectors/lean_golden_vectors.json`).
+
+use std::collections::BTreeSet;
+use std::path::Path;
 
 use sim_core::{
-    DecisionKind, Delegation, DenyReason, EpochHeader, IntentRequest, ListOracle, NodeState,
-    ScopeEntry, Sig, Tier, WitnessReceipt, delegation_payload_hash, epoch_payload_hash,
-    evaluate_intent, witness_payload_hash,
+    DecisionKind, Delegation, DenyReason, EpochHeader, GoldenVectorSuite, IntentRequest,
+    ListOracle, NodeState, ScopeEntry, Sig, Tier, UserPresenceAttestation, WitnessReceipt,
+    delegation_payload_hash, epoch_payload_hash, evaluate_intent, presence_payload_hash,
+    witness_payload_hash,
 };
 use sim_policy::{PolicyEngine, PolicySummary, summarize_intent};
+
+#[derive(Debug, Clone, Copy)]
+enum PresenceMode {
+    Valid,
+    Missing,
+    InvalidChallenge,
+    InvalidUv,
+    UntrustedAuth,
+    Stale,
+    FutureSkew,
+}
 
 fn sign_del(oracle: &mut ListOracle, mut d: Delegation) -> Delegation {
     let h = delegation_payload_hash(&d);
@@ -47,6 +64,17 @@ fn sign_ep(oracle: &mut ListOracle, mut e: EpochHeader) -> EpochHeader {
     e
 }
 
+fn sign_pres(oracle: &mut ListOracle, mut a: UserPresenceAttestation) -> UserPresenceAttestation {
+    let h = presence_payload_hash(&a);
+    a.sig = Sig {
+        signer: a.authenticator,
+        payload_hash: h,
+        tag: 4,
+    };
+    oracle.insert(a.authenticator, h);
+    a
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_concrete_case(
     request_id: u64,
@@ -59,11 +87,12 @@ fn build_concrete_case(
     witness_count: usize,
     witness_in_range: bool,
     witness_fresh: bool,
-    biometric_recent: bool,
+    presence_mode: PresenceMode,
     policy_forbid_flag: bool,
 ) -> (ListOracle, NodeState, IntentRequest) {
     let mut oracle = ListOracle::default();
     let anchor_hash = 5000u64;
+    let challenge_hash = 7777u64;
     let known_epoch = sign_ep(
         &mut oracle,
         EpochHeader {
@@ -87,12 +116,14 @@ fn build_concrete_case(
         revoked_cids: vec![],
         revoked_dids: if revoked { vec![2] } else { vec![] },
         trusted_witnesses,
+        trusted_authenticators: vec![301, 302],
         known_epochs: vec![known_epoch],
         equivocators: if has_equivocator { vec![1] } else { vec![] },
         quorum_k,
         max_chain_depth: 5,
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 30,
     };
 
     let chain = if chain_valid {
@@ -138,7 +169,6 @@ fn build_concrete_case(
         );
         vec![d1, d2]
     } else {
-        // Malformed empty chain cleanly exercises `!chainValid`
         vec![]
     };
 
@@ -169,6 +199,100 @@ fn build_concrete_case(
         witnesses.push(w);
     }
 
+    let presence = match presence_mode {
+        PresenceMode::Missing => None,
+        PresenceMode::Valid => Some(sign_pres(
+            &mut oracle,
+            UserPresenceAttestation {
+                authenticator: 301,
+                subject: 3,
+                challenge_hash,
+                attested_at: 90,
+                user_verified: true,
+                sig: Sig {
+                    signer: 301,
+                    payload_hash: 0,
+                    tag: 0,
+                },
+            },
+        )),
+        PresenceMode::InvalidChallenge => Some(sign_pres(
+            &mut oracle,
+            UserPresenceAttestation {
+                authenticator: 301,
+                subject: 3,
+                challenge_hash: challenge_hash + 1,
+                attested_at: 90,
+                user_verified: true,
+                sig: Sig {
+                    signer: 301,
+                    payload_hash: 0,
+                    tag: 0,
+                },
+            },
+        )),
+        PresenceMode::InvalidUv => Some(sign_pres(
+            &mut oracle,
+            UserPresenceAttestation {
+                authenticator: 301,
+                subject: 3,
+                challenge_hash,
+                attested_at: 90,
+                user_verified: false,
+                sig: Sig {
+                    signer: 301,
+                    payload_hash: 0,
+                    tag: 0,
+                },
+            },
+        )),
+        PresenceMode::UntrustedAuth => Some(sign_pres(
+            &mut oracle,
+            UserPresenceAttestation {
+                authenticator: 399,
+                subject: 3,
+                challenge_hash,
+                attested_at: 90,
+                user_verified: true,
+                sig: Sig {
+                    signer: 399,
+                    payload_hash: 0,
+                    tag: 0,
+                },
+            },
+        )),
+        PresenceMode::Stale => Some(sign_pres(
+            &mut oracle,
+            UserPresenceAttestation {
+                authenticator: 301,
+                subject: 3,
+                challenge_hash,
+                attested_at: 69,
+                user_verified: true,
+                sig: Sig {
+                    signer: 301,
+                    payload_hash: 0,
+                    tag: 0,
+                },
+            },
+        )),
+        PresenceMode::FutureSkew => Some(sign_pres(
+            &mut oracle,
+            UserPresenceAttestation {
+                authenticator: 301,
+                subject: 3,
+                challenge_hash,
+                attested_at: 101,
+                user_verified: true,
+                sig: Sig {
+                    signer: 301,
+                    payload_hash: 0,
+                    tag: 0,
+                },
+            },
+        )),
+    };
+
     let req = IntentRequest {
         request_id,
         invoker: 3,
@@ -185,7 +309,8 @@ fn build_concrete_case(
         } else {
             None
         },
-        biometric_recent,
+        intent_challenge_hash: challenge_hash,
+        presence,
         policy_forbid_flag,
     };
 
@@ -200,6 +325,15 @@ fn exhaustive_cartesian_truth_table_cedar_matches_sim_core() {
     let tiers = [Tier::Low, Tier::Medium, Tier::High];
     let bools = [false, true];
     let quorum_pairs: [(u64, usize); 4] = [(0, 2), (2, 1), (2, 2), (2, 3)];
+    let presence_modes = [
+        PresenceMode::Valid,
+        PresenceMode::Missing,
+        PresenceMode::InvalidChallenge,
+        PresenceMode::InvalidUv,
+        PresenceMode::UntrustedAuth,
+        PresenceMode::Stale,
+        PresenceMode::FutureSkew,
+    ];
 
     let mut total_cases = 0usize;
     let mut permit_cases = 0usize;
@@ -213,7 +347,7 @@ fn exhaustive_cartesian_truth_table_cedar_matches_sim_core() {
                         for &(quorum_k, witness_count) in &quorum_pairs {
                             for witness_in_range in bools {
                                 for witness_fresh in bools {
-                                    for biometric_recent in bools {
+                                    for presence_mode in presence_modes {
                                         for policy_forbid_flag in bools {
                                             total_cases += 1;
                                             let (oracle, state, req) = build_concrete_case(
@@ -227,7 +361,7 @@ fn exhaustive_cartesian_truth_table_cedar_matches_sim_core() {
                                                 witness_count,
                                                 witness_in_range,
                                                 witness_fresh,
-                                                biometric_recent,
+                                                presence_mode,
                                                 policy_forbid_flag,
                                             );
 
@@ -250,11 +384,9 @@ fn exhaustive_cartesian_truth_table_cedar_matches_sim_core() {
                                                 (tier={tier:?}, chain_valid={chain_valid}, revoked={revoked}, \
                                                 eq={has_equivocator}, anchor={causal_anchored}, k={quorum_k}, \
                                                 w={witness_count}, range={witness_in_range}, fresh={witness_fresh}, \
-                                                bio={biometric_recent}, forbid={policy_forbid_flag})"
+                                                pres={presence_mode:?}, forbid={policy_forbid_flag})"
                                             );
 
-                                            // Also verify pure abstract Cedar evaluation (without kernel_deny_reason hint)
-                                            // produces identical Allow/Deny decisions and valid canonical DenyReason.
                                             let abstract_summary = PolicySummary {
                                                 kernel_deny_reason: None,
                                                 ..summary
@@ -291,13 +423,13 @@ fn exhaustive_cartesian_truth_table_cedar_matches_sim_core() {
         }
     }
 
-    assert_eq!(total_cases, 3 * 2 * 2 * 2 * 2 * 4 * 2 * 2 * 2 * 2);
+    assert_eq!(total_cases, 3 * 2 * 2 * 2 * 2 * 4 * 2 * 2 * 7 * 2);
     assert!(permit_cases > 0);
     assert!(deny_cases > 0);
 }
 
 #[test]
-fn all_16_deny_reasons_exact_cedar_parity() {
+fn numeric_boundary_combinations_cedar_matches_sim_core() {
     let engine = PolicyEngine::default_embedded().expect("engine");
     let (base_oracle, base_st, base_req) = build_concrete_case(
         1,
@@ -310,7 +442,158 @@ fn all_16_deny_reasons_exact_cedar_parity() {
         2,
         true,
         true,
+        PresenceMode::Valid,
+        false,
+    );
+
+    let check_parity = |oracle: &ListOracle, st: &NodeState, req: &IntentRequest, label: &str| {
+        let k = evaluate_intent(oracle, st, req);
+        let c = engine
+            .evaluate_intent(oracle, st, req, 1)
+            .expect("cedar eval");
+        assert!(
+            c.diagnostics.is_empty(),
+            "{label}: diagnostics={:?}",
+            c.diagnostics
+        );
+        assert_eq!(c.receipt, k, "{label}: Cedar vs sim-core mismatch");
+    };
+
+    // Chain depth boundaries: max_chain_depth in {0, 1, 2, 3} for depth-2 chain
+    for max_d in [0u64, 1, 2, 3] {
+        let mut st = base_st.clone();
+        st.max_chain_depth = max_d;
+        check_parity(&base_oracle, &st, &base_req, &format!("max_depth={max_d}"));
+    }
+
+    // Temporal validity window boundaries around [not_before=20, expiry=180]
+    for now in [19u64, 20, 100, 180, 181] {
+        let (mut o, mut st, mut r) = build_concrete_case(
+            now,
+            Tier::High,
+            true,
+            false,
+            false,
+            true,
+            2,
+            2,
+            true,
+            true,
+            PresenceMode::Valid,
+            false,
+        );
+        r.now = now;
+        st.local_clock = now;
+        for w in &mut r.witnesses {
+            w.timestamp = now;
+            *w = sign_wit(&mut o, *w);
+        }
+        if let Some(p) = r.presence.as_mut() {
+            p.attested_at = now;
+            *p = sign_pres(&mut o, *p);
+        }
+        check_parity(&o, &st, &r, &format!("window_now={now}"));
+    }
+
+    // Distance boundaries around radius_cm = 300: {0, 299, 300, 301}
+    for dist in [0u64, 299, 300, 301] {
+        let (mut o, st, mut r) = build_concrete_case(
+            dist,
+            Tier::High,
+            true,
+            false,
+            false,
+            true,
+            2,
+            2,
+            true,
+            true,
+            PresenceMode::Valid,
+            false,
+        );
+        r.witnesses[1].distance_cm = dist;
+        r.witnesses[1] = sign_wit(&mut o, r.witnesses[1]);
+        check_parity(&o, &st, &r, &format!("witness_dist={dist}"));
+    }
+
+    // Witness freshness boundaries around now=100, max_witness_age_sec=30: {69, 70, 100, 101}
+    for w_ts in [69u64, 70, 100, 101] {
+        let (mut o, st, mut r) = build_concrete_case(
+            w_ts,
+            Tier::High,
+            true,
+            false,
+            false,
+            true,
+            2,
+            2,
+            true,
+            true,
+            PresenceMode::Valid,
+            false,
+        );
+        r.witnesses[1].timestamp = w_ts;
+        r.witnesses[1] = sign_wit(&mut o, r.witnesses[1]);
+        check_parity(&o, &st, &r, &format!("witness_ts={w_ts}"));
+    }
+
+    // User-presence freshness boundaries around local_clock=100, max_presence_age_sec=30: {69, 70, 100, 101}
+    // AND independent local_clock != req.now cases!
+    for (clock, att_ts, max_age) in [
+        (100u64, 69u64, 30u64),
+        (100, 70, 30),
+        (100, 100, 30),
+        (100, 101, 30),
+        (100, 100, 0),
+        (100, 99, 0),
+        (150, 120, 30),
+        (150, 119, 30),
+        (95, 96, 30),
+    ] {
+        let (mut o, mut st, mut r) = build_concrete_case(
+            clock + att_ts,
+            Tier::High,
+            true,
+            false,
+            false,
+            true,
+            2,
+            2,
+            true,
+            true,
+            PresenceMode::Valid,
+            false,
+        );
+        st.local_clock = clock;
+        st.max_presence_age_sec = max_age;
+        if let Some(p) = r.presence.as_mut() {
+            p.attested_at = att_ts;
+            *p = sign_pres(&mut o, *p);
+        }
+        check_parity(
+            &o,
+            &st,
+            &r,
+            &format!("presence_clock={clock}_att={att_ts}_max={max_age}"),
+        );
+    }
+}
+
+#[test]
+fn all_19_deny_reasons_exact_cedar_parity() {
+    let engine = PolicyEngine::default_embedded().expect("engine");
+    let (base_oracle, base_st, base_req) = build_concrete_case(
+        1,
+        Tier::High,
         true,
+        false,
+        false,
+        true,
+        2,
+        2,
+        true,
+        true,
+        PresenceMode::Valid,
         false,
     );
 
@@ -348,7 +631,7 @@ fn all_16_deny_reasons_exact_cedar_parity() {
         2,
         true,
         true,
-        true,
+        PresenceMode::Valid,
         false,
     );
     r.chain[1].cid = r.chain[0].cid;
@@ -424,7 +707,7 @@ fn all_16_deny_reasons_exact_cedar_parity() {
         3,
         true,
         true,
-        true,
+        PresenceMode::Valid,
         false,
     );
     r.witnesses[2].sig.payload_hash ^= 1;
@@ -486,8 +769,91 @@ fn all_16_deny_reasons_exact_cedar_parity() {
         DenyReason::InsufficientWitnessQuorum,
     );
 
-    // 13. PolicyForbid
+    // 13a. MissingUserPresence
+    let mut r = base_req.clone();
+    r.presence = None;
+    check_reason(&base_oracle, &base_st, &r, DenyReason::MissingUserPresence);
+
+    // 13b. InvalidUserPresence
+    let mut st = base_st.clone();
+    st.revoked_dids.push(301);
+    check_reason(
+        &base_oracle,
+        &st,
+        &base_req,
+        DenyReason::InvalidUserPresence,
+    );
+
+    // 13c. StaleUserPresence
+    let (o_stale, st_stale, r_stale) = build_concrete_case(
+        13,
+        Tier::High,
+        true,
+        false,
+        false,
+        true,
+        2,
+        2,
+        true,
+        true,
+        PresenceMode::Stale,
+        false,
+    );
+    check_reason(&o_stale, &st_stale, &r_stale, DenyReason::StaleUserPresence);
+
+    // 14. PolicyForbid
     let mut r = base_req;
-    r.biometric_recent = false;
+    r.policy_forbid_flag = true;
     check_reason(&base_oracle, &base_st, &r, DenyReason::PolicyForbid);
+}
+
+#[test]
+fn lean_golden_vectors_570_exact_sim_core_and_cedar_parity() {
+    let engine = PolicyEngine::default_embedded().expect("engine");
+    let vec_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/lean_golden_vectors.json");
+    let suite = GoldenVectorSuite::from_file(&vec_path).expect("load lean_golden_vectors.json");
+    assert!(
+        suite.vector_count >= 560,
+        "expected >= 560 Lean golden vectors, got {}",
+        suite.vector_count
+    );
+
+    let mut seen_reasons = BTreeSet::new();
+    let mut permits = 0usize;
+    for v in &suite.vectors {
+        let oracle = ListOracle::new(v.valid_signatures.clone());
+        let core_receipt = evaluate_intent(&oracle, &v.state, &v.request);
+        assert_eq!(
+            core_receipt, v.expected_receipt,
+            "sim-core receipt mismatch on vector {}",
+            v.id
+        );
+        let cedar_out = engine
+            .evaluate_intent(&oracle, &v.state, &v.request, 1)
+            .unwrap_or_else(|e| panic!("Cedar eval failed on vector {}: {e}", v.id));
+        assert!(
+            cedar_out.diagnostics.is_empty(),
+            "Cedar runtime diagnostics on vector {}: {:?}",
+            v.id,
+            cedar_out.diagnostics
+        );
+        assert_eq!(
+            cedar_out.receipt, v.expected_receipt,
+            "Cedar receipt mismatch on vector {}",
+            v.id
+        );
+        if v.expected_decision == DecisionKind::Permit {
+            permits += 1;
+        } else if let Some(r) = v.expected_deny_reason {
+            seen_reasons.insert(r.as_str());
+        }
+    }
+
+    assert!(permits > 0, "expected at least one Permit vector");
+    assert_eq!(
+        seen_reasons.len(),
+        DenyReason::ALL.len(),
+        "expected all 19 DenyReason variants covered in lean_golden_vectors.json, got {seen_reasons:?}"
+    );
 }

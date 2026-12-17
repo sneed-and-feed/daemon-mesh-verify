@@ -45,7 +45,7 @@ inductive Tier where
   | High
   deriving Repr, DecidableEq
 
-/-- Canonical 16-variant DenyReason enum shared 1:1 with Rust `sim-core`,
+/-- Canonical 19-variant DenyReason enum shared 1:1 with Rust `sim-core`,
 `vectors/vector_schema.json`, and Cedar `PolicyReceipt`. -/
 inductive DenyReason where
   | InvalidSignature
@@ -63,6 +63,9 @@ inductive DenyReason where
   | WitnessOutOfRange
   | WitnessStale
   | MissingCausalAnchor
+  | MissingUserPresence
+  | InvalidUserPresence
+  | StaleUserPresence
   | PolicyForbid
   deriving Repr, DecidableEq
 
@@ -122,6 +125,16 @@ structure FaultEvidence where
   rootHash2 : Hash
   deriving Repr, DecidableEq
 
+/-- Signed hardware/passkey user-presence attestation bound to an intent challenge. -/
+structure UserPresenceAttestation where
+  authenticator : Did
+  subject : Did
+  challengeHash : Hash
+  attestedAt : Timestamp
+  userVerified : Bool
+  sig : Sig
+  deriving Repr, DecidableEq
+
 /-- Incoming authorization intent request evaluated by `PolicyKernel.admit`. -/
 structure IntentRequest where
   requestId : Nat
@@ -132,7 +145,8 @@ structure IntentRequest where
   chain : List Delegation
   witnesses : List WitnessReceipt
   causalAnchor : Option Hash
-  biometricRecent : Bool
+  intentChallengeHash : Hash
+  presence : Option UserPresenceAttestation
   policyForbidFlag : Bool
   deriving Repr, DecidableEq
 
@@ -142,12 +156,14 @@ structure NodeState where
   revokedCids : List Hash
   revokedDids : List Did
   trustedWitnesses : List Did
+  trustedAuthenticators : List Did
   knownEpochs : List EpochHeader
   equivocators : List Did
   quorumK : Nat
   maxChainDepth : Nat
   radiusCm : DistanceCm
   maxWitnessAgeSec : Timestamp
+  maxPresenceAgeSec : Nat
   deriving Repr, DecidableEq
 
 /-- Structured deterministic audit receipt emitted alongside every authorization decision. -/
@@ -183,6 +199,9 @@ def DenyReason.toCanonicalString : DenyReason → String
   | .WitnessOutOfRange => "WitnessOutOfRange"
   | .WitnessStale => "WitnessStale"
   | .MissingCausalAnchor => "MissingCausalAnchor"
+  | .MissingUserPresence => "MissingUserPresence"
+  | .InvalidUserPresence => "InvalidUserPresence"
+  | .StaleUserPresence => "StaleUserPresence"
   | .PolicyForbid => "PolicyForbid"
 
 end DaemonSpec

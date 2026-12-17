@@ -8,14 +8,16 @@ import DaemonSpec.CoPresenceDAG
 
 Frozen Phase 0 decision contract mirrored 1:1 by Rust `sim-core` and `policies/daemon.cedar`.
 
-Canonical `DenyReason` precedence order (1 -> 13):
+Canonical `DenyReason` precedence order (1 -> 14):
 1. `EmptyOrMalformedChain`  2. `CyclicChain`  3. `ChainDepthExceeded`  4. `InvalidSignature` (chain)
 5. `RevokedCid`  6. `RevokedIssuer`  7. `EquivocatingActor` (chain)  8. `NotYetValid`
 9. `ExpiredDelegation`  10. `ScopeEscalation`  11. `MissingCausalAnchor` (`Medium`/`High`)
 12. Witness quorum (`High`): 12a `InsufficientWitnessQuorum` (`quorumK == 0`), 12b `InvalidSignature`,
     12c `RevokedWitness`, 12d `EquivocatingActor`, 12e `WitnessOutOfRange`, 12f `WitnessStale`,
     12g `InsufficientWitnessQuorum` (`qualified.length < quorumK`).
-13. `PolicyForbid` (`policyForbidFlag` or `High && !biometricRecent`).
+13. User presence attestation (`High`): 13a `MissingUserPresence`, 13b `InvalidUserPresence`,
+    13c `StaleUserPresence`.
+14. `PolicyForbid` (`policyForbidFlag`).
 -/
 
 namespace DaemonSpec
@@ -39,6 +41,37 @@ def validateWitnesses
     some .InsufficientWitnessQuorum
   else none
 
+/-- Verify the cryptographic signature on a `UserPresenceAttestation`. -/
+def presenceSigValid (oracle : VerifyOracle) (a : UserPresenceAttestation) : Bool :=
+  (a.sig.signer == a.authenticator) && verifySig oracle a.sig (presencePayloadHash a)
+
+/-- Returns `true` iff `a.authenticator` is enrolled and neither revoked nor equivocating. -/
+def presenceKeyEnrolled (st : NodeState) (a : UserPresenceAttestation) : Bool :=
+  st.trustedAuthenticators.contains a.authenticator &&
+  !st.revokedDids.contains a.authenticator &&
+  !st.equivocators.contains a.authenticator
+
+/-- Returns `true` iff `a.attestedAt <= st.localClock` and `st.localClock - a.attestedAt <= st.maxPresenceAgeSec`. -/
+def presenceFresh (st : NodeState) (a : UserPresenceAttestation) : Bool :=
+  a.attestedAt <= st.localClock && (st.localClock - a.attestedAt <= st.maxPresenceAgeSec)
+
+/-- Validate user-presence attestation for `Tier.High` requests following canonical precedence 13a–13c. -/
+def validatePresence
+    (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : Option DenyReason :=
+  match req.presence with
+  | none => some .MissingUserPresence
+  | some a =>
+      if !presenceSigValid oracle a ||
+         !presenceKeyEnrolled st a ||
+         a.subject != req.invoker ||
+         a.challengeHash != req.intentChallengeHash ||
+         !a.userVerified then
+        some .InvalidUserPresence
+      else if !presenceFresh st a then
+        some .StaleUserPresence
+      else
+        none
+
 /-- Pure total authorization kernel returning `Decision.Permit` or `Decision.Deny reason`. -/
 def admit (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : Decision :=
   match validateChain oracle st req.chain req.invoker req.requiredScope req.now with
@@ -59,8 +92,11 @@ def admit (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : Decis
                 match validateWitnesses oracle st req anchorHash with
                 | some reason => .Deny reason
                 | none =>
-                    if req.policyForbidFlag || !req.biometricRecent then .Deny .PolicyForbid
-                    else .Permit
+                    match validatePresence oracle st req with
+                    | some reason => .Deny reason
+                    | none =>
+                        if req.policyForbidFlag then .Deny .PolicyForbid
+                        else .Permit
 
 /-- Evaluate `req` and produce a structured `PolicyReceipt`. -/
 def evaluateIntent (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest) : PolicyReceipt :=
@@ -99,6 +135,56 @@ theorem validateWitnesses_none_elim
   let ⟨hLen, _⟩ := ite_some_eq_none h
   refine ⟨Nat.pos_of_ne_zero fun h0 => hK (by rw [h0]; rfl), Nat.le_of_not_lt hLen⟩
 
+private theorem eq_of_bne_eq_false {a b : Nat} (h : (a != b) = false) : a = b := by
+  cases hb : (a == b) with
+  | true => exact eq_of_beq hb
+  | false => simp only [bne, hb, Bool.not_false] at h; cases h
+
+theorem validatePresence_none_elim
+    {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest}
+    (h : validatePresence oracle st req = none) :
+    ∃ a : UserPresenceAttestation,
+      req.presence = some a ∧
+      a.authenticator ∈ st.trustedAuthenticators ∧
+      a.authenticator ∉ st.revokedDids ∧
+      a.authenticator ∉ st.equivocators ∧
+      a.subject = req.invoker ∧
+      a.challengeHash = req.intentChallengeHash ∧
+      a.userVerified = true ∧
+      presenceSigValid oracle a = true ∧
+      presenceFresh st a = true := by
+  unfold validatePresence at h
+  cases hPres : req.presence with
+  | none => simp only [hPres] at h; cases h
+  | some a =>
+      simp only [hPres] at h
+      let ⟨hInv, h⟩ := ite_some_eq_none h
+      let ⟨hStale, _⟩ := ite_some_eq_none h
+      have hInvF :
+          (!presenceSigValid oracle a ||
+           !presenceKeyEnrolled st a ||
+           a.subject != req.invoker ||
+           a.challengeHash != req.intentChallengeHash ||
+           !a.userVerified) = false := by
+        cases hb : (!presenceSigValid oracle a || !presenceKeyEnrolled st a ||
+            a.subject != req.invoker || a.challengeHash != req.intentChallengeHash ||
+            !a.userVerified) with
+        | false => rfl
+        | true => exact absurd hb hInv
+      have hFreshT : presenceFresh st a = true := by
+        cases hb : presenceFresh st a with
+        | true => rfl
+        | false => exact absurd (by simp only [hb, Bool.not_false]) hStale
+      simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hInvF
+      obtain ⟨⟨⟨⟨hSig, hEnr⟩, hSubj⟩, hChal⟩, hUv⟩ := hInvF
+      unfold presenceKeyEnrolled at hEnr
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at hEnr
+      obtain ⟨⟨hTrust, hNotRev⟩, hNotEq⟩ := hEnr
+      refine ⟨a, rfl, contains_eq_true_iff.mp hTrust, ?_, ?_,
+        eq_of_bne_eq_false hSubj, eq_of_bne_eq_false hChal, hUv, hSig, hFreshT⟩
+      · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotRev; cases hNotRev
+      · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotEq; cases hNotEq
+
 theorem admit_high_permit_elim
     {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest}
     (hTier : req.tier = .High) (hPermit : admit oracle st req = .Permit) :
@@ -107,8 +193,8 @@ theorem admit_high_permit_elim
       req.causalAnchor = some anchorHash ∧
       hasKnownEpoch st anchorHash = true ∧
       validateWitnesses oracle st req anchorHash = none ∧
-      req.policyForbidFlag = false ∧
-      req.biometricRecent = true := by
+      validatePresence oracle st req = none ∧
+      req.policyForbidFlag = false := by
   unfold admit at hPermit
   cases hVal : validateChain oracle st req.chain req.invoker req.requiredScope req.now with
   | some _ => simp only [hVal] at hPermit; cases hPermit
@@ -126,12 +212,13 @@ theorem admit_high_permit_elim
               | some _ => simp only [hWit] at hPermit; cases hPermit
               | none =>
                   simp only [hWit] at hPermit
-                  cases hForbid : req.policyForbidFlag with
-                  | true => simp only [hForbid, Bool.true_or, ↓reduceIte] at hPermit; cases hPermit
-                  | false =>
-                      cases hBio : req.biometricRecent with
-                      | false => simp only [hForbid, hBio, Bool.not_false, Bool.false_or, ↓reduceIte] at hPermit; cases hPermit
-                      | true =>
+                  cases hPres : validatePresence oracle st req with
+                  | some _ => simp only [hPres] at hPermit; cases hPermit
+                  | none =>
+                      simp only [hPres] at hPermit
+                      cases hForbid : req.policyForbidFlag with
+                      | true => simp only [hForbid, ↓reduceIte] at hPermit; cases hPermit
+                      | false =>
                           exact ⟨(validChain_iff_validateChain_none ..).mpr hVal,
                             anchorHash, rfl, hKnown, hWit, rfl, rfl⟩
 

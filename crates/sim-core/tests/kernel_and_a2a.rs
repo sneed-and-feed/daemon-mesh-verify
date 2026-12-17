@@ -9,13 +9,15 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use sim_core::{
-    A2A_PROTOCOL_VERSION, A2aError, AgentCard, CapabilityBundle, Cid, DOMAIN_EPOCH, DaemonKeypair,
-    Decision, DecisionKind, Delegation, DelegationBody, DenyReason, Did, EpochHeader,
-    FaultEvidence, GoldenVectorSuite, Hash, IntentRequest, JsonRpcIntentFrame, KeyRegistry,
-    ListOracle, MethodCapability, NodeState, NumericBound, ParamSchema, PolicyReceipt, ScopeEntry,
-    Sig, SignedDelegation, SignedWitnessReceipt, Tier, WitnessReceipt, WitnessReceiptBody, admit,
-    blake3_cid, delegation_payload_hash, epoch_payload_hash, evaluate_intent, ingest_epoch,
-    valid_epoch_checkpoint, witness_payload_hash,
+    A2A_PROTOCOL_VERSION, A2aError, AgentCard, CapabilityBundle, Cid, CompactCborBundle,
+    DOMAIN_EPOCH, DOMAIN_USER_PRESENCE, DaemonKeypair, Decision, DecisionKind, Delegation,
+    DelegationBody, DenyReason, Did, EpochHeader, FaultEvidence, GoldenVectorSuite, Hash,
+    IntentRequest, JsonRpcIntentFrame, KeyRegistry, ListOracle, MethodCapability, NodeState,
+    NumericBound, ParamSchema, PolicyReceipt, ScopeEntry, Sig, SignedDelegation,
+    SignedUserPresenceAttestation, SignedWitnessReceipt, Tier, UserPresenceAttestation,
+    UserPresenceBody, WitnessReceipt, WitnessReceiptBody, admit, blake3_cid,
+    delegation_payload_hash, epoch_payload_hash, evaluate_intent, ingest_epoch,
+    presence_payload_hash, valid_epoch_checkpoint, witness_payload_hash,
 };
 
 fn sign_delegation_sym(oracle: &mut ListOracle, mut d: Delegation) -> Delegation {
@@ -51,6 +53,20 @@ fn sign_epoch_sym(oracle: &mut ListOracle, mut e: EpochHeader) -> EpochHeader {
     e
 }
 
+fn sign_presence_sym(
+    oracle: &mut ListOracle,
+    mut a: UserPresenceAttestation,
+) -> UserPresenceAttestation {
+    let h = presence_payload_hash(&a);
+    a.sig = Sig {
+        signer: a.authenticator,
+        payload_hash: h,
+        tag: 4,
+    };
+    oracle.insert(a.authenticator, h);
+    a
+}
+
 fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
     let mut oracle = ListOracle::default();
     let root_epoch = sign_epoch_sym(
@@ -75,12 +91,14 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         revoked_cids: vec![],
         revoked_dids: vec![],
         trusted_witnesses: vec![10, 11, 12],
+        trusted_authenticators: vec![301, 302],
         known_epochs: vec![root_epoch],
         equivocators: vec![],
         quorum_k: 2,
         max_chain_depth: 5,
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 30,
     };
 
     let d1 = sign_delegation_sym(
@@ -157,6 +175,22 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         },
     );
 
+    let presence = sign_presence_sym(
+        &mut oracle,
+        UserPresenceAttestation {
+            authenticator: 301,
+            subject: 3,
+            challenge_hash: 7777,
+            attested_at: 96,
+            user_verified: true,
+            sig: Sig {
+                signer: 301,
+                payload_hash: 0,
+                tag: 0,
+            },
+        },
+    );
+
     let req = IntentRequest {
         request_id: 7,
         invoker: 3,
@@ -169,7 +203,8 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         chain: vec![d1, d2],
         witnesses: vec![w1, w2],
         causal_anchor: Some(500),
-        biometric_recent: true,
+        intent_challenge_hash: 7777,
+        presence: Some(presence),
         policy_forbid_flag: false,
     };
 
@@ -177,7 +212,7 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
 }
 
 #[test]
-fn all_16_deny_reasons_and_canonical_precedence() {
+fn all_19_deny_reasons_and_canonical_precedence() {
     let (oracle, base_st, base_req) = valid_high_fixture();
     assert_eq!(admit(&oracle, &base_st, &base_req), Decision::Permit);
 
@@ -420,9 +455,70 @@ fn all_16_deny_reasons_and_canonical_precedence() {
         Decision::Deny(DenyReason::InsufficientWitnessQuorum)
     );
 
-    // 13. PolicyForbid via policy_forbid_flag or missing biometric_recent on High
+    // 13a. MissingUserPresence beats PolicyForbid on High
     let mut req = base_req.clone();
-    req.biometric_recent = false;
+    req.presence = None;
+    req.policy_forbid_flag = true;
+    assert_eq!(
+        admit(&oracle, &base_st, &req),
+        Decision::Deny(DenyReason::MissingUserPresence)
+    );
+
+    // 13b. InvalidUserPresence beats StaleUserPresence (wrong challenge, untrusted, uv=false, revoked)
+    let (mut o6, st6, mut req6) = valid_high_fixture();
+    req6.presence = Some(sign_presence_sym(
+        &mut o6,
+        UserPresenceAttestation {
+            authenticator: 301,
+            subject: 3,
+            challenge_hash: 9999, // mismatch
+            attested_at: 10,      // also stale
+            user_verified: true,
+            sig: Sig {
+                signer: 301,
+                payload_hash: 0,
+                tag: 0,
+            },
+        },
+    ));
+    assert_eq!(
+        admit(&o6, &st6, &req6),
+        Decision::Deny(DenyReason::InvalidUserPresence)
+    );
+
+    let mut st_rev_auth = base_st.clone();
+    st_rev_auth.revoked_dids.push(301);
+    assert_eq!(
+        admit(&oracle, &st_rev_auth, &base_req),
+        Decision::Deny(DenyReason::InvalidUserPresence)
+    );
+
+    // 13c. StaleUserPresence beats PolicyForbid on High
+    let (mut o7, st7, mut req7) = valid_high_fixture();
+    req7.presence = Some(sign_presence_sym(
+        &mut o7,
+        UserPresenceAttestation {
+            authenticator: 301,
+            subject: 3,
+            challenge_hash: 7777,
+            attested_at: 69, // age 31 > max 30
+            user_verified: true,
+            sig: Sig {
+                signer: 301,
+                payload_hash: 0,
+                tag: 0,
+            },
+        },
+    ));
+    req7.policy_forbid_flag = true;
+    assert_eq!(
+        admit(&o7, &st7, &req7),
+        Decision::Deny(DenyReason::StaleUserPresence)
+    );
+
+    // 14. PolicyForbid on High (with valid presence) and Low (ignoring missing presence)
+    let mut req = base_req.clone();
+    req.policy_forbid_flag = true;
     assert_eq!(
         admit(&oracle, &base_st, &req),
         Decision::Deny(DenyReason::PolicyForbid)
@@ -432,7 +528,7 @@ fn all_16_deny_reasons_and_canonical_precedence() {
     req_low.tier = Tier::Low;
     req_low.causal_anchor = None;
     req_low.witnesses.clear();
-    req_low.biometric_recent = false;
+    req_low.presence = None;
     assert_eq!(admit(&oracle, &base_st, &req_low), Decision::Permit);
     req_low.policy_forbid_flag = true;
     assert_eq!(
@@ -537,12 +633,14 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
     let kp_mid = DaemonKeypair::from_u64_seed(2, 42);
     let kp_w1 = DaemonKeypair::from_u64_seed(10, 42);
     let kp_w2 = DaemonKeypair::from_u64_seed(11, 42);
+    let kp_auth = DaemonKeypair::from_u64_seed(301, 42);
 
     let mut registry = KeyRegistry::new();
     registry.register_keypair(&kp_root);
     registry.register_keypair(&kp_mid);
     registry.register_keypair(&kp_w1);
     registry.register_keypair(&kp_w2);
+    registry.register_keypair(&kp_auth);
 
     let d1 = SignedDelegation::sign(
         &kp_root,
@@ -600,30 +698,82 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
     )
     .expect("sign w2");
 
+    let challenge_cid: Cid = blake3_cid(DOMAIN_USER_PRESENCE, b"intent-challenge-99");
+    let presence = SignedUserPresenceAttestation::sign(
+        &kp_auth,
+        UserPresenceBody {
+            authenticator: 301,
+            subject: 3,
+            challenge_cid,
+            attested_at: 98,
+            user_verified: true,
+        },
+    )
+    .expect("sign user presence");
+
+    let bundle_no_presence = CapabilityBundle {
+        chain: vec![d1.clone(), d2.clone()],
+        witnesses: vec![w1, w2],
+        history_merkle_root: Some(epoch_cid),
+        presence: None,
+    };
+    let compact_no_presence =
+        CompactCborBundle::from_bundle_with_registry(&bundle_no_presence, &registry)
+            .expect("compact without presence");
+    let compact_no_presence_bytes = compact_no_presence
+        .encode_compact_cbor()
+        .expect("encode compact without presence");
+    assert!(
+        compact_no_presence_bytes.len() <= 452,
+        "warm CompactCborBundle without presence exceeded 452 B: {} B",
+        compact_no_presence_bytes.len()
+    );
+
     let bundle = CapabilityBundle {
         chain: vec![d1, d2],
         witnesses: vec![w1, w2],
         history_merkle_root: Some(epoch_cid),
+        presence: Some(presence),
     };
 
     let cbor = bundle.encode_dag_cbor().expect("encode bundle");
-    // Wire-budget target: self-contained binary DAG-CBOR depth-2 invocation + 2 witness receipts < 1,200 bytes.
+    // Wire-budget target: self-contained binary DAG-CBOR depth-2 invocation + 2 witness receipts + presence < 1,500 bytes.
     assert!(
-        cbor.len() < 1200,
-        "depth-2 + 2-witness DAG-CBOR bundle exceeded 1200 bytes: {} bytes",
+        cbor.len() < 1500,
+        "depth-2 + 2-witness + presence DAG-CBOR bundle exceeded 1500 bytes: {} bytes",
+        cbor.len()
+    );
+
+    let compact_with_presence = CompactCborBundle::from_bundle_with_registry(&bundle, &registry)
+        .expect("compact with presence");
+    let compact_with_presence_bytes = compact_with_presence
+        .encode_compact_cbor()
+        .expect("encode compact with presence");
+    let decoded_compact = CompactCborBundle::decode_compact_cbor(&compact_with_presence_bytes)
+        .expect("decode compact with presence");
+    let expanded_compact = decoded_compact
+        .verify_with_registry(&registry)
+        .expect("verify compact with presence");
+    assert_eq!(expanded_compact, bundle);
+    println!(
+        "warm CompactCborBundle bytes: without_presence={} B, with_signed_presence={} B, full_dag_cbor_with_presence={} B",
+        compact_no_presence_bytes.len(),
+        compact_with_presence_bytes.len(),
         cbor.len()
     );
 
     let decoded = CapabilityBundle::decode_dag_cbor(&cbor).expect("decode bundle");
     decoded.verify_all(&registry).expect("crypto verify all");
 
-    let (sym_chain, sym_witnesses, oracle) = decoded.verify_to_symbolic(&registry);
+    let (sym_chain, sym_witnesses, sym_presence, oracle) =
+        decoded.verify_to_symbolic_with_presence(&registry);
     let anchor_hash: Hash = epoch_cid.to_hash53();
     let state = NodeState {
         local_clock: 100,
         revoked_cids: vec![],
         revoked_dids: vec![],
         trusted_witnesses: vec![10, 11],
+        trusted_authenticators: vec![301],
         known_epochs: vec![EpochHeader {
             author: 1,
             seq: 0,
@@ -642,6 +792,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
         max_chain_depth: 10,
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 30,
     };
 
     let req = IntentRequest {
@@ -656,7 +807,8 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
         chain: sym_chain,
         witnesses: sym_witnesses,
         causal_anchor: Some(anchor_hash),
-        biometric_recent: true,
+        intent_challenge_hash: challenge_cid.to_hash53(),
+        presence: sym_presence,
         policy_forbid_flag: false,
     };
 
@@ -769,7 +921,7 @@ fn golden_vector_suite_schema_deserialization_and_evaluation() {
     let (oracle, state, req) = valid_high_fixture();
     let expected_receipt = evaluate_intent(&oracle, &state, &req);
     let suite_json = serde_json::to_string_pretty(&json!({
-        "schemaVersion": "1.0.0",
+        "schemaVersion": "2.0.0",
         "leanToolchain": "leanprover/lean4:v4.36.0",
         "seed": 20261214u64,
         "vectorCount": 1,

@@ -16,11 +16,12 @@ use thiserror::Error;
 
 use crate::cbor::{WireError, cbor_bytes32, cbor_bytes64, from_dag_cbor, to_dag_cbor};
 use crate::dolev_yao::{
-    ListOracle, delegation_payload_hash, epoch_payload_hash, witness_payload_hash,
+    ListOracle, delegation_payload_hash, epoch_payload_hash, presence_payload_hash,
+    witness_payload_hash,
 };
 use crate::types::{
     Delegation, Did, DistanceCm, EpochHeader, Hash, OracleEntry, Scope, SeqNo, Sig, Timestamp,
-    WitnessReceipt,
+    UserPresenceAttestation, WitnessReceipt,
 };
 
 const HASH_MASK_53: u64 = 0x001F_FFFF_FFFF_FFFF;
@@ -32,6 +33,7 @@ pub const DOMAIN_EPOCH: &[u8] = b"daemon-mesh/v1/epoch";
 pub const DOMAIN_REVOCATION: &[u8] = b"daemon-mesh/v1/revocation";
 pub const DOMAIN_AGENT_CARD: &[u8] = b"daemon-mesh/v1/agent-card";
 pub const DOMAIN_WITNESS_SET: &[u8] = b"daemon-mesh/v1/witness-set";
+pub const DOMAIN_USER_PRESENCE: &[u8] = b"daemon-mesh/v1/user-presence";
 
 /// Errors returned by cryptographic operations, CID verification, or key decoding.
 #[derive(Debug, Error)]
@@ -714,14 +716,115 @@ impl SignedRevocation {
     }
 }
 
+/// Unsigned canonical body of a signed user-presence attestation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPresenceBody {
+    pub authenticator: Did,
+    pub subject: Did,
+    pub challenge_cid: Cid,
+    pub attested_at: Timestamp,
+    pub user_verified: bool,
+}
+
+/// Wire-format signed user-presence attestation carrying a BLAKE3 CID and 64-byte Ed25519 signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedUserPresenceAttestation {
+    pub cid: Cid,
+    pub body: UserPresenceBody,
+    #[serde(with = "cbor_bytes64")]
+    pub signature: [u8; 64],
+}
+
+impl SignedUserPresenceAttestation {
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and Ed25519 signature.
+    pub fn sign(keypair: &DaemonKeypair, body: UserPresenceBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
+        let signature = keypair.sign_bytes(DOMAIN_USER_PRESENCE, &cid, &body_cbor);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+        })
+    }
+
+    /// Verify BLAKE3 CID integrity and Ed25519 signature against `verifying_key`.
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        verify_ed25519(
+            verifying_key,
+            self.body.authenticator,
+            DOMAIN_USER_PRESENCE,
+            &self.cid,
+            &body_cbor,
+            &self.signature,
+        )
+    }
+
+    /// Verify using a `KeyRegistry`.
+    pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let vk = registry
+            .get(self.body.authenticator)
+            .ok_or(CryptoError::UnknownSigner(self.body.authenticator))?;
+        self.verify(vk)
+    }
+
+    /// Project into the symbolic `UserPresenceAttestation` consumed by `PolicyKernel::admit`.
+    #[must_use]
+    pub fn to_symbolic(&self) -> UserPresenceAttestation {
+        let mut sym = UserPresenceAttestation {
+            authenticator: self.body.authenticator,
+            subject: self.body.subject,
+            challenge_hash: self.body.challenge_cid.to_hash53(),
+            attested_at: self.body.attested_at,
+            user_verified: self.body.user_verified,
+            sig: Sig {
+                signer: self.body.authenticator,
+                payload_hash: 0,
+                tag: u64::from_le_bytes([
+                    self.signature[0],
+                    self.signature[1],
+                    self.signature[2],
+                    self.signature[3],
+                    self.signature[4],
+                    self.signature[5],
+                    self.signature[6],
+                    self.signature[7],
+                ]),
+            },
+        };
+        sym.sig.payload_hash = presence_payload_hash(&sym);
+        sym
+    }
+
+    pub fn encode_dag_cbor(&self) -> Result<Vec<u8>, WireError> {
+        to_dag_cbor(self)
+    }
+
+    pub fn decode_dag_cbor(bytes: &[u8]) -> Result<Self, WireError> {
+        from_dag_cbor(bytes)
+    }
+}
+
 /// Compact DAG-CBOR wire bundle carrying a delegation chain, proximity witnesses,
-/// and optional causal history anchor CID.
+/// optional causal history anchor CID, and optional signed user-presence attestation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityBundle {
     pub chain: Vec<SignedDelegation>,
     pub witnesses: Vec<SignedWitnessReceipt>,
     pub history_merkle_root: Option<Cid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<SignedUserPresenceAttestation>,
 }
 
 impl CapabilityBundle {
@@ -733,13 +836,16 @@ impl CapabilityBundle {
         from_dag_cbor(bytes)
     }
 
-    /// Cryptographically verify every delegation and witness signature and CID in the bundle.
+    /// Cryptographically verify every delegation, witness, and optional presence attestation in the bundle.
     pub fn verify_all(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         for d in &self.chain {
             d.verify_with_registry(registry)?;
         }
         for w in &self.witnesses {
             w.verify_with_registry(registry)?;
+        }
+        if let Some(p) = &self.presence {
+            p.verify_with_registry(registry)?;
         }
         Ok(())
     }
@@ -753,7 +859,25 @@ impl CapabilityBundle {
         &self,
         registry: &KeyRegistry,
     ) -> (Vec<Delegation>, Vec<WitnessReceipt>, ListOracle) {
-        let mut valid_sigs = Vec::with_capacity(self.chain.len() + self.witnesses.len());
+        let (chain, witnesses, _presence, oracle) = self.verify_to_symbolic_with_presence(registry);
+        (chain, witnesses, oracle)
+    }
+
+    /// Verify every artifact against `registry` and project into symbolic
+    /// `(chain, witnesses, presence, oracle)`.
+    #[must_use]
+    pub fn verify_to_symbolic_with_presence(
+        &self,
+        registry: &KeyRegistry,
+    ) -> (
+        Vec<Delegation>,
+        Vec<WitnessReceipt>,
+        Option<UserPresenceAttestation>,
+        ListOracle,
+    ) {
+        let mut valid_sigs = Vec::with_capacity(
+            self.chain.len() + self.witnesses.len() + usize::from(self.presence.is_some()),
+        );
         let mut sym_chain = Vec::with_capacity(self.chain.len());
         for d in &self.chain {
             let sym = d.to_symbolic();
@@ -778,7 +902,23 @@ impl CapabilityBundle {
             sym_witnesses.push(sym);
         }
 
-        (sym_chain, sym_witnesses, ListOracle::new(valid_sigs))
+        let sym_presence = self.presence.map(|p| {
+            let sym = p.to_symbolic();
+            if p.verify_with_registry(registry).is_ok() {
+                valid_sigs.push(OracleEntry {
+                    signer: sym.authenticator,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            sym
+        });
+
+        (
+            sym_chain,
+            sym_witnesses,
+            sym_presence,
+            ListOracle::new(valid_sigs),
+        )
     }
 }
 
@@ -824,10 +964,18 @@ pub struct CompactCborBundle {
     pub witness_set_cid: Option<Cid>,
     pub chain: Vec<CompactCborDelegation>,
     pub witnesses: Vec<CompactCborWitness>,
+    pub presence: Option<SignedUserPresenceAttestation>,
 }
 
 fn cbor_u64(v: u64) -> CborValue {
     CborValue::Integer(ciborium::value::Integer::from(v))
+}
+
+fn parse_cbor_bool(v: &CborValue, ctx: &str) -> Result<bool, WireError> {
+    match v {
+        CborValue::Bool(b) => Ok(*b),
+        _ => Err(WireError::Decode(format!("expected bool in {ctx}"))),
+    }
 }
 
 fn parse_cbor_u64(v: &CborValue, ctx: &str) -> Result<u64, WireError> {
@@ -916,6 +1064,7 @@ impl CompactCborBundle {
             witness_set_cid,
             chain,
             witnesses,
+            presence: bundle.presence,
         }
     }
 
@@ -943,8 +1092,8 @@ impl CompactCborBundle {
         ))
     }
 
-    fn to_cbor_value(&self) -> CborValue {
-        let mut top = Vec::with_capacity(5);
+    fn to_cbor_value(&self) -> Result<CborValue, WireError> {
+        let mut top = Vec::with_capacity(6);
         if let Some(root) = self.history_merkle_root {
             top.push((cbor_u64(0), CborValue::Bytes(root.0.to_vec())));
         }
@@ -1005,12 +1154,33 @@ impl CompactCborBundle {
             .collect();
         top.push((cbor_u64(4), CborValue::Array(wit_arr)));
 
-        CborValue::Map(top)
+        if let Some(p) = &self.presence {
+            let default_subject = self.chain.last().map(|d| d.audience);
+            let computed_cid = blake3_cid(DOMAIN_USER_PRESENCE, &to_dag_cbor(&p.body)?);
+            let mut pm = Vec::with_capacity(7);
+            pm.push((cbor_u64(0), cbor_u64(p.body.authenticator)));
+            pm.push((
+                cbor_u64(1),
+                CborValue::Bytes(p.body.challenge_cid.0.to_vec()),
+            ));
+            pm.push((cbor_u64(2), cbor_u64(p.body.attested_at)));
+            pm.push((cbor_u64(3), CborValue::Bool(p.body.user_verified)));
+            pm.push((cbor_u64(4), CborValue::Bytes(p.signature.to_vec())));
+            if Some(p.body.subject) != default_subject {
+                pm.push((cbor_u64(5), cbor_u64(p.body.subject)));
+            }
+            if p.cid != computed_cid {
+                pm.push((cbor_u64(6), CborValue::Bytes(p.cid.0.to_vec())));
+            }
+            top.push((cbor_u64(5), CborValue::Map(pm)));
+        }
+
+        Ok(CborValue::Map(top))
     }
 
     /// Encode this compact bundle into canonical RFC 8949 DAG-CBOR bytes with integer keys.
     pub fn encode_compact_cbor(&self) -> Result<Vec<u8>, WireError> {
-        to_dag_cbor(&self.to_cbor_value())
+        to_dag_cbor(&self.to_cbor_value()?)
     }
 
     /// Decode a `CompactCborBundle` from canonical integer-keyed RFC 8949 DAG-CBOR bytes.
@@ -1027,6 +1197,7 @@ impl CompactCborBundle {
         let mut witness_set_cid = None;
         let mut chain_val = None;
         let mut witnesses_val = None;
+        let mut presence_val = None;
         let mut seen_top = BTreeSet::new();
 
         for (k, v) in entries {
@@ -1042,6 +1213,7 @@ impl CompactCborBundle {
                 2 => witness_set_cid = Some(Cid(parse_cbor_bytes32(&v, "witness_set_cid")?)),
                 3 => chain_val = Some(v),
                 4 => witnesses_val = Some(v),
+                5 => presence_val = Some(v),
                 other => {
                     return Err(WireError::Decode(format!(
                         "unknown CompactCborBundle key {other}"
@@ -1198,12 +1370,81 @@ impl CompactCborBundle {
             });
         }
 
+        let presence = if let Some(pv) = presence_val {
+            let CborValue::Map(pm) = pv else {
+                return Err(WireError::Decode(
+                    "presence (key 5) must be a CBOR map".to_owned(),
+                ));
+            };
+            let mut authenticator = None;
+            let mut challenge_cid = None;
+            let mut attested_at = None;
+            let mut user_verified = None;
+            let mut signature = None;
+            let mut explicit_subject = None;
+            let mut explicit_cid = None;
+            let mut seen = BTreeSet::new();
+            for (k, v) in pm {
+                let key = parse_cbor_u64(&k, "CompactCborPresence key")?;
+                if !seen.insert(key) {
+                    return Err(WireError::DuplicateMapKey);
+                }
+                match key {
+                    0 => authenticator = Some(parse_cbor_u64(&v, "presence.authenticator")?),
+                    1 => {
+                        challenge_cid = Some(Cid(parse_cbor_bytes32(&v, "presence.challenge_cid")?))
+                    }
+                    2 => attested_at = Some(parse_cbor_u64(&v, "presence.attested_at")?),
+                    3 => user_verified = Some(parse_cbor_bool(&v, "presence.user_verified")?),
+                    4 => signature = Some(parse_cbor_bytes64(&v, "presence.signature")?),
+                    5 => explicit_subject = Some(parse_cbor_u64(&v, "presence.subject")?),
+                    6 => explicit_cid = Some(Cid(parse_cbor_bytes32(&v, "presence.cid")?)),
+                    other => {
+                        return Err(WireError::Decode(format!(
+                            "unknown CompactCborPresence key {other}"
+                        )));
+                    }
+                }
+            }
+            let default_subject = chain.last().map(|d| d.audience);
+            let subject = explicit_subject.or(default_subject).ok_or_else(|| {
+                WireError::Decode("presence missing subject with empty chain".to_owned())
+            })?;
+            let body = UserPresenceBody {
+                authenticator: authenticator.ok_or_else(|| {
+                    WireError::Decode("missing presence.authenticator".to_owned())
+                })?,
+                subject,
+                challenge_cid: challenge_cid.ok_or_else(|| {
+                    WireError::Decode("missing presence.challenge_cid".to_owned())
+                })?,
+                attested_at: attested_at
+                    .ok_or_else(|| WireError::Decode("missing presence.attested_at".to_owned()))?,
+                user_verified: user_verified.ok_or_else(|| {
+                    WireError::Decode("missing presence.user_verified".to_owned())
+                })?,
+            };
+            let cid = match explicit_cid {
+                Some(c) => c,
+                None => blake3_cid(DOMAIN_USER_PRESENCE, &to_dag_cbor(&body)?),
+            };
+            Some(SignedUserPresenceAttestation {
+                cid,
+                body,
+                signature: signature
+                    .ok_or_else(|| WireError::Decode("missing presence.signature".to_owned()))?,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             history_merkle_root,
             issuer_card_cid,
             witness_set_cid,
             chain,
             witnesses,
+            presence,
         })
     }
 
@@ -1266,6 +1507,7 @@ impl CompactCborBundle {
             chain,
             witnesses,
             history_merkle_root: self.history_merkle_root,
+            presence: self.presence,
         })
     }
 

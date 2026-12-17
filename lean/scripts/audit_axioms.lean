@@ -5,11 +5,11 @@ import DaemonSpec.Soundness
 # DaemonSpec Axiom & Theorem Signature Audit Script
 
 Verifies:
-1. All 8 required theorems in `DaemonSpec.Soundness` exist with their exact locked types
-   (prevents accidental signature weakening during Phase 2 proof golfing).
+1. All 9 required theorems in `DaemonSpec.Soundness` exist with their exact locked types
+   (prevents accidental signature weakening during proof golfing).
 2. Every theorem's transitive axiom footprint is strictly a subset of
-   `{propext, Classical.choice, Quot.sound}` (rejects `sorryAx`, `Lean.ofReduceBool`,
-   `Lean.trustCompiler`, or any custom axiom).
+   `{propext, Quot.sound}` (100% constructive: zero `Classical.choice`, zero `sorryAx`,
+   zero `Lean.ofReduceBool`, zero `Lean.trustCompiler`, and zero custom axioms).
 -/
 
 open DaemonSpec
@@ -137,13 +137,42 @@ example :
         admit oracle st req = Decision.Deny .InvalidSignature) :=
   @DaemonSpec.decision_soundness_and_fail_closed
 
+example :
+    ∀ (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest),
+      req.tier = Tier.High →
+      (admit oracle st req = Decision.Permit →
+        ∃ a : UserPresenceAttestation,
+          req.presence = some a ∧
+          a.authenticator ∈ st.trustedAuthenticators ∧
+          a.authenticator ∉ st.revokedDids ∧
+          a.authenticator ∉ st.equivocators ∧
+          a.subject = req.invoker ∧
+          a.challengeHash = req.intentChallengeHash ∧
+          a.userVerified = true ∧
+          presenceSigValid oracle a = true ∧
+          presenceFresh st a = true) ∧
+      (∀ (model : AdversaryModel),
+        UnforgeabilityInvariant model oracle →
+        CanSynthesizePresence model req.presence →
+        (∀ d ∈ st.trustedAuthenticators, ¬ model.B d) →
+        (∀ a : UserPresenceAttestation,
+          req.presence = some a →
+          a.authenticator ∈ st.trustedAuthenticators →
+          a.subject = req.invoker →
+          a.challengeHash = req.intentChallengeHash →
+          a.userVerified = true →
+          presenceFresh st a = true →
+          (a.authenticator, presencePayloadHash a) ∉ model.honestLog) →
+        admit oracle st req ≠ Decision.Permit) :=
+  @DaemonSpec.user_presence_attested
+
 end SignatureLock
 
 section AxiomAudit
 
 open Lean in
 #eval show MetaM Unit from do
-  let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+  let allowed : List Name := [`propext, `Quot.sound]
   let targets : List Name := [
     `DaemonSpec.attenuation_monotonic,
     `DaemonSpec.revocation_irreversible,
@@ -152,7 +181,8 @@ open Lean in
     `DaemonSpec.byzantine_quorum_isolation,
     `DaemonSpec.causal_anchoring_required,
     `DaemonSpec.revocation_crdt_semilattice,
-    `DaemonSpec.decision_soundness_and_fail_closed
+    `DaemonSpec.decision_soundness_and_fail_closed,
+    `DaemonSpec.user_presence_attested
   ]
   let env ← getEnv
   for name in targets do
@@ -163,7 +193,7 @@ open Lean in
     if !forbidden.isEmpty then
       throwError "Theorem {name} uses disallowed axioms: {forbidden}"
     IO.println s!"[OK] {name}: axioms = {axioms.toList}"
-  IO.println "AUDIT PASSED: all 8 theorems exist with locked signatures and allowed axioms."
+  IO.println "AUDIT PASSED: all 9 theorems exist with locked signatures and 0 Classical.choice."
 
 #print axioms DaemonSpec.attenuation_monotonic
 #print axioms DaemonSpec.revocation_irreversible
@@ -173,5 +203,6 @@ open Lean in
 #print axioms DaemonSpec.causal_anchoring_required
 #print axioms DaemonSpec.revocation_crdt_semilattice
 #print axioms DaemonSpec.decision_soundness_and_fail_closed
+#print axioms DaemonSpec.user_presence_attested
 
 end AxiomAudit

@@ -1,11 +1,11 @@
-// Cedar 4.15 policy set for DaemonMesh PolicyKernel.
+// Cedar 4.15 policy set for DaemonMesh PolicyKernel (v0.0.4 — Shrunk TCB).
 // Strictly validated against policies/daemon.cedarschema.
 //
-// Separation of positive tier capability grants (permit) from safety-invariant
-// deny guards (forbid) ensures:
-// 1. 100% decision equivalence with Lean 4 DaemonSpec.PolicyKernel and Rust sim-core
-// 2. Every forbid rule is non-dead, pairwise non-subsumed, and operationally active
-// 3. Every forbid rule strictly dominates all permit rules (zero escalation paths)
+// All numeric inequalities (chain depth, chain temporal validity window,
+// witness quorum, witness proximity distance, witness freshness, and signed
+// user-presence freshness) are enforced directly inside Cedar `forbid` rules
+// over raw numeric evidence, with short-circuit overflow guards for 64-bit
+// signed Long arithmetic in Cedar SymCC / cvc5.
 
 @id("permit-low")
 permit (
@@ -14,7 +14,7 @@ permit (
   resource is DaemonMesh::IntentTarget
 )
 when {
-  context.chainValid
+  context.chainSigsAndScopeValid
 };
 
 @id("permit-medium")
@@ -24,7 +24,7 @@ permit (
   resource is DaemonMesh::IntentTarget
 )
 when {
-  context.chainValid &&
+  context.chainSigsAndScopeValid &&
   context.causalAnchored
 };
 
@@ -35,13 +35,11 @@ permit (
   resource is DaemonMesh::IntentTarget
 )
 when {
-  context.chainValid &&
-  context.causalAnchored &&
-  context.quorumK >= 1 &&
-  context.witnessCount >= context.quorumK
+  context.chainSigsAndScopeValid &&
+  context.causalAnchored
 };
 
-@id("forbid-revoked-actor")
+@id("forbid-chain-depth")
 forbid (
   principal is DaemonMesh::Daemon,
   action in [
@@ -52,7 +50,41 @@ forbid (
   resource is DaemonMesh::IntentTarget
 )
 when {
-  principal.revoked || context.revoked
+  context.chainDepth < 1 ||
+  context.maxDepth < 1 ||
+  context.chainDepth > context.maxDepth
+};
+
+@id("forbid-chain-validity-window")
+forbid (
+  principal is DaemonMesh::Daemon,
+  action in [
+    DaemonMesh::Action::"InvokeLow",
+    DaemonMesh::Action::"InvokeMedium",
+    DaemonMesh::Action::"InvokeHigh"
+  ],
+  resource is DaemonMesh::IntentTarget
+)
+when {
+  context.nowSec < 0 ||
+  context.maxChainNotBefore < 0 ||
+  context.minChainExpiry < 0 ||
+  context.nowSec < context.maxChainNotBefore ||
+  context.nowSec > context.minChainExpiry
+};
+
+@id("forbid-revoked-actor-or-cid")
+forbid (
+  principal is DaemonMesh::Daemon,
+  action in [
+    DaemonMesh::Action::"InvokeLow",
+    DaemonMesh::Action::"InvokeMedium",
+    DaemonMesh::Action::"InvokeHigh"
+  ],
+  resource is DaemonMesh::IntentTarget
+)
+when {
+  principal.revoked || context.hasRevokedActorOrCid
 };
 
 @id("forbid-equivocating-actor")
@@ -83,6 +115,17 @@ when {
   context.policyForbidFlag
 };
 
+@id("forbid-high-witness-quorum")
+forbid (
+  principal is DaemonMesh::Daemon,
+  action == DaemonMesh::Action::"InvokeHigh",
+  resource is DaemonMesh::IntentTarget
+)
+when {
+  context.quorumK < 1 ||
+  context.distinctVerifiedWitnesses < context.quorumK
+};
+
 @id("forbid-high-witness-out-of-range")
 forbid (
   principal is DaemonMesh::Daemon,
@@ -90,7 +133,9 @@ forbid (
   resource is DaemonMesh::IntentTarget
 )
 when {
-  !context.witnessInRange
+  context.radiusCm < 0 ||
+  context.maxWitnessDistanceCm < 0 ||
+  context.maxWitnessDistanceCm > context.radiusCm
 };
 
 @id("forbid-high-witness-stale")
@@ -100,15 +145,44 @@ forbid (
   resource is DaemonMesh::IntentTarget
 )
 when {
-  !context.witnessFresh
+  context.maxWitnessAgeSec < 0 ||
+  context.oldestWitnessAgeSec < 0 ||
+  context.oldestWitnessAgeSec > context.maxWitnessAgeSec
 };
 
-@id("forbid-high-missing-biometric")
+@id("forbid-high-missing-presence")
 forbid (
   principal is DaemonMesh::Daemon,
   action == DaemonMesh::Action::"InvokeHigh",
   resource is DaemonMesh::IntentTarget
 )
 when {
-  !context.biometricRecent
+  !context.presencePresent
+};
+
+@id("forbid-high-invalid-presence")
+forbid (
+  principal is DaemonMesh::Daemon,
+  action == DaemonMesh::Action::"InvokeHigh",
+  resource is DaemonMesh::IntentTarget
+)
+when {
+  !context.presenceKeyEnrolled ||
+  !context.presenceChallengeBound ||
+  !context.presenceSigValid ||
+  !context.presenceUserVerified
+};
+
+@id("forbid-high-stale-presence")
+forbid (
+  principal is DaemonMesh::Daemon,
+  action == DaemonMesh::Action::"InvokeHigh",
+  resource is DaemonMesh::IntentTarget
+)
+when {
+  context.presenceAttestedAt < 0 ||
+  context.localClockSec < 0 ||
+  context.maxPresenceAgeSec < 0 ||
+  context.presenceAttestedAt > context.localClockSec ||
+  (context.localClockSec - context.presenceAttestedAt) > context.maxPresenceAgeSec
 };

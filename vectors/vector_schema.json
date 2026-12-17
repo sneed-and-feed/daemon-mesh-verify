@@ -15,7 +15,7 @@
   "properties": {
     "schemaVersion": {
       "type": "string",
-      "const": "1.0.0"
+      "const": "2.0.0"
     },
     "leanToolchain": {
       "type": "string",
@@ -59,7 +59,7 @@
     },
     "DenyReason": {
       "type": "string",
-      "description": "Canonical 16-variant DenyReason enum. Precedence order in PolicyKernel.admit: 1. EmptyOrMalformedChain, 2. CyclicChain, 3. ChainDepthExceeded, 4. InvalidSignature (chain), 5. RevokedCid, 6. RevokedIssuer, 7. EquivocatingActor (chain), 8. NotYetValid, 9. ExpiredDelegation, 10. ScopeEscalation, 11. MissingCausalAnchor (Medium/High), 12a. InsufficientWitnessQuorum (quorumK == 0 on High), 12b. InvalidSignature (witness), 12c. RevokedWitness, 12d. EquivocatingActor (witness), 12e. WitnessOutOfRange, 12f. WitnessStale, 12g. InsufficientWitnessQuorum (qualified < quorumK), 13. PolicyForbid.",
+      "description": "Canonical 19-variant DenyReason enum. Precedence order in PolicyKernel.admit: 1. EmptyOrMalformedChain, 2. CyclicChain, 3. ChainDepthExceeded, 4. InvalidSignature (chain), 5. RevokedCid, 6. RevokedIssuer, 7. EquivocatingActor (chain), 8. NotYetValid, 9. ExpiredDelegation, 10. ScopeEscalation, 11. MissingCausalAnchor (Medium/High), 12a. InsufficientWitnessQuorum (quorumK == 0 on High), 12b. InvalidSignature (witness), 12c. RevokedWitness, 12d. EquivocatingActor (witness), 12e. WitnessOutOfRange, 12f. WitnessStale, 12g. InsufficientWitnessQuorum (qualified < quorumK), 13a. MissingUserPresence, 13b. InvalidUserPresence, 13c. StaleUserPresence, 14. PolicyForbid.",
       "enum": [
         "InvalidSignature",
         "EmptyOrMalformedChain",
@@ -76,6 +76,9 @@
         "WitnessOutOfRange",
         "WitnessStale",
         "MissingCausalAnchor",
+        "MissingUserPresence",
+        "InvalidUserPresence",
+        "StaleUserPresence",
         "PolicyForbid"
       ]
     },
@@ -187,6 +190,26 @@
         "sig": { "$ref": "#/$defs/Sig" }
       }
     },
+    "UserPresenceAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "authenticator",
+        "subject",
+        "challengeHash",
+        "attestedAt",
+        "userVerified",
+        "sig"
+      ],
+      "properties": {
+        "authenticator": { "$ref": "#/$defs/UInt64" },
+        "subject": { "$ref": "#/$defs/UInt64" },
+        "challengeHash": { "$ref": "#/$defs/UInt64" },
+        "attestedAt": { "$ref": "#/$defs/UInt64" },
+        "userVerified": { "type": "boolean" },
+        "sig": { "$ref": "#/$defs/Sig" }
+      }
+    },
     "NodeState": {
       "type": "object",
       "additionalProperties": false,
@@ -195,12 +218,14 @@
         "revokedCids",
         "revokedDids",
         "trustedWitnesses",
+        "trustedAuthenticators",
         "knownEpochs",
         "equivocators",
         "quorumK",
         "maxChainDepth",
         "radiusCm",
-        "maxWitnessAgeSec"
+        "maxWitnessAgeSec",
+        "maxPresenceAgeSec"
       ],
       "properties": {
         "localClock": { "$ref": "#/$defs/UInt64" },
@@ -216,6 +241,10 @@
           "type": "array",
           "items": { "$ref": "#/$defs/UInt64" }
         },
+        "trustedAuthenticators": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UInt64" }
+        },
         "knownEpochs": {
           "type": "array",
           "items": { "$ref": "#/$defs/EpochHeader" }
@@ -227,7 +256,8 @@
         "quorumK": { "$ref": "#/$defs/UInt64" },
         "maxChainDepth": { "$ref": "#/$defs/UInt64" },
         "radiusCm": { "$ref": "#/$defs/UInt64" },
-        "maxWitnessAgeSec": { "$ref": "#/$defs/UInt64" }
+        "maxWitnessAgeSec": { "$ref": "#/$defs/UInt64" },
+        "maxPresenceAgeSec": { "$ref": "#/$defs/UInt64" }
       }
     },
     "IntentRequest": {
@@ -242,7 +272,8 @@
         "chain",
         "witnesses",
         "causalAnchor",
-        "biometricRecent",
+        "intentChallengeHash",
+        "presence",
         "policyForbidFlag"
       ],
       "properties": {
@@ -268,7 +299,13 @@
             { "type": "null" }
           ]
         },
-        "biometricRecent": { "type": "boolean" },
+        "intentChallengeHash": { "$ref": "#/$defs/UInt64" },
+        "presence": {
+          "oneOf": [
+            { "$ref": "#/$defs/UserPresenceAttestation" },
+            { "type": "null" }
+          ]
+        },
         "policyForbidFlag": { "type": "boolean" }
       }
     },

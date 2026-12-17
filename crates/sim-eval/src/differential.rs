@@ -23,7 +23,7 @@ pub enum DifferentialError {
     },
     #[error("JSON parse error for golden vectors: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid golden vector schema version: expected `1.0.0`, found `{0}`")]
+    #[error("invalid golden vector schema version: expected `2.0.0`, found `{0}`")]
     SchemaVersion(String),
     #[error("vectorCount mismatch: header says {declared}, array has {actual}")]
     CountMismatch { declared: usize, actual: usize },
@@ -148,7 +148,7 @@ pub fn verify_vector_suite(
     engine: &PolicyEngine,
     min_required: usize,
 ) -> Result<DifferentialReport, DifferentialError> {
-    if suite.schema_version != "1.0.0" {
+    if suite.schema_version != sim_core::VECTOR_SCHEMA_VERSION {
         return Err(DifferentialError::SchemaVersion(
             suite.schema_version.clone(),
         ));
@@ -265,12 +265,14 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         revoked_cids: vec![],
         revoked_dids: vec![],
         trusted_witnesses: vec![101, 102, 103],
+        trusted_authenticators: vec![301],
         known_epochs: vec![base_epoch.clone()],
         equivocators: vec![],
         quorum_k: 2,
         max_chain_depth: 5,
         radius_cm: 300,
         max_witness_age_sec: 30,
+        max_presence_age_sec: 60,
     };
 
     let valid_del = make_del(10, 1, 2, 0x0F, now - 100, now + 100, None);
@@ -309,7 +311,8 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         chain: vec![valid_del.clone()],
         witnesses: vec![w1, w2],
         causal_anchor: Some(anchor_hash),
-        biometric_recent: true,
+        intent_challenge_hash: 7777,
+        presence: None,
         policy_forbid_flag: false,
     };
 
@@ -531,7 +534,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         .collect();
 
     GoldenVectorSuite {
-        schema_version: "1.0.0".to_owned(),
+        schema_version: sim_core::VECTOR_SCHEMA_VERSION.to_owned(),
         lean_toolchain: "leanprover/lean4:v4.36.0".to_owned(),
         seed: 20_261_214,
         vector_count: vectors.len(),

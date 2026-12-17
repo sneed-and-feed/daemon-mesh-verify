@@ -169,6 +169,7 @@ impl TestFixture {
             chain: vec![d1.clone(), d2.clone()],
             witnesses,
             history_merkle_root: Some(epoch_cid),
+            presence: None,
         };
 
         let warm_artifacts =
@@ -184,12 +185,14 @@ impl TestFixture {
             revoked_cids: vec![],
             revoked_dids: vec![],
             trusted_witnesses: vec![WITNESS_1_DID, WITNESS_2_DID],
+            trusted_authenticators: vec![],
             known_epochs: vec![genesis_epoch.clone()],
             equivocators: vec![],
             quorum_k: 2,
             max_chain_depth: 10,
             radius_cm: 300,
             max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
         };
 
         Self {
@@ -535,6 +538,7 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             chain: vec![rogue_del],
             witnesses: vec![],
             history_merkle_root: None,
+            presence: None,
         };
         let rogue_warm =
             build_warm_cache_artifacts(&rogue_bundle, &rogue_reg).expect("rogue warm artifacts");
@@ -910,6 +914,7 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
             chain: vec![fx.d1.clone(), fx.d2.clone()],
             witnesses: single_witness,
             history_merkle_root: Some(fx.epoch_cid),
+            presence: None,
         };
         let reduced_out = presenter
             .invoke_cold(
@@ -1401,6 +1406,7 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
             chain: vec![fx.d1.clone(), fx.d2.clone()],
             witnesses: live_receipts,
             history_merkle_root: Some(fx.epoch_cid),
+            presence: None,
         };
         let live_warm_artifacts =
             build_warm_cache_artifacts(&live_bundle, &fx.registry).expect("warm artifacts");

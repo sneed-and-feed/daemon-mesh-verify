@@ -1,5 +1,6 @@
-//! `sim-policy` — Validated Cedar 4.15 policy evaluation engine with 1:1 canonical
-//! `DenyReason` parity against Lean 4 `DaemonSpec.PolicyKernel` and Rust `sim-core`.
+//! `sim-policy` — Validated Cedar 4.15 policy evaluation engine with shrunk TCB
+//! and 1:1 canonical `DenyReason` parity against Lean 4 `DaemonSpec.PolicyKernel`
+//! and Rust `sim-core`.
 
 #![forbid(unsafe_code)]
 
@@ -12,9 +13,9 @@ use cedar_policy::{
 };
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    DecisionKind, DenyReason, Did, IntentRequest, NodeState, PolicyReceipt, Tier, Timestamp,
-    VerifyOracle, admit, causal_anchor_resolved, qualified_witness_dids, validate_chain,
-    witness_fresh, witness_in_range, witness_sig_valid,
+    DecisionKind, DenyReason, Did, DistanceCm, IntentRequest, NodeState, PolicyReceipt, Tier,
+    Timestamp, VerifyOracle, admit, causal_anchor_resolved, chain_structural_sigs_and_scope_valid,
+    presence_key_enrolled, presence_sig_valid, qualified_witness_dids, witness_sig_valid,
 };
 use thiserror::Error;
 
@@ -39,8 +40,8 @@ pub enum PolicyError {
     Evaluation(String),
 }
 
-/// Abstract policy decision summary mapped 1:1 into `policies/daemon.cedarschema`
-/// `DaemonMesh` context attributes.
+/// Raw numeric & structural evidence mapped 1:1 into `policies/daemon.cedarschema`
+/// `DaemonMesh` context attributes so Cedar directly enforces all numeric bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicySummary {
@@ -48,17 +49,30 @@ pub struct PolicySummary {
     pub invoker: Did,
     pub target_resource_id: u64,
     pub tier: Tier,
-    pub evaluated_at: Timestamp,
+    pub now_sec: Timestamp,
+    pub local_clock_sec: Timestamp,
+    pub min_chain_expiry: Timestamp,
+    pub max_chain_not_before: Timestamp,
     pub chain_depth: u64,
-    pub chain_valid: bool,
-    pub revoked: bool,
+    pub max_depth: u64,
+    pub chain_sigs_and_scope_valid: bool,
+    pub has_revoked_actor_or_cid: bool,
     pub has_equivocator: bool,
     pub causal_anchored: bool,
+    pub distinct_verified_witnesses: u64,
     pub quorum_k: u64,
-    pub witness_count: u64,
-    pub witness_in_range: bool,
-    pub witness_fresh: bool,
-    pub biometric_recent: bool,
+    pub max_witness_distance_cm: DistanceCm,
+    pub radius_cm: DistanceCm,
+    /// Signed age (`now - w.timestamp`); negative iff any witness carries a future timestamp.
+    pub oldest_witness_age_sec: i64,
+    pub max_witness_age_sec: Timestamp,
+    pub presence_present: bool,
+    pub presence_key_enrolled: bool,
+    pub presence_challenge_bound: bool,
+    pub presence_sig_valid: bool,
+    pub presence_user_verified: bool,
+    pub presence_attested_at: Timestamp,
+    pub max_presence_age_sec: Timestamp,
     pub policy_forbid_flag: bool,
     /// Canonical `DenyReason` derived from `sim-core` pre-checks when denied.
     pub kernel_deny_reason: Option<DenyReason>,
@@ -80,8 +94,75 @@ impl CedarPolicyReceipt {
     }
 }
 
-/// Map a concrete `(oracle, state, request)` tuple from `sim-core` into an abstract
-/// `PolicySummary` preserving 100% biconditional equivalence with `PolicyKernel.lean`.
+#[inline]
+const fn clamp_i64(v: u64) -> i64 {
+    if v > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        v as i64
+    }
+}
+
+/// Clamp `(lhs, rhs)` into non-negative `i64` values while strictly preserving
+/// `lhs <= rhs`, `lhs >= 1`, and `rhs >= 1` across the entire `u64` domain.
+#[inline]
+const fn clamp_ordered_pair(lhs: u64, rhs: u64) -> (i64, i64) {
+    let mut a = clamp_i64(lhs);
+    let mut b = clamp_i64(rhs);
+    if lhs < rhs && a >= b {
+        a = b - 1;
+    } else if lhs > rhs && a <= b {
+        b = a - 1;
+    }
+    (a, b)
+}
+
+/// Clamp `(not_before, now, expiry)` into non-negative `i64` values while strictly
+/// preserving `not_before <= now` and `now <= expiry` across the full `u64` domain.
+#[inline]
+const fn clamp_validity_window(not_before: u64, now: u64, expiry: u64) -> (i64, i64, i64) {
+    let max_i = i64::MAX as u64;
+    if not_before <= max_i && now <= max_i && expiry <= max_i {
+        return (not_before as i64, now as i64, expiry as i64);
+    }
+    let now_i = 1_000_000_i64;
+    let nb_i = if not_before <= now {
+        now_i - 1
+    } else {
+        now_i + 1
+    };
+    let exp_i = if now <= expiry { now_i + 1 } else { now_i - 1 };
+    (nb_i, now_i, exp_i)
+}
+
+/// Clamp `(attested_at, local_clock, max_age)` into non-negative `i64` values while strictly
+/// preserving `attested_at <= local_clock` and `local_clock - attested_at <= max_age`.
+#[inline]
+const fn clamp_presence_window(
+    attested_at: u64,
+    local_clock: u64,
+    max_age: u64,
+) -> (i64, i64, i64) {
+    let max_i = i64::MAX as u64;
+    if attested_at <= max_i && local_clock <= max_i && max_age <= max_i {
+        return (attested_at as i64, local_clock as i64, max_age as i64);
+    }
+    let clock_i = 1_000_000_i64;
+    if attested_at > local_clock {
+        return (clock_i + 1, clock_i, clamp_i64(max_age));
+    }
+    let age = local_clock - attested_at;
+    let (age_i, max_age_i) = clamp_ordered_pair(age, max_age);
+    if age_i <= clock_i {
+        (clock_i - age_i, clock_i, max_age_i)
+    } else {
+        (0, age_i, max_age_i)
+    }
+}
+
+/// Map a concrete `(oracle, state, request)` tuple from `sim-core` into raw numeric &
+/// structural `PolicySummary` evidence preserving 100% biconditional equivalence with
+/// `PolicyKernel.lean`.
 #[must_use]
 pub fn summarize_intent<O: VerifyOracle + ?Sized>(
     oracle: &O,
@@ -91,18 +172,14 @@ pub fn summarize_intent<O: VerifyOracle + ?Sized>(
 ) -> PolicySummary {
     let kernel_decision = admit(oracle, st, req);
     let causal_anchored = causal_anchor_resolved(st, req);
-    let witness_count = req.causal_anchor.map_or(0, |h| {
+    let distinct_verified_witnesses = req.causal_anchor.map_or(0, |h| {
         qualified_witness_dids(oracle, st, req.invoker, h, req.now, &req.witnesses).len() as u64
     });
 
-    let chain_err = validate_chain(
-        oracle,
-        st,
-        &req.chain,
-        req.invoker,
-        &req.required_scope,
-        req.now,
-    );
+    let chain_struct_ok =
+        chain_structural_sigs_and_scope_valid(oracle, &req.chain, req.invoker, &req.required_scope);
+    let max_chain_not_before = req.chain.iter().map(|d| d.not_before).max().unwrap_or(0);
+    let min_chain_expiry = req.chain.iter().map(|d| d.expiry).min().unwrap_or(0);
 
     let chain_revoked_cid = req.chain.iter().any(|d| st.revoked_cids.contains(&d.cid));
     let chain_revoked_issuer = st.revoked_dids.contains(&req.invoker)
@@ -117,67 +194,140 @@ pub fn summarize_intent<O: VerifyOracle + ?Sized>(
             .any(|d| st.equivocators.contains(&d.issuer));
 
     // Witness bundle checks apply strictly to `Tier::High` (matching `PolicyKernel.lean`).
-    let (witness_bad_sig, witness_revoked, witness_equivocator, in_range, fresh) =
-        if req.tier == Tier::High {
-            (
-                req.witnesses.iter().any(|w| !witness_sig_valid(oracle, w)),
-                req.witnesses
-                    .iter()
-                    .any(|w| st.revoked_dids.contains(&w.witness)),
-                req.witnesses
-                    .iter()
-                    .any(|w| st.equivocators.contains(&w.witness)),
-                req.witnesses.iter().all(|w| witness_in_range(st, w)),
-                req.witnesses.iter().all(|w| witness_fresh(st, req.now, w)),
-            )
+    let (
+        witness_bad_sig,
+        witness_revoked,
+        witness_equivocator,
+        max_witness_distance_cm,
+        oldest_witness_age_sec,
+    ) = if req.tier == Tier::High {
+        let bad_sig = req.witnesses.iter().any(|w| !witness_sig_valid(oracle, w));
+        let rev = req
+            .witnesses
+            .iter()
+            .any(|w| st.revoked_dids.contains(&w.witness));
+        let eq = req
+            .witnesses
+            .iter()
+            .any(|w| st.equivocators.contains(&w.witness));
+        let max_dist = req
+            .witnesses
+            .iter()
+            .map(|w| w.distance_cm)
+            .max()
+            .unwrap_or(0);
+        let oldest_age = if req.witnesses.is_empty() {
+            0
+        } else if let Some(max_future) = req
+            .witnesses
+            .iter()
+            .filter(|w| w.timestamp > req.now)
+            .map(|w| w.timestamp - req.now)
+            .max()
+        {
+            -clamp_i64(max_future).max(1)
         } else {
-            (false, false, false, true, true)
+            let max_age = req
+                .witnesses
+                .iter()
+                .map(|w| req.now - w.timestamp)
+                .max()
+                .unwrap_or(0);
+            let (age_i, _) = clamp_ordered_pair(max_age, st.max_witness_age_sec);
+            age_i
         };
+        (bad_sig, rev, eq, max_dist, oldest_age)
+    } else {
+        (false, false, false, 0, 0)
+    };
 
-    let revoked = chain_revoked_cid || chain_revoked_issuer || witness_revoked;
+    let (
+        presence_present,
+        presence_key_enrolled_flag,
+        presence_challenge_bound,
+        presence_sig_ok,
+        presence_user_verified,
+        presence_attested_at,
+    ) = match req.presence.as_ref() {
+        Some(a) => (
+            true,
+            presence_key_enrolled(st, a),
+            a.challenge_hash == req.intent_challenge_hash && a.subject == req.invoker,
+            presence_sig_valid(oracle, a),
+            a.user_verified,
+            a.attested_at,
+        ),
+        None => (false, false, false, false, false, 0),
+    };
+
+    let has_revoked_actor_or_cid = chain_revoked_cid || chain_revoked_issuer || witness_revoked;
     let has_equivocator = chain_equivocator || witness_equivocator;
-    let chain_valid = chain_err.is_none() && !witness_bad_sig;
+    let chain_sigs_and_scope_valid = chain_struct_ok && !witness_bad_sig;
 
     PolicySummary {
         request_id: req.request_id,
         invoker: req.invoker,
         target_resource_id,
         tier: req.tier,
-        evaluated_at: req.now,
+        now_sec: req.now,
+        local_clock_sec: st.local_clock,
+        min_chain_expiry,
+        max_chain_not_before,
         chain_depth: req.chain.len() as u64,
-        chain_valid,
-        revoked,
+        max_depth: st.max_chain_depth,
+        chain_sigs_and_scope_valid,
+        has_revoked_actor_or_cid,
         has_equivocator,
         causal_anchored,
+        distinct_verified_witnesses,
         quorum_k: st.quorum_k,
-        witness_count,
-        witness_in_range: in_range,
-        witness_fresh: fresh,
-        biometric_recent: req.biometric_recent,
+        max_witness_distance_cm,
+        radius_cm: st.radius_cm,
+        oldest_witness_age_sec,
+        max_witness_age_sec: st.max_witness_age_sec,
+        presence_present,
+        presence_key_enrolled: presence_key_enrolled_flag,
+        presence_challenge_bound,
+        presence_sig_valid: presence_sig_ok,
+        presence_user_verified,
+        presence_attested_at,
+        max_presence_age_sec: st.max_presence_age_sec,
         policy_forbid_flag: req.policy_forbid_flag,
         kernel_deny_reason: kernel_decision.deny_reason(),
     }
 }
 
-/// Derive the canonical `DenyReason` purely from abstract `PolicySummary` attributes
-/// following `PolicyKernel.lean`'s exact precedence order (1 -> 13).
+/// Derive the canonical `DenyReason` purely from raw `PolicySummary` attributes
+/// following `PolicyKernel.lean`'s exact precedence order (1 -> 14).
 #[must_use]
 pub const fn canonical_abstract_deny_reason(
     summary: &PolicySummary,
     principal_revoked: bool,
     principal_equivocating: bool,
 ) -> Option<DenyReason> {
-    let any_revoked = principal_revoked || summary.revoked;
+    let any_revoked = principal_revoked || summary.has_revoked_actor_or_cid;
     let any_equivocator = principal_equivocating || summary.has_equivocator;
 
-    if !summary.chain_valid {
+    if summary.chain_depth < 1 {
         return Some(DenyReason::EmptyOrMalformedChain);
+    }
+    if summary.max_depth < 1 || summary.chain_depth > summary.max_depth {
+        return Some(DenyReason::ChainDepthExceeded);
+    }
+    if !summary.chain_sigs_and_scope_valid {
+        return Some(DenyReason::InvalidSignature);
     }
     if any_revoked {
         return Some(DenyReason::RevokedIssuer);
     }
     if any_equivocator {
         return Some(DenyReason::EquivocatingActor);
+    }
+    if summary.now_sec < summary.max_chain_not_before {
+        return Some(DenyReason::NotYetValid);
+    }
+    if summary.now_sec > summary.min_chain_expiry {
+        return Some(DenyReason::ExpiredDelegation);
     }
 
     match summary.tier {
@@ -202,40 +352,34 @@ pub const fn canonical_abstract_deny_reason(
                 Some(DenyReason::MissingCausalAnchor)
             } else if summary.quorum_k == 0 {
                 Some(DenyReason::InsufficientWitnessQuorum)
-            } else if !summary.witness_in_range {
+            } else if summary.max_witness_distance_cm > summary.radius_cm {
                 Some(DenyReason::WitnessOutOfRange)
-            } else if !summary.witness_fresh {
+            } else if summary.oldest_witness_age_sec < 0
+                || (summary.oldest_witness_age_sec as u64) > summary.max_witness_age_sec
+            {
                 Some(DenyReason::WitnessStale)
-            } else if summary.witness_count < summary.quorum_k {
+            } else if summary.distinct_verified_witnesses < summary.quorum_k {
                 Some(DenyReason::InsufficientWitnessQuorum)
-            } else if summary.policy_forbid_flag || !summary.biometric_recent {
+            } else if !summary.presence_present {
+                Some(DenyReason::MissingUserPresence)
+            } else if !summary.presence_key_enrolled
+                || !summary.presence_challenge_bound
+                || !summary.presence_sig_valid
+                || !summary.presence_user_verified
+            {
+                Some(DenyReason::InvalidUserPresence)
+            } else if summary.presence_attested_at > summary.local_clock_sec
+                || (summary.local_clock_sec - summary.presence_attested_at)
+                    > summary.max_presence_age_sec
+            {
+                Some(DenyReason::StaleUserPresence)
+            } else if summary.policy_forbid_flag {
                 Some(DenyReason::PolicyForbid)
             } else {
                 None
             }
         }
     }
-}
-
-#[inline]
-const fn clamp_i64(v: u64) -> i64 {
-    if v > i64::MAX as u64 {
-        i64::MAX
-    } else {
-        v as i64
-    }
-}
-
-/// Clamp `(quorum_k, witness_count)` to Cedar `Long` (`i64`) while preserving
-/// exact `quorum_k >= 1` and `witness_count >= quorum_k` comparisons across all `u64` inputs.
-#[inline]
-const fn clamp_quorum_pair(quorum_k: u64, witness_count: u64) -> (i64, i64) {
-    let k = clamp_i64(quorum_k);
-    let mut w = clamp_i64(witness_count);
-    if witness_count < quorum_k && w >= k {
-        w = k - 1;
-    }
-    (k, w)
 }
 
 /// Validated `cedar-policy` 4.15 policy evaluation engine.
@@ -292,7 +436,11 @@ impl PolicyEngine {
     /// Evaluate a `PolicySummary` through Cedar 4.15 `Authorizer::is_authorized` and emit
     /// a deterministic `CedarPolicyReceipt` with canonical `DenyReason` parity.
     pub fn evaluate(&self, summary: &PolicySummary) -> Result<CedarPolicyReceipt, PolicyError> {
-        self.evaluate_with_principal_flags(summary, summary.revoked, summary.has_equivocator)
+        self.evaluate_with_principal_flags(
+            summary,
+            summary.has_revoked_actor_or_cid,
+            summary.has_equivocator,
+        )
     }
 
     /// Evaluate a `PolicySummary` with explicit `Daemon` entity `revoked`/`equivocating` flags
@@ -366,17 +514,63 @@ impl PolicyEngine {
             Entities::from_entities([principal_entity, resource_entity], Some(&self.schema))
                 .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
 
-        let (quorum_k_i64, witness_count_i64) =
-            clamp_quorum_pair(summary.quorum_k, summary.witness_count);
+        let (max_nb_i64, now_i64, min_exp_i64) = clamp_validity_window(
+            summary.max_chain_not_before,
+            summary.now_sec,
+            summary.min_chain_expiry,
+        );
+        let (chain_depth_i64, max_depth_i64) =
+            clamp_ordered_pair(summary.chain_depth, summary.max_depth);
+        let (quorum_k_i64, distinct_wit_i64) =
+            clamp_ordered_pair(summary.quorum_k, summary.distinct_verified_witnesses);
+        let (max_dist_i64, radius_i64) =
+            clamp_ordered_pair(summary.max_witness_distance_cm, summary.radius_cm);
+        let (oldest_age_i64, max_wit_age_i64) = if summary.oldest_witness_age_sec < 0 {
+            (
+                summary.oldest_witness_age_sec,
+                clamp_i64(summary.max_witness_age_sec),
+            )
+        } else {
+            clamp_ordered_pair(
+                summary.oldest_witness_age_sec as u64,
+                summary.max_witness_age_sec,
+            )
+        };
+        let (pres_att_i64, local_clock_i64, max_pres_age_i64) = clamp_presence_window(
+            summary.presence_attested_at,
+            summary.local_clock_sec,
+            summary.max_presence_age_sec,
+        );
 
         let context = Context::from_pairs([
+            ("nowSec".to_owned(), RestrictedExpression::new_long(now_i64)),
             (
-                "chainValid".to_owned(),
-                RestrictedExpression::new_bool(summary.chain_valid),
+                "localClockSec".to_owned(),
+                RestrictedExpression::new_long(local_clock_i64),
             ),
             (
-                "revoked".to_owned(),
-                RestrictedExpression::new_bool(summary.revoked),
+                "minChainExpiry".to_owned(),
+                RestrictedExpression::new_long(min_exp_i64),
+            ),
+            (
+                "maxChainNotBefore".to_owned(),
+                RestrictedExpression::new_long(max_nb_i64),
+            ),
+            (
+                "chainDepth".to_owned(),
+                RestrictedExpression::new_long(chain_depth_i64),
+            ),
+            (
+                "maxDepth".to_owned(),
+                RestrictedExpression::new_long(max_depth_i64),
+            ),
+            (
+                "chainSigsAndScopeValid".to_owned(),
+                RestrictedExpression::new_bool(summary.chain_sigs_and_scope_valid),
+            ),
+            (
+                "hasRevokedActorOrCid".to_owned(),
+                RestrictedExpression::new_bool(summary.has_revoked_actor_or_cid),
             ),
             (
                 "hasEquivocator".to_owned(),
@@ -387,24 +581,56 @@ impl PolicyEngine {
                 RestrictedExpression::new_bool(summary.causal_anchored),
             ),
             (
+                "distinctVerifiedWitnesses".to_owned(),
+                RestrictedExpression::new_long(distinct_wit_i64),
+            ),
+            (
                 "quorumK".to_owned(),
                 RestrictedExpression::new_long(quorum_k_i64),
             ),
             (
-                "witnessCount".to_owned(),
-                RestrictedExpression::new_long(witness_count_i64),
+                "maxWitnessDistanceCm".to_owned(),
+                RestrictedExpression::new_long(max_dist_i64),
             ),
             (
-                "witnessInRange".to_owned(),
-                RestrictedExpression::new_bool(summary.witness_in_range),
+                "radiusCm".to_owned(),
+                RestrictedExpression::new_long(radius_i64),
             ),
             (
-                "witnessFresh".to_owned(),
-                RestrictedExpression::new_bool(summary.witness_fresh),
+                "oldestWitnessAgeSec".to_owned(),
+                RestrictedExpression::new_long(oldest_age_i64),
             ),
             (
-                "biometricRecent".to_owned(),
-                RestrictedExpression::new_bool(summary.biometric_recent),
+                "maxWitnessAgeSec".to_owned(),
+                RestrictedExpression::new_long(max_wit_age_i64),
+            ),
+            (
+                "presencePresent".to_owned(),
+                RestrictedExpression::new_bool(summary.presence_present),
+            ),
+            (
+                "presenceKeyEnrolled".to_owned(),
+                RestrictedExpression::new_bool(summary.presence_key_enrolled),
+            ),
+            (
+                "presenceChallengeBound".to_owned(),
+                RestrictedExpression::new_bool(summary.presence_challenge_bound),
+            ),
+            (
+                "presenceSigValid".to_owned(),
+                RestrictedExpression::new_bool(summary.presence_sig_valid),
+            ),
+            (
+                "presenceUserVerified".to_owned(),
+                RestrictedExpression::new_bool(summary.presence_user_verified),
+            ),
+            (
+                "presenceAttestedAt".to_owned(),
+                RestrictedExpression::new_long(pres_att_i64),
+            ),
+            (
+                "maxPresenceAgeSec".to_owned(),
+                RestrictedExpression::new_long(max_pres_age_i64),
             ),
             (
                 "policyForbidFlag".to_owned(),
@@ -465,8 +691,8 @@ impl PolicyEngine {
                 request_id: summary.request_id,
                 decision,
                 deny_reason,
-                evaluated_at: summary.evaluated_at,
-                verified_witness_count: summary.witness_count,
+                evaluated_at: summary.now_sec,
+                verified_witness_count: summary.distinct_verified_witnesses,
                 chain_depth: summary.chain_depth,
                 causal_anchored: summary.causal_anchored,
             },
@@ -550,35 +776,51 @@ pub mod symcc_support {
 mod tests {
     use super::*;
 
-    #[test]
-    fn schema_and_policy_validate_strictly() {
-        let engine = PolicyEngine::default_embedded()
-            .expect("Cedar schema and policy set must pass strict validation");
-        assert_eq!(engine.policies().policies().count(), 9);
-    }
-
-    #[test]
-    fn principal_flags_trigger_forbid_rules_independently() {
-        let engine = PolicyEngine::default_embedded().expect("engine");
-        let base = PolicySummary {
+    fn valid_high_summary() -> PolicySummary {
+        PolicySummary {
             request_id: 1,
             invoker: 7,
             target_resource_id: 99,
             tier: Tier::High,
-            evaluated_at: 100,
+            now_sec: 100,
+            local_clock_sec: 100,
+            min_chain_expiry: 200,
+            max_chain_not_before: 50,
             chain_depth: 2,
-            chain_valid: true,
-            revoked: false,
+            max_depth: 5,
+            chain_sigs_and_scope_valid: true,
+            has_revoked_actor_or_cid: false,
             has_equivocator: false,
             causal_anchored: true,
+            distinct_verified_witnesses: 2,
             quorum_k: 2,
-            witness_count: 2,
-            witness_in_range: true,
-            witness_fresh: true,
-            biometric_recent: true,
+            max_witness_distance_cm: 180,
+            radius_cm: 300,
+            oldest_witness_age_sec: 10,
+            max_witness_age_sec: 60,
+            presence_present: true,
+            presence_key_enrolled: true,
+            presence_challenge_bound: true,
+            presence_sig_valid: true,
+            presence_user_verified: true,
+            presence_attested_at: 95,
+            max_presence_age_sec: 60,
             policy_forbid_flag: false,
             kernel_deny_reason: None,
-        };
+        }
+    }
+
+    #[test]
+    fn schema_and_policy_validate_strictly() {
+        let engine = PolicyEngine::default_embedded()
+            .expect("Cedar schema and policy set must pass strict validation");
+        assert_eq!(engine.policies().policies().count(), 14);
+    }
+
+    #[test]
+    fn principal_flags_and_numeric_forbids_trigger_independently() {
+        let engine = PolicyEngine::default_embedded().expect("engine");
+        let base = valid_high_summary();
 
         let ok = engine.evaluate(&base).expect("allow");
         assert_eq!(ok.receipt.decision, DecisionKind::Permit);
@@ -586,7 +828,7 @@ mod tests {
         assert_eq!(ok.fired_policies, vec!["permit-high".to_owned()]);
         assert!(ok.to_json_string().is_ok());
 
-        // Principal revoked alone MUST trigger forbid-revoked-actor.
+        // Principal revoked alone MUST trigger forbid-revoked-actor-or-cid.
         let p_rev = engine
             .evaluate_with_principal_flags(&base, true, false)
             .expect("deny principal revoked");
@@ -595,7 +837,7 @@ mod tests {
         assert!(
             p_rev
                 .fired_policies
-                .contains(&"forbid-revoked-actor".to_owned())
+                .contains(&"forbid-revoked-actor-or-cid".to_owned())
         );
 
         // Principal equivocating alone MUST trigger forbid-equivocating-actor.
@@ -610,6 +852,23 @@ mod tests {
         assert!(
             p_eq.fired_policies
                 .contains(&"forbid-equivocating-actor".to_owned())
+        );
+
+        // Stale presence arithmetic checked directly inside Cedar.
+        let stale = PolicySummary {
+            presence_attested_at: 39,
+            ..base
+        };
+        let p_stale = engine.evaluate(&stale).expect("deny stale presence");
+        assert_eq!(p_stale.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            p_stale.receipt.deny_reason,
+            Some(DenyReason::StaleUserPresence)
+        );
+        assert!(
+            p_stale
+                .fired_policies
+                .contains(&"forbid-high-stale-presence".to_owned())
         );
     }
 }

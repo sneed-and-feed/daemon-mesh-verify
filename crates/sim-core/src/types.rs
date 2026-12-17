@@ -60,7 +60,7 @@ impl Tier {
     }
 }
 
-/// Canonical 16-variant `DenyReason` enum shared 1:1 with Lean 4 `DaemonSpec.DenyReason`,
+/// Canonical 19-variant `DenyReason` enum shared 1:1 with Lean 4 `DaemonSpec.DenyReason`,
 /// `vectors/vector_schema.json`, and Cedar `PolicyReceipt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DenyReason {
@@ -79,11 +79,14 @@ pub enum DenyReason {
     WitnessOutOfRange,
     WitnessStale,
     MissingCausalAnchor,
+    MissingUserPresence,
+    InvalidUserPresence,
+    StaleUserPresence,
     PolicyForbid,
 }
 
 impl DenyReason {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::InvalidSignature,
         Self::EmptyOrMalformedChain,
         Self::CyclicChain,
@@ -99,6 +102,9 @@ impl DenyReason {
         Self::WitnessOutOfRange,
         Self::WitnessStale,
         Self::MissingCausalAnchor,
+        Self::MissingUserPresence,
+        Self::InvalidUserPresence,
+        Self::StaleUserPresence,
         Self::PolicyForbid,
     ];
 
@@ -122,6 +128,9 @@ impl DenyReason {
             Self::WitnessOutOfRange => "WitnessOutOfRange",
             Self::WitnessStale => "WitnessStale",
             Self::MissingCausalAnchor => "MissingCausalAnchor",
+            Self::MissingUserPresence => "MissingUserPresence",
+            Self::InvalidUserPresence => "InvalidUserPresence",
+            Self::StaleUserPresence => "StaleUserPresence",
             Self::PolicyForbid => "PolicyForbid",
         }
     }
@@ -222,6 +231,18 @@ pub struct FaultEvidence {
     pub root_hash2: Hash,
 }
 
+/// Signed hardware/passkey user-presence attestation bound to an intent challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPresenceAttestation {
+    pub authenticator: Did,
+    pub subject: Did,
+    pub challenge_hash: Hash,
+    pub attested_at: Timestamp,
+    pub user_verified: bool,
+    pub sig: Sig,
+}
+
 /// Incoming authorization intent request evaluated by `admit`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,7 +255,8 @@ pub struct IntentRequest {
     pub chain: Vec<Delegation>,
     pub witnesses: Vec<WitnessReceipt>,
     pub causal_anchor: Option<Hash>,
-    pub biometric_recent: bool,
+    pub intent_challenge_hash: Hash,
+    pub presence: Option<UserPresenceAttestation>,
     pub policy_forbid_flag: bool,
 }
 
@@ -246,12 +268,14 @@ pub struct NodeState {
     pub revoked_cids: Vec<Hash>,
     pub revoked_dids: Vec<Did>,
     pub trusted_witnesses: Vec<Did>,
+    pub trusted_authenticators: Vec<Did>,
     pub known_epochs: Vec<EpochHeader>,
     pub equivocators: Vec<Did>,
     pub quorum_k: u64,
     pub max_chain_depth: u64,
     pub radius_cm: DistanceCm,
     pub max_witness_age_sec: Timestamp,
+    pub max_presence_age_sec: Timestamp,
 }
 
 /// Structured deterministic audit receipt matching `vectors/vector_schema.json`.
@@ -302,7 +326,7 @@ pub struct GoldenVectorSuite {
 }
 
 /// Expected golden vector contract schema version from `vectors/vector_schema.json`.
-pub const VECTOR_SCHEMA_VERSION: &str = "1.0.0";
+pub const VECTOR_SCHEMA_VERSION: &str = "2.0.0";
 
 /// Expected Lean 4 toolchain string from `vectors/vector_schema.json`.
 pub const EXPECTED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";

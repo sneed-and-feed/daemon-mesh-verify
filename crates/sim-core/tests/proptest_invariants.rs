@@ -6,10 +6,11 @@
 use proptest::prelude::*;
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_REVOCATION,
-    DOMAIN_WITNESS, DaemonKeypair, Delegation, DelegationBody, EpochHeader, EpochHeaderBody,
-    KeyRegistry, NodeState, RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedEpochHeader,
-    SignedRevocation, SignedWitnessReceipt, WitnessReceipt, WitnessReceiptBody, blake3_cid,
-    from_dag_cbor, merge_state, security_sets_eq, to_dag_cbor, verify_cid,
+    DOMAIN_USER_PRESENCE, DOMAIN_WITNESS, DaemonKeypair, Delegation, DelegationBody, EpochHeader,
+    EpochHeaderBody, KeyRegistry, NodeState, RevocationBody, ScopeEntry, Sig, SignedDelegation,
+    SignedEpochHeader, SignedRevocation, SignedUserPresenceAttestation, SignedWitnessReceipt,
+    UserPresenceBody, WitnessReceipt, WitnessReceiptBody, blake3_cid, from_dag_cbor, merge_state,
+    security_sets_eq, to_dag_cbor, verify_cid,
 };
 
 fn arb_cid() -> impl Strategy<Value = Cid> {
@@ -180,6 +181,27 @@ fn arb_revocation_body() -> impl Strategy<Value = RevocationBody> {
         )
 }
 
+fn arb_user_presence_body() -> impl Strategy<Value = UserPresenceBody> {
+    (
+        1u64..1000,
+        1u64..1000,
+        arb_cid(),
+        0u64..100_000,
+        any::<bool>(),
+    )
+        .prop_map(
+            |(authenticator, subject, challenge_cid, attested_at, user_verified)| {
+                UserPresenceBody {
+                    authenticator,
+                    subject,
+                    challenge_cid,
+                    attested_at,
+                    user_verified,
+                }
+            },
+        )
+}
+
 fn arb_node_state() -> impl Strategy<Value = NodeState> {
     (
         0u64..1_000_000,
@@ -193,12 +215,14 @@ fn arb_node_state() -> impl Strategy<Value = NodeState> {
                 revoked_cids,
                 revoked_dids,
                 trusted_witnesses: vec![10, 11, 12],
+                trusted_authenticators: vec![301, 302],
                 known_epochs: Vec::new(),
                 equivocators,
                 quorum_k: 2,
                 max_chain_depth: 10,
                 radius_cm: 300,
                 max_witness_age_sec: 30,
+                max_presence_age_sec: 60,
             },
         )
 }
@@ -260,6 +284,7 @@ proptest! {
             chain,
             witnesses: witnesses.clone(),
             history_merkle_root: merkle_root,
+            presence: None,
         };
         let bytes1 = bundle.encode_dag_cbor().expect("encode bundle");
         let bytes2 = bundle.encode_dag_cbor().expect("encode bundle deterministically");
@@ -501,6 +526,7 @@ proptest! {
             chain: vec![d1, d2],
             witnesses: vec![w1, w2],
             history_merkle_root: Some(epoch_cid),
+            presence: None,
         };
         let compact = CompactCborBundle::from_bundle_with_registry(&full, &registry)
             .expect("build compact bundle");
@@ -551,5 +577,53 @@ proptest! {
             .and_then(|b| b.verify_with_registry(&registry).ok())
             .is_some();
         prop_assert!(!wire_accepted);
+    }
+
+    #[test]
+    fn prop_signed_user_presence_roundtrip_and_single_bit_tamper_rejected(
+        seed in any::<u64>(),
+        body in arb_user_presence_body(),
+        sig_byte_idx in 0usize..64,
+        cid_byte_idx in 0usize..32,
+        bit_idx in 0u8..8,
+        cbor_pos_seed in any::<usize>(),
+    ) {
+        let kp = DaemonKeypair::from_u64_seed(body.authenticator, seed);
+        let vk = kp.verifying_key();
+        let signed = SignedUserPresenceAttestation::sign(&kp, body).expect("sign presence");
+        prop_assert!(signed.verify(&vk).is_ok());
+
+        let bytes1 = signed.encode_dag_cbor().expect("encode presence");
+        let bytes2 = signed.encode_dag_cbor().expect("deterministic encode presence");
+        prop_assert_eq!(&bytes1, &bytes2);
+        let decoded = SignedUserPresenceAttestation::decode_dag_cbor(&bytes1).expect("decode presence");
+        prop_assert_eq!(decoded, signed);
+
+        let mut with_trailing = bytes1;
+        with_trailing.push(0x00);
+        prop_assert!(SignedUserPresenceAttestation::decode_dag_cbor(&with_trailing).is_err());
+
+        let mask = 1u8 << bit_idx;
+
+        // 1. Single-bit mutation in Ed25519 signature MUST fail verification.
+        let mut t_sig = signed;
+        t_sig.signature[sig_byte_idx] ^= mask;
+        prop_assert!(t_sig.verify(&vk).is_err());
+
+        // 2. Single-bit mutation in BLAKE3 CID MUST fail verification.
+        let mut t_cid = signed;
+        t_cid.cid.0[cid_byte_idx] ^= mask;
+        prop_assert!(t_cid.verify(&vk).is_err());
+
+        // 3. Single-bit mutation in body MUST fail verification.
+        let mut t_body = signed;
+        t_body.body.user_verified = !t_body.body.user_verified;
+        prop_assert!(t_body.verify(&vk).is_err());
+
+        // 4. Single-bit mutation in raw DAG-CBOR body bytes MUST fail BLAKE3 CID check.
+        let mut body_cbor = to_dag_cbor(&signed.body).expect("encode body");
+        let idx = cbor_pos_seed % body_cbor.len();
+        body_cbor[idx] ^= mask;
+        prop_assert!(!verify_cid(DOMAIN_USER_PRESENCE, &body_cbor, &signed.cid));
     }
 }

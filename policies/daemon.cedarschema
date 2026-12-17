@@ -1,5 +1,6 @@
-// Frozen Phase 0 Cedar 4.15 Schema for DaemonMesh PolicyKernel
-// Mirrors DaemonSpec.PolicyKernel and Rust sim-core / sim-policy.
+// Cedar 4.15 Schema for DaemonMesh PolicyKernel (v0.0.4 — Shrunk TCB)
+// Mirrors DaemonSpec.PolicyKernel and Rust sim-core / sim-policy using raw
+// numeric & structural evidence rather than pre-digested validity booleans.
 
 namespace DaemonMesh {
   entity Daemon = {
@@ -17,15 +18,29 @@ namespace DaemonMesh {
     principal: [Daemon],
     resource: [IntentTarget],
     context: {
-      chainValid: Bool,
-      revoked: Bool,
+      nowSec: Long,
+      localClockSec: Long,
+      minChainExpiry: Long,
+      maxChainNotBefore: Long,
+      chainDepth: Long,
+      maxDepth: Long,
+      chainSigsAndScopeValid: Bool,
+      hasRevokedActorOrCid: Bool,
       hasEquivocator: Bool,
       causalAnchored: Bool,
+      distinctVerifiedWitnesses: Long,
       quorumK: Long,
-      witnessCount: Long,
-      witnessInRange: Bool,
-      witnessFresh: Bool,
-      biometricRecent: Bool,
+      maxWitnessDistanceCm: Long,
+      radiusCm: Long,
+      oldestWitnessAgeSec: Long,
+      maxWitnessAgeSec: Long,
+      presencePresent: Bool,
+      presenceKeyEnrolled: Bool,
+      presenceChallengeBound: Bool,
+      presenceSigValid: Bool,
+      presenceUserVerified: Bool,
+      presenceAttestedAt: Long,
+      maxPresenceAgeSec: Long,
       policyForbidFlag: Bool,
     }
   };

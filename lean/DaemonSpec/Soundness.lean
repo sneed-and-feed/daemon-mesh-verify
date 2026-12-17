@@ -6,7 +6,7 @@ import DaemonSpec.PolicyKernel
 import DaemonSpec.StateMachine
 
 /-!
-# DaemonSpec.Soundness — 8 Core Formal Soundness Theorems
+# DaemonSpec.Soundness — 9 Core Formal Soundness Theorems
 
 Zero Mathlib (`Init` / `Std` only). Constructive proofs with zero `Classical.choice`,
 zero unproved placeholders, zero compiler escapes, and locked theorem signatures.
@@ -237,5 +237,63 @@ theorem decision_soundness_and_fail_closed
     rw [hWf, Bool.not_true, ite_false_eq (fun h => nomatch h),
         hNoDup, ite_false_eq (fun h => nomatch h),
         ite_false_eq (Nat.not_lt.mpr hLe), hBadSig, Bool.not_false, ite_true_eq rfl]
+
+/-- Theorem 9: High-tier admission requires a verified, challenge-bound, enrolled, fresh
+user-presence attestation; and under `AdversaryModel` with `UnforgeabilityInvariant`,
+no adversary-synthesized presence bundle permits `Tier.High` unless an honest trusted
+authenticator logged that challenge or a trusted authenticator is Byzantine. -/
+theorem user_presence_attested
+    (oracle : VerifyOracle) (st : NodeState) (req : IntentRequest)
+    (hTier : req.tier = Tier.High) :
+    (admit oracle st req = Decision.Permit →
+      ∃ a : UserPresenceAttestation,
+        req.presence = some a ∧
+        a.authenticator ∈ st.trustedAuthenticators ∧
+        a.authenticator ∉ st.revokedDids ∧
+        a.authenticator ∉ st.equivocators ∧
+        a.subject = req.invoker ∧
+        a.challengeHash = req.intentChallengeHash ∧
+        a.userVerified = true ∧
+        presenceSigValid oracle a = true ∧
+        presenceFresh st a = true) ∧
+    (∀ (model : AdversaryModel),
+      UnforgeabilityInvariant model oracle →
+      CanSynthesizePresence model req.presence →
+      (∀ d ∈ st.trustedAuthenticators, ¬ model.B d) →
+      (∀ a : UserPresenceAttestation,
+        req.presence = some a →
+        a.authenticator ∈ st.trustedAuthenticators →
+        a.subject = req.invoker →
+        a.challengeHash = req.intentChallengeHash →
+        a.userVerified = true →
+        presenceFresh st a = true →
+        (a.authenticator, presencePayloadHash a) ∉ model.honestLog) →
+      admit oracle st req ≠ Decision.Permit) := by
+  have hPart1 : admit oracle st req = Decision.Permit →
+      ∃ a : UserPresenceAttestation,
+        req.presence = some a ∧
+        a.authenticator ∈ st.trustedAuthenticators ∧
+        a.authenticator ∉ st.revokedDids ∧
+        a.authenticator ∉ st.equivocators ∧
+        a.subject = req.invoker ∧
+        a.challengeHash = req.intentChallengeHash ∧
+        a.userVerified = true ∧
+        presenceSigValid oracle a = true ∧
+        presenceFresh st a = true := fun hPermit => by
+    obtain ⟨_, _, _, _, _, hPres, _⟩ := admit_high_permit_elim hTier hPermit
+    exact validatePresence_none_elim hPres
+  refine ⟨hPart1, fun model hUnforge hSynth hNoByz hNoHonest hPermit => ?_⟩
+  obtain ⟨a, hPresEq, hTrust, _, _, hSubj, hChal, hUv, hSig, hFresh⟩ := hPart1 hPermit
+  have ⟨hSigner, hVer⟩ := (Bool.and_eq_true _ _).mp hSig
+  have hSignerEq : a.sig.signer = a.authenticator := eq_of_beq hSigner
+  have hNotB : ¬ model.B a.authenticator := hNoByz a.authenticator hTrust
+  rw [hPresEq] at hSynth
+  match hSynth with
+  | .some _ hCan =>
+      match hCan with
+      | .byzantineSign _ _ hB _ => exact absurd (hSignerEq ▸ hB) hNotB
+      | .replayHonest _ _ _ _ =>
+          exact absurd (hUnforge a.authenticator (presencePayloadHash a) a.sig hNotB hVer hSignerEq)
+            (hNoHonest a hPresEq hTrust hSubj hChal hUv hFresh)
 
 end DaemonSpec

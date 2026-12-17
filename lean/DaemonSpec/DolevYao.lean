@@ -19,6 +19,8 @@ inductive SignedPayload where
       (timestamp : Timestamp) (rootHash : Hash)
   | revocation (targetCid : Option Hash) (targetDid : Option Did)
       (issuer : Did) (timestamp : Timestamp)
+  | userPresence (authenticator subject : Did) (challengeHash : Hash)
+      (attestedAt : Timestamp) (userVerified : Bool)
   deriving Repr, DecidableEq
 
 private def fnvOffsetBasis : UInt64 := 14695981039346656037
@@ -58,6 +60,10 @@ def payloadHash (p : SignedPayload) : Hash :=
         fnvMixNat (fnvMixNat (fnvMixNatList (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 3) author) seq) parents) timestamp) rootHash
     | .revocation targetCid targetDid issuer timestamp =>
         fnvMixNat (fnvMixNat (fnvMixOptionNat (fnvMixOptionNat (fnvMixNat fnvOffsetBasis 4) targetCid) targetDid) issuer) timestamp
+    | .userPresence authenticator subject challengeHash attestedAt userVerified =>
+        fnvMixNat
+          (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 5) authenticator) subject) challengeHash) attestedAt)
+          (if userVerified then 1 else 0)
   raw.toNat % 0x20000000000000
 
 def delegationPayloadHash (d : Delegation) : Hash :=
@@ -68,6 +74,9 @@ def witnessPayloadHash (w : WitnessReceipt) : Hash :=
 
 def epochPayloadHash (e : EpochHeader) : Hash :=
   payloadHash (.epoch e.author e.seq e.parents e.timestamp e.rootHash)
+
+def presencePayloadHash (a : UserPresenceAttestation) : Hash :=
+  payloadHash (.userPresence a.authenticator a.subject a.challengeHash a.attestedAt a.userVerified)
 
 /-- Executable symbolic signature verification oracle. -/
 abbrev VerifyOracle := Did → Hash → Bool
@@ -100,6 +109,13 @@ inductive CanSynthesizeWitnesses (model : AdversaryModel) : List WitnessReceipt 
       CanSynthesize model w.sig (witnessPayloadHash w) →
       CanSynthesizeWitnesses model ws →
       CanSynthesizeWitnesses model (w :: ws)
+
+/-- Inductive user-presence attestation synthesis closure. -/
+inductive CanSynthesizePresence (model : AdversaryModel) : Option UserPresenceAttestation → Prop where
+  | none : CanSynthesizePresence model none
+  | some (a : UserPresenceAttestation) :
+      CanSynthesize model a.sig (presencePayloadHash a) →
+      CanSynthesizePresence model (some a)
 
 /-- Oracle constructed from a finite list of valid `(signer, payloadHash)` pairs. -/
 def listOracle (validSigs : List (Did × Hash)) : VerifyOracle :=

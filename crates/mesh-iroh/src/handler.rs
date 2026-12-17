@@ -26,6 +26,8 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::cache::{CachedArtifact, CidCache, build_warm_cache_artifacts};
+use crate::gossip::GossipKeyRing;
+use crate::root_recovery::RootTrustLedger;
 use crate::rotation::KeyRotationLedger;
 use crate::wire::{
     InvokeMeta, NeedCidResponse, PolicyReceiptFrame, WireFrame, compute_intent_challenge_cid,
@@ -45,6 +47,8 @@ pub struct SharedDaemonContext {
     pub state: Arc<RwLock<NodeState>>,
     pub registry: Arc<RwLock<KeyRegistry>>,
     pub rotation_ledger: Arc<RwLock<KeyRotationLedger>>,
+    pub root_ledger: Arc<RwLock<RootTrustLedger>>,
+    pub gossip_key_ring: Arc<RwLock<GossipKeyRing>>,
     pub cache: Arc<RwLock<CidCache>>,
     pub policy_engine: Arc<PolicyEngine>,
     pub clock: Arc<dyn Clock>,
@@ -187,6 +191,67 @@ impl DaemonAuthHandler {
             );
         }
 
+        // Snapshot active and historical verified root keys under a short read lock so old-root
+        // chains are cryptographically bound to their originating root epoch:
+        // - `Tier::High` old-root chains fail closed with `Deny(StaleRootManifest)`.
+        // - `Tier::Low` / `Tier::Medium` old-root chains from carried-forward devices are
+        //   grandfathered until natural expiry.
+        let (active_root_epoch_ledger, active_root_did, active_root_vk, historical_roots) =
+            match self.ctx.root_ledger.read() {
+                Ok(rl) => {
+                    let am = rl.active_manifest();
+                    (
+                        am.root_epoch(),
+                        am.root_did(),
+                        am.root_verifying_key(),
+                        rl.historical_roots_snapshot(),
+                    )
+                }
+                Err(_) => {
+                    return (
+                        Self::deny_receipt(
+                            meta.request_id,
+                            now,
+                            DenyReason::PolicyForbid,
+                            "root-ledger-lock-poisoned",
+                        ),
+                        false,
+                        None,
+                    );
+                }
+            };
+
+        let mut verified_root_epoch: Option<u64> = None;
+        if let Some(d_root) = bundle.chain.first() {
+            if d_root.body.issuer == active_root_did && d_root.verify(&active_root_vk).is_ok() {
+                verified_root_epoch = Some(active_root_epoch_ledger);
+            } else {
+                for (&hist_epoch, &(hist_did, hist_vk)) in historical_roots.iter().rev() {
+                    if hist_epoch < active_root_epoch_ledger
+                        && d_root.body.issuer == hist_did
+                        && d_root.verify(&hist_vk).is_ok()
+                    {
+                        verified_root_epoch = Some(hist_epoch);
+                        // Overlay the verified historical root key ONLY when it cannot shadow
+                        // any subsequent delegation link, witness, or presence authenticator.
+                        let shadows_non_root = bundle
+                            .chain
+                            .iter()
+                            .skip(1)
+                            .any(|d| d.body.issuer == hist_did)
+                            || bundle.witnesses.iter().any(|w| w.body.witness == hist_did)
+                            || bundle
+                                .presence
+                                .is_some_and(|p| p.body.authenticator == hist_did);
+                        if !shadows_non_root {
+                            effective_registry.register(hist_did, hist_vk);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         // Verify all Ed25519 signatures and domain-separated BLAKE3 CIDs via unmodified sim-core.
         let (sym_chain, sym_witnesses, sym_presence, oracle) =
             bundle.verify_to_symbolic_with_presence(&effective_registry);
@@ -221,22 +286,6 @@ impl DaemonAuthHandler {
             }
         };
 
-        let intent = IntentRequest {
-            request_id: meta.request_id,
-            invoker,
-            tier: meta.tier,
-            required_scope,
-            now,
-            chain: sym_chain,
-            witnesses: sym_witnesses,
-            causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
-            intent_challenge_hash: expected_challenge_cid.to_hash53(),
-            presence: sym_presence,
-            policy_forbid_flag: meta.policy_forbid_flag,
-            intent_root_epoch: 0,
-            manifest_epoch: 0,
-        };
-
         // Snapshot NodeState under a short read lock (monotonically reflecting the node's clock),
         // then run unmodified sim-policy Cedar engine.
         let mut state_snapshot = match self.ctx.state.read() {
@@ -257,6 +306,37 @@ impl DaemonAuthHandler {
         if now > state_snapshot.local_clock {
             state_snapshot.local_clock = now;
         }
+
+        let active_epoch = state_snapshot.active_root_epoch;
+        let manifest_epoch = meta.manifest_epoch.unwrap_or(active_epoch);
+        let intent_root_epoch = match (verified_root_epoch, meta.intent_root_epoch) {
+            (Some(v_ep), Some(m_ep)) => {
+                if v_ep < active_epoch {
+                    v_ep
+                } else {
+                    m_ep
+                }
+            }
+            (Some(v_ep), None) => v_ep,
+            (None, Some(m_ep)) => m_ep,
+            (None, None) => active_epoch,
+        };
+
+        let intent = IntentRequest {
+            request_id: meta.request_id,
+            invoker,
+            tier: meta.tier,
+            required_scope,
+            now,
+            chain: sym_chain,
+            witnesses: sym_witnesses,
+            causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
+            intent_challenge_hash: expected_challenge_cid.to_hash53(),
+            presence: sym_presence,
+            policy_forbid_flag: meta.policy_forbid_flag,
+            intent_root_epoch,
+            manifest_epoch,
+        };
 
         let cedar_receipt = match self.ctx.policy_engine.evaluate_intent(
             &oracle,

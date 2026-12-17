@@ -8,6 +8,7 @@ pub mod cache;
 pub mod enrollment;
 pub mod gossip;
 pub mod handler;
+pub mod root_recovery;
 pub mod rotation;
 pub mod transport;
 pub mod wire;
@@ -27,16 +28,26 @@ use iroh_gossip::Gossip;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did, NodeState,
-    SignedRevocation, SignedUserPresenceAttestation, Timestamp, UserPresenceBody,
+    RootFaultEvidence, SignedRecoveryVeto, SignedRevocation, SignedUserPresenceAttestation,
+    Timestamp, UserPresenceBody,
 };
 use sim_policy::PolicyEngine;
 use thiserror::Error;
 use tokio::time::timeout;
 
 use crate::cache::CidCache;
-use crate::enrollment::{EnrollmentError, VerifiedTrustManifest};
-use crate::gossip::{GossipError, GossipHandle, SignedFaultEvidence, revocation_topic_id};
+use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
+use crate::gossip::{
+    GossipError, GossipHandle, GossipKeyRing, SignedFaultEvidence, SignedRootFaultEvidence,
+    revocation_topic_id,
+};
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
+use crate::root_recovery::{
+    GuardianRecoveryProposal, RootRecoveryError, RootSuccessorRotation, RootTransitionBundle,
+    RootTransitionOutcome, RootTrustLedger, advance_checkpoint_epoch, apply_recovery_veto,
+    apply_successor_rotation, finalize_guardian_recovery, heal_partition_with_transitions,
+    ingest_root_manifest, propose_guardian_recovery, sync_state_from_manifest,
+};
 use crate::rotation::{
     KeyRotationLedger, KeyRotationRecord, RotationError, RotationOutcome, apply_key_rotation,
 };
@@ -66,6 +77,8 @@ pub enum NodeError {
     Gossip(#[from] GossipError),
     #[error("key rotation failed: {0}")]
     Rotation(#[from] RotationError),
+    #[error("owner-root recovery or rotation failed: {0}")]
+    RootRecovery(#[from] RootRecoveryError),
     #[error("witness protocol failed: {0}")]
     Witness(#[from] WitnessError),
     #[error("wire framing error: {0}")]
@@ -181,17 +194,23 @@ impl DaemonNode {
         // Bootstrap all cryptographic trust exclusively from the verified owner-root manifest.
         let registry = config.trust_manifest.build_key_registry();
         let mut initial_state = config.initial_state;
-        initial_state.trusted_witnesses = config.trust_manifest.trusted_witnesses().to_vec();
-        initial_state.trusted_authenticators =
-            config.trust_manifest.trusted_authenticators().to_vec();
+        sync_state_from_manifest(&mut initial_state, &config.trust_manifest);
         let root_did = Some(config.trust_manifest.root_did());
         let topic_id = revocation_topic_id(config.trust_manifest.root_did_bytes());
-        let mesh_gossip_key = *config.trust_manifest.mesh_gossip_key();
+        let gossip_key_ring = Arc::new(RwLock::new(GossipKeyRing::new(
+            config.trust_manifest.root_epoch(),
+            *config.trust_manifest.mesh_gossip_key(),
+        )));
+        let root_ledger = Arc::new(RwLock::new(RootTrustLedger::new(
+            config.trust_manifest.clone(),
+        )));
 
         let ctx = SharedDaemonContext {
             state: Arc::new(RwLock::new(initial_state)),
             registry: Arc::new(RwLock::new(registry)),
             rotation_ledger: Arc::new(RwLock::new(KeyRotationLedger::new(root_did))),
+            root_ledger: Arc::clone(&root_ledger),
+            gossip_key_ring: Arc::clone(&gossip_key_ring),
             cache: Arc::new(RwLock::new(CidCache::new())),
             policy_engine,
             clock: config.clock,
@@ -219,10 +238,11 @@ impl DaemonNode {
             topic_id,
             config.gossip_bootstrap,
             bound.endpoint.id(),
-            mesh_gossip_key,
+            gossip_key_ring,
             Arc::clone(&ctx.state),
             Arc::clone(&ctx.registry),
             Arc::clone(&ctx.rotation_ledger),
+            root_ledger,
             Arc::clone(&ctx.cache),
         )
         .await?;
@@ -250,6 +270,42 @@ impl DaemonNode {
         &self.keypair
     }
 
+    /// Return the currently active verified `VerifiedTrustManifest` (reflecting any root rotations).
+    #[must_use]
+    pub fn active_trust_manifest(&self) -> VerifiedTrustManifest {
+        self.ctx
+            .root_ledger
+            .read()
+            .expect("root_ledger lock")
+            .active_manifest()
+            .clone()
+    }
+
+    /// Return the currently active owner-root epoch.
+    #[must_use]
+    pub fn active_root_epoch(&self) -> u64 {
+        self.ctx
+            .root_ledger
+            .read()
+            .map_or(0, |rl| rl.active_epoch())
+    }
+
+    /// Return all recorded `sim_core::RootFaultEvidence` entries observed by this node.
+    #[must_use]
+    pub fn root_fault_evidence(&self) -> Vec<RootFaultEvidence> {
+        self.ctx
+            .root_ledger
+            .read()
+            .map_or_else(|_| Vec::new(), |rl| rl.root_fault_evidence().to_vec())
+    }
+
+    /// Return a cloned snapshot of this node's bounded `GossipKeyRing`.
+    #[must_use]
+    pub fn gossip_key_ring_snapshot(&self) -> GossipKeyRing {
+        self.gossip.key_ring_snapshot()
+    }
+
+    /// Return the initial `VerifiedTrustManifest` used to boot this node.
     #[must_use]
     pub const fn trust_manifest(&self) -> &VerifiedTrustManifest {
         &self.trust_manifest
@@ -385,6 +441,107 @@ impl DaemonNode {
     pub async fn broadcast_key_rotation(&self, record: KeyRotationRecord) -> Result<(), NodeError> {
         self.gossip.broadcast_key_rotation(record).await?;
         Ok(())
+    }
+
+    /// Broadcast signed `SignedRootFaultEvidence` via `iroh-gossip` (sealed in a 256 B blinded envelope).
+    pub async fn broadcast_root_fault_evidence(
+        &self,
+        evidence: SignedRootFaultEvidence,
+    ) -> Result<(), NodeError> {
+        self.gossip.broadcast_root_fault_evidence(evidence).await?;
+        Ok(())
+    }
+
+    /// Broadcast an active-root-signed `SignedRecoveryVeto` via `iroh-gossip` (sealed in a 256 B blinded envelope).
+    pub async fn broadcast_recovery_veto(&self, veto: SignedRecoveryVeto) -> Result<(), NodeError> {
+        self.gossip.broadcast_recovery_veto(veto).await?;
+        Ok(())
+    }
+
+    /// Verify and instantly activate a pre-committed `RootSuccessorRotation` (`0` delay),
+    /// rotating `mesh_gossip_key` with bounded overlap and immediately dropping omitted devices.
+    pub fn apply_successor_rotation(
+        &self,
+        rotation: &RootSuccessorRotation,
+    ) -> Result<RootTransitionOutcome, RootRecoveryError> {
+        apply_successor_rotation(
+            &self.ctx.state,
+            &self.ctx.registry,
+            &self.ctx.rotation_ledger,
+            &self.ctx.root_ledger,
+            &self.ctx.gossip_key_ring,
+            &self.ctx.cache,
+            rotation,
+        )
+    }
+
+    /// Submit a mixed `Human` + `Device` guardian-quorum recovery proposal into the
+    /// checkpoint-epoch challenge window (`recovery_delay_epochs`).
+    pub fn propose_guardian_recovery(
+        &self,
+        proposal: &GuardianRecoveryProposal,
+    ) -> Result<RootTransitionOutcome, RootRecoveryError> {
+        propose_guardian_recovery(&self.ctx.state, &self.ctx.root_ledger, proposal)
+    }
+
+    /// Finalize and activate a pending unvetoed guardian recovery once `recovery_delay_epochs`
+    /// checkpoint epochs have elapsed.
+    pub fn finalize_guardian_recovery(&self) -> Result<RootTransitionOutcome, RootRecoveryError> {
+        finalize_guardian_recovery(
+            &self.ctx.state,
+            &self.ctx.registry,
+            &self.ctx.rotation_ledger,
+            &self.ctx.root_ledger,
+            &self.ctx.gossip_key_ring,
+            &self.ctx.cache,
+        )
+    }
+
+    /// Apply an active-root-signed `SignedRecoveryVeto` during the challenge window:
+    /// burns the pending recovery attempt, enforces `veto_cooldown_epochs`, and emits `RootFaultEvidence`.
+    pub fn apply_recovery_veto(
+        &self,
+        veto: &SignedRecoveryVeto,
+    ) -> Result<RootFaultEvidence, RootRecoveryError> {
+        apply_recovery_veto(&self.ctx.state, &self.ctx.root_ledger, veto)
+    }
+
+    /// Ingest a raw `RootTrustManifest` for same-epoch equivocation detection and rollback rejection.
+    pub fn ingest_root_manifest(
+        &self,
+        candidate: &RootTrustManifest,
+    ) -> Result<RootTransitionOutcome, RootRecoveryError> {
+        ingest_root_manifest(&self.ctx.state, &self.ctx.root_ledger, candidate)
+    }
+
+    /// Heal a split-brain partition by verifying and applying an ordered chain of authenticated
+    /// owner-root transitions to a higher verified `root_epoch`.
+    pub fn heal_partition_with_transitions(
+        &self,
+        transitions: &[RootTransitionBundle],
+    ) -> Result<RootTransitionOutcome, RootRecoveryError> {
+        heal_partition_with_transitions(
+            &self.ctx.state,
+            &self.ctx.registry,
+            &self.ctx.rotation_ledger,
+            &self.ctx.root_ledger,
+            &self.ctx.gossip_key_ring,
+            &self.ctx.cache,
+            transitions,
+        )
+    }
+
+    /// Monotonically advance `NodeState.current_checkpoint_epoch` and prune expired keys
+    /// from the bounded `GossipKeyRing`.
+    pub fn advance_checkpoint_epoch(
+        &self,
+        new_checkpoint_epoch: u64,
+    ) -> Result<u64, RootRecoveryError> {
+        advance_checkpoint_epoch(
+            &self.ctx.state,
+            &self.ctx.gossip_key_ring,
+            new_checkpoint_epoch,
+        )
     }
 
     /// Verify and atomically apply a `KeyRotationRecord` to this node's synchronized

@@ -1,13 +1,15 @@
-//! Live offline-first loopback E2E tests for `mesh-iroh` (v0.0.4).
+//! Live offline-first loopback E2E tests for `mesh-iroh` (v0.0.5).
 //!
-//! All 12 tests run strictly on `127.0.0.1:0` with `presets::Minimal` + `RelayMode::Disabled`,
-//! `MemoryLookup`, virtual clocks, verified owner-root `RootTrustManifest`s, signed
-//! challenge-bound `UserPresenceAttestation`s, 2-step timed nonce-echo distance-bounding on
-//! `DAEMON_WITNESS_ALPN`, and fixed-size 256 B authenticated encrypted gossip envelopes.
+//! All 17 tests run strictly on `127.0.0.1:0` with `presets::Minimal` + `RelayMode::Disabled`,
+//! `MemoryLookup`, virtual clocks, verified owner-root `RootTrustManifest`s with mandatory
+//! non-zero BLAKE3 successor commitments, signed challenge-bound `UserPresenceAttestation`s,
+//! 2-step timed nonce-echo distance-bounding on `DAEMON_WITNESS_ALPN`, fixed-size 256 B
+//! authenticated encrypted gossip envelopes with bounded overlap key rotation, mixed
+//! Human+Device guardian recovery, active-root veto burn & cooldown, and root equivocation lock.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,11 +17,18 @@ use bytes::Bytes;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::ConnectionError;
 use mesh_iroh::cache::build_warm_cache_artifacts;
-use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest, VerifiedTrustManifest};
+use mesh_iroh::enrollment::{
+    DeviceRole, EnrollmentError, RootTrustManifest, VerifiedTrustManifest,
+};
 use mesh_iroh::gossip::{
     BLINDED_GOSSIP_WIRE_BYTES, BlindedGossipEnvelope, GossipDelta, SignedFaultEvidence,
+    SignedRootFaultEvidence,
 };
 use mesh_iroh::handler::{CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON};
+use mesh_iroh::root_recovery::{
+    GuardianRecoveryProposal, RootRecoveryError, RootSuccessorRotation, RootTransitionBundle,
+    RootTransitionOutcome,
+};
 use mesh_iroh::rotation::{KeyRotationRecord, RotationError};
 use mesh_iroh::transport::TransportMode;
 use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
@@ -29,11 +38,13 @@ use mesh_iroh::witness::{
 };
 use mesh_iroh::{DaemonNode, DaemonNodeConfig};
 use sim_core::{
-    CapabilityBundle, Cid, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind,
-    DelegationBody, DenyReason, Did, EpochHeader, KeyRegistry, ListOracle, NodeState,
-    RevocationBody, ScopeEntry, Sig, SignedDelegation, SignedRevocation,
-    SignedUserPresenceAttestation, SignedWitnessReceipt, Tier, Timestamp, UserPresenceBody,
-    blake3_cid, detect_equivocation, epoch_payload_hash,
+    CapabilityBundle, Cid, CompactCborBundle, DEFAULT_RECOVERY_DELAY_EPOCHS,
+    DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
+    DenyReason, Did, EpochHeader, GuardianApprovalBody, GuardianClass, KeyRegistry, ListOracle,
+    NodeState, RecoveryVetoBody, RevocationBody, ScopeEntry, Sig, SignedDelegation,
+    SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedUserPresenceAttestation,
+    SignedWitnessReceipt, Tier, Timestamp, UserPresenceBody, blake3_cid,
+    compute_successor_commitment, detect_equivocation, epoch_payload_hash,
 };
 use tokio::time::timeout;
 
@@ -110,11 +121,17 @@ impl TestFixture {
         let kp_w2 = DaemonKeypair::from_seed(WITNESS_2_DID, seed_w2);
         let kp_auth = DaemonKeypair::from_seed(AUTHENTICATOR_DID, seed_auth);
 
-        // Explicit owner-root enrollment ceremony producing a verified RootTrustManifest.
+        // Explicit owner-root enrollment ceremony producing a verified RootTrustManifest
+        // with mandatory non-zero BLAKE3 successor_commitment.
+        let kp_root_succ = DaemonKeypair::from_seed(
+            ROOT_DID,
+            deterministic_seed(ROOT_DID, salt.wrapping_add(100)),
+        );
+        let succ_comm = compute_successor_commitment(&kp_root_succ.public_key_bytes());
         let gossip_key =
             RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, ROOT_TOPIC_TAG, &[salt]);
         let mut raw_manifest =
-            RootTrustManifest::new(&kp_root, ROOT_TOPIC_TAG.to_vec(), gossip_key);
+            RootTrustManifest::new(&kp_root, ROOT_TOPIC_TAG.to_vec(), gossip_key, succ_comm);
         raw_manifest
             .enroll(
                 &kp_root,
@@ -316,13 +333,7 @@ impl TestFixture {
     }
 
     fn meta(request_id: u64) -> InvokeMeta {
-        InvokeMeta {
-            request_id,
-            target_resource_id: 1,
-            tier: Tier::High,
-            policy_forbid_flag: false,
-            required_scope: None,
-        }
+        InvokeMeta::new(request_id, 1, Tier::High)
     }
 
     fn challenge_cid_for(&self, meta: &InvokeMeta) -> Cid {
@@ -527,13 +538,7 @@ async fn test_cold_944b_warms_cache_then_warm_452b_permits() {
         );
 
         // 3) Warm Tier::Medium WITHOUT presence stays exact 452 B compact payload (458 B total wire frame).
-        let meta_warm_med = InvokeMeta {
-            request_id: 3,
-            target_resource_id: 1,
-            tier: Tier::Medium,
-            policy_forbid_flag: false,
-            required_scope: None,
-        };
+        let meta_warm_med = InvokeMeta::new(3, 1, Tier::Medium);
         let compact_med = fx.compact_for(&meta_warm_med);
         let warm_med = presenter
             .invoke_warm(
@@ -729,10 +734,13 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             b"did:daemon-mesh:separate-root:9999",
             b"separate",
         );
+        let unenrolled_succ =
+            DaemonKeypair::from_seed(unenrolled_did, deterministic_seed(unenrolled_did, 99));
         let unenrolled_manifest = RootTrustManifest::new(
             &kp_unenrolled,
             b"did:daemon-mesh:separate-root:9999".to_vec(),
             unenrolled_gossip_key,
+            compute_successor_commitment(&unenrolled_succ.public_key_bytes()),
         )
         .verify()
         .expect("verify separate manifest");
@@ -781,13 +789,7 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
         .await
         .expect("spawn unenrolled node");
 
-        let unenrolled_meta = InvokeMeta {
-            request_id: 22,
-            target_resource_id: 1,
-            tier: Tier::Low,
-            policy_forbid_flag: false,
-            required_scope: None,
-        };
+        let unenrolled_meta = InvokeMeta::new(22, 1, Tier::Low);
         let unenrolled_out = unenrolled_node
             .invoke_warm(
                 responder.endpoint_id(),
@@ -1567,10 +1569,13 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
             b"did:daemon-mesh:separate:9999",
             b"sep",
         );
+        let sep_succ =
+            DaemonKeypair::from_seed(unenrolled_did, deterministic_seed(unenrolled_did, 100));
         let sep_manifest = RootTrustManifest::new(
             &kp_unenrolled,
             b"did:daemon-mesh:separate:9999".to_vec(),
             sep_key,
+            compute_successor_commitment(&sep_succ.public_key_bytes()),
         )
         .verify()
         .expect("verify separate manifest");
@@ -1774,13 +1779,7 @@ async fn test_user_presence_attestation_guards_tier_high() {
 
         // 1) Tier::Low and Tier::Medium WITHOUT presence -> Permit.
         for (req_id, tier) in [(100, Tier::Low), (101, Tier::Medium)] {
-            let meta = InvokeMeta {
-                request_id: req_id,
-                target_resource_id: 1,
-                tier,
-                policy_forbid_flag: false,
-                required_scope: None,
-            };
+            let meta = InvokeMeta::new(req_id, 1, tier);
             let bundle = CapabilityBundle {
                 chain: vec![fx.d1.clone(), fx.d2.clone()],
                 witnesses: vec![],
@@ -2107,10 +2106,15 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             b"different-mesh-gossip-key",
         );
         assert_ne!(&wrong_gossip_key, fx.manifest.mesh_gossip_key());
-        let wrong_manifest =
-            RootTrustManifest::new(&kp_wrong, ROOT_TOPIC_TAG.to_vec(), wrong_gossip_key)
-                .verify()
-                .expect("verify wrong-key manifest");
+        let wrong_succ = DaemonKeypair::from_seed(wrong_did, deterministic_seed(wrong_did, 112));
+        let wrong_manifest = RootTrustManifest::new(
+            &kp_wrong,
+            ROOT_TOPIC_TAG.to_vec(),
+            wrong_gossip_key,
+            compute_successor_commitment(&wrong_succ.public_key_bytes()),
+        )
+        .verify()
+        .expect("verify wrong-key manifest");
 
         let wrong_key_node = DaemonNode::spawn(DaemonNodeConfig {
             did: wrong_did,
@@ -2314,6 +2318,1313 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             .await
             .expect("shutdown wrong_key_node");
         revoker.shutdown().await.expect("shutdown revoker");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5 (v0.0.5) Owner-Root Rotation, Mixed-Class Guardian Recovery,
+// Old-Root Veto Burn & Cooldown, Root Equivocation & Split-Brain Tests (13-17)
+// ---------------------------------------------------------------------------
+
+const GUARDIAN_HUMAN_1_DID: Did = 4001;
+const GUARDIAN_HUMAN_2_DID: Did = 4002;
+const GUARDIAN_DEVICE_1_DID: Did = 4003;
+const GUARDIAN_DEVICE_2_DID: Did = 4004;
+const EXTRA_WITNESS_DID: Did = 1003;
+const EXTRA_AUTH_DID: Did = 2002;
+
+struct RootRecoveryFixture {
+    kp_root0: DaemonKeypair,
+    kp_root1: DaemonKeypair,
+    kp_root2: DaemonKeypair,
+    kp_delegate: DaemonKeypair,
+    kp_monitor: DaemonKeypair,
+    kp_auth: DaemonKeypair,
+    kp_gh1: DaemonKeypair,
+    kp_gh2: DaemonKeypair,
+    kp_gd1: DaemonKeypair,
+    kp_gd2: DaemonKeypair,
+    seed_presenter: [u8; 32],
+    seed_responder: [u8; 32],
+    seed_monitor: [u8; 32],
+    seed_other_peer: [u8; 32],
+    genesis_manifest: VerifiedTrustManifest,
+    epoch_cid: Cid,
+    base_state: NodeState,
+    d1_e0: SignedDelegation,
+    d2_e0: SignedDelegation,
+    witnesses: Vec<SignedWitnessReceipt>,
+}
+
+impl RootRecoveryFixture {
+    fn new(salt: u8, initial_checkpoint_epoch: u64) -> Self {
+        let seed_root0 = deterministic_seed(ROOT_DID, salt);
+        let seed_root1 = deterministic_seed(ROOT_DID, salt.wrapping_add(50));
+        let seed_root2 = deterministic_seed(ROOT_DID, salt.wrapping_add(100));
+        let seed_delegate = deterministic_seed(DELEGATE_DID, salt);
+        let seed_presenter = deterministic_seed(PRESENTER_DID, salt);
+        let seed_responder = deterministic_seed(RESPONDER_DID, salt);
+        let seed_monitor = deterministic_seed(MONITOR_DID, salt);
+        let seed_other_peer = deterministic_seed(OTHER_PEER_DID, salt);
+        let seed_w1 = deterministic_seed(WITNESS_1_DID, salt);
+        let seed_w2 = deterministic_seed(WITNESS_2_DID, salt);
+        let seed_w_extra = deterministic_seed(EXTRA_WITNESS_DID, salt);
+        let seed_auth = deterministic_seed(AUTHENTICATOR_DID, salt);
+        let seed_auth_extra = deterministic_seed(EXTRA_AUTH_DID, salt);
+        let seed_gh1 = deterministic_seed(GUARDIAN_HUMAN_1_DID, salt);
+        let seed_gh2 = deterministic_seed(GUARDIAN_HUMAN_2_DID, salt);
+        let seed_gd1 = deterministic_seed(GUARDIAN_DEVICE_1_DID, salt);
+        let seed_gd2 = deterministic_seed(GUARDIAN_DEVICE_2_DID, salt);
+
+        let kp_root0 = DaemonKeypair::from_seed(ROOT_DID, seed_root0);
+        let kp_root1 = DaemonKeypair::from_seed(ROOT_DID, seed_root1);
+        let kp_root2 = DaemonKeypair::from_seed(ROOT_DID, seed_root2);
+        let kp_delegate = DaemonKeypair::from_seed(DELEGATE_DID, seed_delegate);
+        let kp_presenter = DaemonKeypair::from_seed(PRESENTER_DID, seed_presenter);
+        let kp_responder = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder);
+        let kp_monitor = DaemonKeypair::from_seed(MONITOR_DID, seed_monitor);
+        let kp_other_peer = DaemonKeypair::from_seed(OTHER_PEER_DID, seed_other_peer);
+        let kp_w1 = DaemonKeypair::from_seed(WITNESS_1_DID, seed_w1);
+        let kp_w2 = DaemonKeypair::from_seed(WITNESS_2_DID, seed_w2);
+        let kp_w_extra = DaemonKeypair::from_seed(EXTRA_WITNESS_DID, seed_w_extra);
+        let kp_auth = DaemonKeypair::from_seed(AUTHENTICATOR_DID, seed_auth);
+        let kp_auth_extra = DaemonKeypair::from_seed(EXTRA_AUTH_DID, seed_auth_extra);
+        let kp_gh1 = DaemonKeypair::from_seed(GUARDIAN_HUMAN_1_DID, seed_gh1);
+        let kp_gh2 = DaemonKeypair::from_seed(GUARDIAN_HUMAN_2_DID, seed_gh2);
+        let kp_gd1 = DaemonKeypair::from_seed(GUARDIAN_DEVICE_1_DID, seed_gd1);
+        let kp_gd2 = DaemonKeypair::from_seed(GUARDIAN_DEVICE_2_DID, seed_gd2);
+
+        let gossip_key_e0 =
+            RootTrustManifest::derive_epoch_gossip_key(ROOT_DID, 0, ROOT_TOPIC_TAG, &[salt]);
+        let comm_e1 = compute_successor_commitment(&kp_root1.public_key_bytes());
+        let mut raw =
+            RootTrustManifest::new(&kp_root0, ROOT_TOPIC_TAG.to_vec(), gossip_key_e0, comm_e1);
+
+        // Verify empty successor commitment is rejected on genesis manifest.
+        let mut bad_zero_comm = raw.clone();
+        bad_zero_comm.successor_commitment = Cid([0u8; 32]);
+        assert!(matches!(
+            bad_zero_comm.verify(),
+            Err(EnrollmentError::EmptySuccessorCommitment)
+        ));
+
+        for (kp, role) in [
+            (&kp_delegate, DeviceRole::Presenter),
+            (&kp_presenter, DeviceRole::Presenter),
+            (&kp_responder, DeviceRole::Actuator),
+            (&kp_monitor, DeviceRole::Actuator),
+            (&kp_other_peer, DeviceRole::Presenter),
+            (&kp_w1, DeviceRole::ProximityWitness),
+            (&kp_w2, DeviceRole::ProximityWitness),
+            (&kp_w_extra, DeviceRole::ProximityWitness),
+            (&kp_auth, DeviceRole::UserPresenceAuthenticator),
+            (&kp_auth_extra, DeviceRole::UserPresenceAuthenticator),
+        ] {
+            raw.enroll(
+                &kp_root0,
+                kp.did(),
+                kp.public_key_bytes(),
+                [role],
+                NOW_TS - 500,
+            )
+            .expect("enroll device");
+        }
+        for (kp, gclass) in [
+            (&kp_gh1, GuardianClass::Human),
+            (&kp_gh2, GuardianClass::Human),
+            (&kp_gd1, GuardianClass::Device),
+            (&kp_gd2, GuardianClass::Device),
+        ] {
+            raw.enroll_guardian(
+                &kp_root0,
+                kp.did(),
+                kp.public_key_bytes(),
+                gclass,
+                NOW_TS - 500,
+            )
+            .expect("enroll guardian");
+        }
+        raw.set_recovery_policy(
+            &kp_root0,
+            2,
+            DEFAULT_RECOVERY_DELAY_EPOCHS,
+            DEFAULT_VETO_COOLDOWN_EPOCHS,
+        )
+        .expect("set recovery policy");
+
+        let genesis_manifest = raw.verify().expect("verify genesis manifest");
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, &[b'v', b'5', salt]);
+        let mut genesis_epoch = EpochHeader {
+            author: ROOT_DID,
+            seq: 0,
+            parents: vec![],
+            witness_countersigs: vec![],
+            timestamp: NOW_TS - 10,
+            root_hash: epoch_cid.to_hash53(),
+            sig: Sig {
+                signer: ROOT_DID,
+                payload_hash: 0,
+                tag: 1,
+            },
+        };
+        genesis_epoch.sig.payload_hash = epoch_payload_hash(&genesis_epoch);
+
+        let d1_e0 = SignedDelegation::sign(
+            &kp_root0,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: DELEGATE_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign d1_e0");
+        let d2_e0 = SignedDelegation::sign(
+            &kp_delegate,
+            DelegationBody {
+                issuer: DELEGATE_DID,
+                audience: PRESENTER_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: NOW_TS - 3_599,
+                expiry: NOW_TS + 86_399,
+                parent_cid: Some(d1_e0.cid),
+            },
+        )
+        .expect("sign d2_e0");
+
+        let mut wp = LoopbackWitnessProvider::new();
+        wp.add_witness(kp_w1.clone(), 110);
+        wp.add_witness(kp_w2.clone(), 125);
+        let witnesses = wp
+            .collect_witnesses(PRESENTER_DID, epoch_cid, NOW_TS - 2)
+            .expect("collect witnesses");
+
+        let base_state = NodeState {
+            local_clock: NOW_TS,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![],
+            trusted_authenticators: vec![],
+            known_epochs: vec![genesis_epoch],
+            equivocators: vec![],
+            quorum_k: 2,
+            max_chain_depth: 10,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
+            active_root_epoch: 0,
+            active_manifest_hash: 0,
+            active_successor_commitment: 1,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            current_checkpoint_epoch: initial_checkpoint_epoch,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            known_root_manifests: vec![],
+        };
+
+        Self {
+            kp_root0,
+            kp_root1,
+            kp_root2,
+            kp_delegate,
+            kp_monitor,
+            kp_auth,
+            kp_gh1,
+            kp_gh2,
+            kp_gd1,
+            kp_gd2,
+            seed_presenter,
+            seed_responder,
+            seed_monitor,
+            seed_other_peer,
+            genesis_manifest,
+            epoch_cid,
+            base_state,
+            d1_e0,
+            d2_e0,
+            witnesses,
+        }
+    }
+
+    fn build_epoch1_manifest(
+        &self,
+        new_root_kp: &DaemonKeypair,
+        next_succ_pubkey: &[u8; 32],
+        keep_dids: &BTreeSet<Did>,
+        salt: &[u8],
+    ) -> RootTrustManifest {
+        let gossip_key_e1 =
+            RootTrustManifest::derive_epoch_gossip_key(new_root_kp.did(), 1, ROOT_TOPIC_TAG, salt);
+        let next_comm = compute_successor_commitment(next_succ_pubkey);
+        let mut m1 = RootTrustManifest::new_for_epoch(
+            new_root_kp,
+            1,
+            self.genesis_manifest.manifest_cid(),
+            ROOT_TOPIC_TAG.to_vec(),
+            gossip_key_e1,
+            next_comm,
+        );
+        m1.carry_forward_devices(new_root_kp, &self.genesis_manifest, keep_dids, NOW_TS)
+            .expect("carry forward devices");
+        m1.carry_forward_guardians(new_root_kp, &self.genesis_manifest, NOW_TS)
+            .expect("carry forward guardians");
+        m1
+    }
+
+    fn default_keep_dids(&self) -> BTreeSet<Did> {
+        BTreeSet::from([
+            DELEGATE_DID,
+            PRESENTER_DID,
+            RESPONDER_DID,
+            MONITOR_DID,
+            WITNESS_1_DID,
+            WITNESS_2_DID,
+            AUTHENTICATOR_DID,
+        ])
+    }
+
+    fn bundle_for_chain(
+        &self,
+        meta: &InvokeMeta,
+        chain: Vec<SignedDelegation>,
+        subject: Did,
+    ) -> CapabilityBundle {
+        let presence = if meta.tier == Tier::High {
+            let scope = meta
+                .required_scope
+                .as_deref()
+                .unwrap_or(&chain.last().expect("leaf").body.scope);
+            let challenge_cid = compute_intent_challenge_cid(
+                meta.request_id,
+                meta.target_resource_id,
+                subject,
+                meta.tier,
+                scope,
+                Some(self.epoch_cid),
+            )
+            .expect("challenge cid");
+            Some(
+                SignedUserPresenceAttestation::sign(
+                    &self.kp_auth,
+                    UserPresenceBody {
+                        authenticator: AUTHENTICATOR_DID,
+                        subject,
+                        challenge_cid,
+                        attested_at: NOW_TS - 1,
+                        user_verified: true,
+                    },
+                )
+                .expect("sign presence"),
+            )
+        } else {
+            None
+        };
+        CapabilityBundle {
+            chain,
+            witnesses: if meta.tier == Tier::High {
+                self.witnesses.clone()
+            } else {
+                vec![]
+            },
+            history_merkle_root: Some(self.epoch_cid),
+            presence,
+        }
+    }
+
+    fn new_root_chain(&self, root_kp: &DaemonKeypair) -> Vec<SignedDelegation> {
+        let d1 = SignedDelegation::sign(
+            root_kp,
+            DelegationBody {
+                issuer: root_kp.did(),
+                audience: DELEGATE_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign new d1");
+        let d2 = SignedDelegation::sign(
+            &self.kp_delegate,
+            DelegationBody {
+                issuer: DELEGATE_DID,
+                audience: PRESENTER_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: NOW_TS - 3_599,
+                expiry: NOW_TS + 86_399,
+                parent_cid: Some(d1.cid),
+            },
+        )
+        .expect("sign new d2");
+        vec![d1, d2]
+    }
+
+    async fn spawn_node(
+        &self,
+        did: Did,
+        seed: [u8; 32],
+        lookup: MemoryLookup,
+        bootstrap: Vec<iroh::EndpointId>,
+    ) -> DaemonNode {
+        DaemonNode::spawn(DaemonNodeConfig {
+            did,
+            secret_seed: seed,
+            trust_manifest: self.genesis_manifest.clone(),
+            initial_state: self.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: bootstrap,
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+        })
+        .await
+        .expect("spawn wave5 node")
+    }
+}
+
+/// Test 13: Instant planned pre-committed successor rotation, explicit carry-forward device drop
+/// across KeyRegistry/trusted_witnesses/trusted_authenticators, bounded gossip key overlap,
+/// old-root Tier::High denial (`StaleRootManifest`), and old-root Tier::Low/Medium grandfathering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_planned_root_successor_rotation_and_carry_forward() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = RootRecoveryFixture::new(13, 10);
+        let lookup = MemoryLookup::new();
+
+        let responder = fx
+            .spawn_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let monitor = fx
+            .spawn_node(
+                MONITOR_DID,
+                fx.seed_monitor,
+                lookup.clone(),
+                vec![responder.endpoint_id()],
+            )
+            .await;
+        lookup.add_endpoint_info(monitor.endpoint_addr());
+
+        let presenter = fx
+            .spawn_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        let other_peer = fx
+            .spawn_node(OTHER_PEER_DID, fx.seed_other_peer, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(other_peer.endpoint_addr());
+
+        wait_for_neighbor_up(&responder).await;
+        wait_for_neighbor_up(&monitor).await;
+
+        // Pre-rotation: OTHER_PEER_DID is enrolled and permitted at Tier::Low; extra witness/auth present.
+        assert!(responder.registry_key(OTHER_PEER_DID).is_some());
+        assert!(
+            responder
+                .state_snapshot()
+                .trusted_witnesses
+                .contains(&EXTRA_WITNESS_DID)
+        );
+        assert!(
+            responder
+                .state_snapshot()
+                .trusted_authenticators
+                .contains(&EXTRA_AUTH_DID)
+        );
+        let other_del = SignedDelegation::sign(
+            &fx.kp_root0,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: OTHER_PEER_DID,
+                scope: vec![ScopeEntry {
+                    action: 1,
+                    resource_mask: 0x01,
+                }],
+                not_before: NOW_TS - 100,
+                expiry: NOW_TS + 1_000,
+                parent_cid: None,
+            },
+        )
+        .expect("sign other_peer del");
+        let other_bundle = CapabilityBundle {
+            chain: vec![other_del],
+            witnesses: vec![],
+            history_merkle_root: Some(fx.epoch_cid),
+            presence: None,
+        };
+        let other_pre = other_peer
+            .invoke_cold(
+                responder.endpoint_id(),
+                InvokeMeta::new(1301, 1, Tier::Low),
+                &other_bundle,
+            )
+            .await
+            .expect("other pre-rotation invoke");
+        assert_eq!(other_pre.receipt.decision, DecisionKind::Permit);
+
+        // Construct epoch-1 manifest carrying forward ONLY default_keep_dids
+        // (explicitly omitting OTHER_PEER_DID, EXTRA_WITNESS_DID, EXTRA_AUTH_DID).
+        let keep_dids = fx.default_keep_dids();
+        let m1 = fx.build_epoch1_manifest(
+            &fx.kp_root1,
+            &fx.kp_root2.public_key_bytes(),
+            &keep_dids,
+            b"epoch-1-rot",
+        );
+        let rot =
+            RootSuccessorRotation::sign(&fx.kp_root1, 0, fx.genesis_manifest.manifest_cid(), m1)
+                .expect("sign successor rotation")
+                .with_prev_root_countersig(&fx.kp_root0)
+                .expect("prev root countersig");
+
+        // Instant activation (0 delay)!
+        let outcome = responder
+            .apply_successor_rotation(&rot)
+            .expect("instant successor rotation");
+        match outcome {
+            RootTransitionOutcome::SuccessorRotated {
+                new_epoch,
+                dropped_dids,
+                ..
+            } => {
+                assert_eq!(new_epoch, 1);
+                assert!(dropped_dids.contains(&OTHER_PEER_DID));
+                assert!(dropped_dids.contains(&EXTRA_WITNESS_DID));
+                assert!(dropped_dids.contains(&EXTRA_AUTH_DID));
+            }
+            other => panic!("expected SuccessorRotated, got {other:?}"),
+        }
+        assert_eq!(responder.active_root_epoch(), 1);
+        assert!(responder.registry_key(OTHER_PEER_DID).is_none());
+        assert!(
+            !responder
+                .state_snapshot()
+                .trusted_witnesses
+                .contains(&EXTRA_WITNESS_DID)
+        );
+        assert!(
+            !responder
+                .state_snapshot()
+                .trusted_authenticators
+                .contains(&EXTRA_AUTH_DID)
+        );
+
+        // Omitted device is immediately denied on live QUIC invocation (channel-binding mismatch).
+        let other_post = other_peer
+            .invoke_cold(
+                responder.endpoint_id(),
+                InvokeMeta::new(1302, 1, Tier::Low),
+                &other_bundle,
+            )
+            .await
+            .expect("other post-rotation invoke");
+        assert_eq!(other_post.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            other_post.receipt.deny_reason,
+            Some(DenyReason::InvalidSignature)
+        );
+
+        // Old-root Tier::High chain from carried-forward presenter MUST be denied StaleRootManifest!
+        let old_high_meta = InvokeMeta::new(1303, 1, Tier::High);
+        let old_high_bundle = fx.bundle_for_chain(
+            &old_high_meta,
+            vec![fx.d1_e0.clone(), fx.d2_e0.clone()],
+            PRESENTER_DID,
+        );
+        let old_high_out = presenter
+            .invoke_cold(responder.endpoint_id(), old_high_meta, &old_high_bundle)
+            .await
+            .expect("old-root high invoke");
+        assert_eq!(old_high_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            old_high_out.receipt.deny_reason,
+            Some(DenyReason::StaleRootManifest)
+        );
+
+        // Old-root Tier::Low AND Tier::Medium chains from carried-forward presenter are grandfathered!
+        for (req_id, tier) in [(1304, Tier::Low), (1305, Tier::Medium)] {
+            let meta = InvokeMeta::new(req_id, 1, tier);
+            let bundle = fx.bundle_for_chain(
+                &meta,
+                vec![fx.d1_e0.clone(), fx.d2_e0.clone()],
+                PRESENTER_DID,
+            );
+            let out = presenter
+                .invoke_cold(responder.endpoint_id(), meta, &bundle)
+                .await
+                .expect("old-root grandfathered invoke");
+            assert_eq!(
+                out.receipt.decision,
+                DecisionKind::Permit,
+                "old-root {tier:?} chain should be grandfathered until natural expiry"
+            );
+        }
+
+        // New-root Tier::High chain is immediately Permitted!
+        let new_high_meta = InvokeMeta::new(1306, 1, Tier::High);
+        let new_high_bundle = fx.bundle_for_chain(
+            &new_high_meta,
+            fx.new_root_chain(&fx.kp_root1),
+            PRESENTER_DID,
+        );
+        let new_high_out = presenter
+            .invoke_cold(responder.endpoint_id(), new_high_meta, &new_high_bundle)
+            .await
+            .expect("new-root high invoke");
+        assert_eq!(new_high_out.receipt.decision, DecisionKind::Permit);
+
+        // Bounded gossip key overlap:
+        // responder is now on gossip_key_e1 (with gossip_key_e0 in bounded overlap through cp 12).
+        // monitor is still on gossip_key_e0 and broadcasts a pre-rotation revocation -> decrypts via overlap!
+        assert_eq!(responder.gossip_key_ring_snapshot().overlap_keys().len(), 1);
+        let mut version_rx = responder.gossip().subscribe_state_version();
+        let rev_overlap = SignedRevocation::sign(
+            &fx.kp_monitor,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(7777),
+                issuer: MONITOR_DID,
+                timestamp: NOW_TS,
+            },
+        )
+        .expect("sign overlap rev");
+        monitor
+            .broadcast_revocation(rev_overlap)
+            .await
+            .expect("broadcast pre-rotation revocation");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if responder.state_snapshot().revoked_dids.contains(&7777)
+                    && responder.gossip().metrics().overlap_key_decryptions >= 1
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("overlap pre-rotation gossip did not converge");
+
+        // Advance responder past the bounded overlap window (10 + 2 = 12 -> 13):
+        // old gossip_key_e0 is now evicted and subsequent old-key envelopes fail closed!
+        responder
+            .advance_checkpoint_epoch(13)
+            .expect("advance past overlap");
+        assert!(
+            responder
+                .gossip_key_ring_snapshot()
+                .overlap_keys()
+                .is_empty()
+        );
+
+        let prev_rejected = responder.gossip().metrics().rejected_invalid_messages;
+        let _ = version_rx.borrow_and_update();
+        let rev_expired_key = SignedRevocation::sign(
+            &fx.kp_monitor,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(8888),
+                issuer: MONITOR_DID,
+                timestamp: NOW_TS + 1,
+            },
+        )
+        .expect("sign post-overlap rev");
+        monitor
+            .broadcast_revocation(rev_expired_key)
+            .await
+            .expect("broadcast retired-key rev");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if responder.gossip().metrics().rejected_invalid_messages > prev_rejected {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("expired overlap key rejection not observed");
+        assert!(!responder.state_snapshot().revoked_dids.contains(&8888));
+
+        other_peer.shutdown().await.expect("shutdown other_peer");
+        presenter.shutdown().await.expect("shutdown presenter");
+        monitor.shutdown().await.expect("shutdown monitor");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 14: Guardian-quorum recovery rejects homogeneous device-only and human-only subsets,
+/// enforces `recovery_delay_epochs` (72 checkpoints, `RecoveryPending` on Tier::High), and
+/// activates cleanly once unvetoed delay elapses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_guardian_quorum_enforces_mixed_human_device_and_delay() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = RootRecoveryFixture::new(14, 100);
+        let lookup = MemoryLookup::new();
+
+        let responder = fx
+            .spawn_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(responder.endpoint_addr());
+        let presenter = fx
+            .spawn_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        let kp_recovered = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 214));
+        let keep_dids = fx.default_keep_dids();
+        let m1 = fx.build_epoch1_manifest(
+            &kp_recovered,
+            &fx.kp_root2.public_key_bytes(),
+            &keep_dids,
+            b"epoch-1-recovery",
+        );
+        let m1_cid = m1.manifest_cid().expect("m1 cid");
+
+        let sign_approval = |kp: &DaemonKeypair| {
+            SignedGuardianApproval::sign(
+                kp,
+                GuardianApprovalBody {
+                    guardian: kp.did(),
+                    target_epoch: 1,
+                    target_manifest_cid: m1_cid,
+                },
+            )
+            .expect("sign guardian approval")
+        };
+
+        // 1) Device-only quorum (2 >= threshold, 0 Human) MUST be rejected!
+        let dev_only = GuardianRecoveryProposal {
+            prev_epoch: 0,
+            prev_manifest_cid: fx.genesis_manifest.manifest_cid(),
+            new_manifest: m1.clone(),
+            approvals: vec![sign_approval(&fx.kp_gd1), sign_approval(&fx.kp_gd2)],
+            initiated_at_checkpoint_epoch: 100,
+        };
+        assert!(matches!(
+            responder.propose_guardian_recovery(&dev_only),
+            Err(RootRecoveryError::HomogeneousGuardianQuorum {
+                has_human: false,
+                has_device: true
+            })
+        ));
+
+        // 2) Human-only quorum (2 >= threshold, 0 Device) MUST be rejected!
+        let human_only = GuardianRecoveryProposal {
+            prev_epoch: 0,
+            prev_manifest_cid: fx.genesis_manifest.manifest_cid(),
+            new_manifest: m1.clone(),
+            approvals: vec![sign_approval(&fx.kp_gh1), sign_approval(&fx.kp_gh2)],
+            initiated_at_checkpoint_epoch: 100,
+        };
+        assert!(matches!(
+            responder.propose_guardian_recovery(&human_only),
+            Err(RootRecoveryError::HomogeneousGuardianQuorum {
+                has_human: true,
+                has_device: false
+            })
+        ));
+
+        // 3) Mixed Human + Device quorum enters 72-checkpoint delay window (100 -> 172).
+        let mixed = GuardianRecoveryProposal {
+            prev_epoch: 0,
+            prev_manifest_cid: fx.genesis_manifest.manifest_cid(),
+            new_manifest: m1,
+            approvals: vec![sign_approval(&fx.kp_gh1), sign_approval(&fx.kp_gd1)],
+            initiated_at_checkpoint_epoch: 100,
+        };
+        let pending = responder
+            .propose_guardian_recovery(&mixed)
+            .expect("accept mixed guardian recovery");
+        assert!(matches!(
+            pending,
+            RootTransitionOutcome::GuardianRecoveryPending {
+                target_epoch: 1,
+                start_epoch: 100,
+                ready_at_epoch: 172,
+                verified_guardians: 2,
+                ..
+            }
+        ));
+
+        // During delay (cp = 100 and cp = 171): Tier::High denied RecoveryPending, finalize rejected!
+        responder
+            .advance_checkpoint_epoch(171)
+            .expect("advance to 171");
+        assert!(matches!(
+            responder.finalize_guardian_recovery(),
+            Err(RootRecoveryError::RecoveryDelayNotElapsed {
+                current_epoch: 171,
+                ready_at_epoch: 172
+            })
+        ));
+        let high_during = InvokeMeta::new(1401, 1, Tier::High);
+        let bundle_during = fx.bundle_for_chain(
+            &high_during,
+            vec![fx.d1_e0.clone(), fx.d2_e0.clone()],
+            PRESENTER_DID,
+        );
+        let out_during = presenter
+            .invoke_cold(responder.endpoint_id(), high_during, &bundle_during)
+            .await
+            .expect("invoke during recovery delay");
+        assert_eq!(out_during.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            out_during.receipt.deny_reason,
+            Some(DenyReason::RecoveryPending)
+        );
+
+        // Advance to cp = 172 (100 + 72): recovery activates cleanly!
+        responder
+            .advance_checkpoint_epoch(172)
+            .expect("advance to 172");
+        let activated = responder
+            .finalize_guardian_recovery()
+            .expect("finalize unvetoed guardian recovery");
+        assert!(matches!(
+            activated,
+            RootTransitionOutcome::GuardianRecoveryActivated { new_epoch: 1, .. }
+        ));
+        assert_eq!(responder.active_root_epoch(), 1);
+        assert!(!responder.state_snapshot().recovery_pending);
+
+        // New recovered root Tier::High chain is now Permitted over live QUIC!
+        let high_after = InvokeMeta::new(1402, 1, Tier::High);
+        let bundle_after =
+            fx.bundle_for_chain(&high_after, fx.new_root_chain(&kp_recovered), PRESENTER_DID);
+        let out_after = presenter
+            .invoke_cold(responder.endpoint_id(), high_after, &bundle_after)
+            .await
+            .expect("invoke after recovery activation");
+        assert_eq!(out_after.receipt.decision, DecisionKind::Permit);
+
+        presenter.shutdown().await.expect("shutdown presenter");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 15: Active old-root `RecoveryVeto` (propagated via 256 B blinded gossip) burns the pending
+/// recovery attempt, records `RootFaultEvidence`, rejects immediate retry during `veto_cooldown_epochs`,
+/// rejects replay of the burned proposal CID, and allows fresh re-initiation after cooldown elapses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_root_veto_burns_recovery_and_enforces_cooldown() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = RootRecoveryFixture::new(15, 100);
+        let lookup = MemoryLookup::new();
+
+        let responder = fx
+            .spawn_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let monitor = fx
+            .spawn_node(
+                MONITOR_DID,
+                fx.seed_monitor,
+                lookup.clone(),
+                vec![responder.endpoint_id()],
+            )
+            .await;
+        lookup.add_endpoint_info(monitor.endpoint_addr());
+
+        let presenter = fx
+            .spawn_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        wait_for_neighbor_up(&responder).await;
+        wait_for_neighbor_up(&monitor).await;
+
+        let kp_rec_a = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 215));
+        let keep_dids = fx.default_keep_dids();
+        let m1_a = fx.build_epoch1_manifest(
+            &kp_rec_a,
+            &fx.kp_root2.public_key_bytes(),
+            &keep_dids,
+            b"epoch-1-rec-a",
+        );
+        let m1_a_cid = m1_a.manifest_cid().expect("m1_a cid");
+
+        let prop_a = GuardianRecoveryProposal {
+            prev_epoch: 0,
+            prev_manifest_cid: fx.genesis_manifest.manifest_cid(),
+            new_manifest: m1_a,
+            approvals: vec![
+                SignedGuardianApproval::sign(
+                    &fx.kp_gh1,
+                    GuardianApprovalBody {
+                        guardian: GUARDIAN_HUMAN_1_DID,
+                        target_epoch: 1,
+                        target_manifest_cid: m1_a_cid,
+                    },
+                )
+                .expect("gh1"),
+                SignedGuardianApproval::sign(
+                    &fx.kp_gd1,
+                    GuardianApprovalBody {
+                        guardian: GUARDIAN_DEVICE_1_DID,
+                        target_epoch: 1,
+                        target_manifest_cid: m1_a_cid,
+                    },
+                )
+                .expect("gd1"),
+            ],
+            initiated_at_checkpoint_epoch: 100,
+        };
+        responder
+            .propose_guardian_recovery(&prop_a)
+            .expect("propose recovery A");
+        assert!(responder.state_snapshot().recovery_pending);
+
+        // Active old root signs RecoveryVeto at checkpoint epoch 110 (inside 100..172)
+        // and gossips it inside an exact 256 B BlindedGossipEnvelope!
+        let veto = SignedRecoveryVeto::sign(
+            &fx.kp_root0,
+            RecoveryVetoBody {
+                root_did: ROOT_DID,
+                epoch: 0,
+                target_manifest_cid: m1_a_cid,
+                veto_checkpoint_epoch: 110,
+            },
+        )
+        .expect("sign recovery veto");
+
+        let veto_env = monitor
+            .gossip()
+            .seal_delta(&GossipDelta::RecoveryVetoNotice(veto))
+            .expect("seal veto");
+        let raw_veto = veto_env.to_bytes();
+        assert_eq!(raw_veto.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(raw_veto.len(), 256);
+        assert!(
+            !raw_veto.windows(32).any(|w| w == m1_a_cid.as_bytes()),
+            "256 B veto envelope must not expose target_manifest_cid in cleartext"
+        );
+
+        let mut version_rx = responder.gossip().subscribe_state_version();
+        monitor
+            .broadcast_recovery_veto(veto)
+            .await
+            .expect("broadcast veto");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if !responder.state_snapshot().recovery_pending
+                    && responder.state_snapshot().last_veto_epoch == Some(110)
+                    && responder.gossip().metrics().applied_recovery_vetoes >= 1
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("recovery veto did not converge via 256 B blinded gossip");
+
+        // RootFaultEvidence was raised on responder, and active root Tier::High resumes Permit!
+        assert_eq!(responder.root_fault_evidence().len(), 1);
+        assert!(!responder.state_snapshot().root_equivocated);
+        let high_resumed = InvokeMeta::new(1501, 1, Tier::High);
+        let bundle_resumed = fx.bundle_for_chain(
+            &high_resumed,
+            vec![fx.d1_e0.clone(), fx.d2_e0.clone()],
+            PRESENTER_DID,
+        );
+        let out_resumed = presenter
+            .invoke_cold(responder.endpoint_id(), high_resumed, &bundle_resumed)
+            .await
+            .expect("invoke after veto");
+        assert_eq!(out_resumed.receipt.decision, DecisionKind::Permit);
+
+        // Fresh proposal B during cooldown (110 + 23 = 133 < 134) MUST be rejected!
+        let kp_rec_b = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 216));
+        let m1_b = fx.build_epoch1_manifest(
+            &kp_rec_b,
+            &fx.kp_root2.public_key_bytes(),
+            &keep_dids,
+            b"epoch-1-rec-b",
+        );
+        let m1_b_cid = m1_b.manifest_cid().expect("m1_b cid");
+        let make_prop_b = |init_ep: u64| GuardianRecoveryProposal {
+            prev_epoch: 0,
+            prev_manifest_cid: fx.genesis_manifest.manifest_cid(),
+            new_manifest: m1_b.clone(),
+            approvals: vec![
+                SignedGuardianApproval::sign(
+                    &fx.kp_gh2,
+                    GuardianApprovalBody {
+                        guardian: GUARDIAN_HUMAN_2_DID,
+                        target_epoch: 1,
+                        target_manifest_cid: m1_b_cid,
+                    },
+                )
+                .expect("gh2"),
+                SignedGuardianApproval::sign(
+                    &fx.kp_gd2,
+                    GuardianApprovalBody {
+                        guardian: GUARDIAN_DEVICE_2_DID,
+                        target_epoch: 1,
+                        target_manifest_cid: m1_b_cid,
+                    },
+                )
+                .expect("gd2"),
+            ],
+            initiated_at_checkpoint_epoch: init_ep,
+        };
+
+        responder
+            .advance_checkpoint_epoch(133)
+            .expect("advance to 133");
+        assert!(matches!(
+            responder.propose_guardian_recovery(&make_prop_b(133)),
+            Err(RootRecoveryError::VetoCooldownActive {
+                last_veto_epoch: 110,
+                cooldown_epochs: 24,
+                current_epoch: 133
+            })
+        ));
+
+        // Advance to 134 (110 + 24, cooldown elapsed):
+        // - Replaying burned proposal A is strictly rejected (RecoveryAttemptBurned).
+        // - Fresh proposal B succeeds cleanly!
+        responder
+            .advance_checkpoint_epoch(134)
+            .expect("advance to 134");
+        let mut replay_a = prop_a;
+        replay_a.initiated_at_checkpoint_epoch = 134;
+        assert!(matches!(
+            responder.propose_guardian_recovery(&replay_a),
+            Err(RootRecoveryError::RecoveryAttemptBurned { .. })
+        ));
+        let reinit = responder
+            .propose_guardian_recovery(&make_prop_b(134))
+            .expect("re-initiate recovery after cooldown");
+        assert!(matches!(
+            reinit,
+            RootTransitionOutcome::GuardianRecoveryPending {
+                start_epoch: 134,
+                ready_at_epoch: 206,
+                ..
+            }
+        ));
+
+        presenter.shutdown().await.expect("shutdown presenter");
+        monitor.shutdown().await.expect("shutdown monitor");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 16: Same-epoch conflicting valid manifests set `root_equivocated = true`, gossip
+/// `RootFaultEvidence` in exact 256 B `BlindedGossipEnvelope`, freeze `Tier::High` with
+/// `DenyReason::RootEquivocation`, reject rollback (`RootEpochRollback`), and verify
+/// split-brain partition healing to a higher verified `root_epoch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_root_equivocation_freezes_tier_high_and_rejects_rollback() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = RootRecoveryFixture::new(16, 20);
+        let lookup = MemoryLookup::new();
+
+        let responder = fx
+            .spawn_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let monitor = fx
+            .spawn_node(
+                MONITOR_DID,
+                fx.seed_monitor,
+                lookup.clone(),
+                vec![responder.endpoint_id()],
+            )
+            .await;
+        lookup.add_endpoint_info(monitor.endpoint_addr());
+
+        let presenter = fx
+            .spawn_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        let partition_peer = fx
+            .spawn_node(OTHER_PEER_DID, fx.seed_other_peer, lookup.clone(), vec![])
+            .await;
+
+        wait_for_neighbor_up(&responder).await;
+        wait_for_neighbor_up(&monitor).await;
+
+        // 1) Rotate responder & monitor cleanly from epoch 0 -> epoch 1.
+        let keep_dids = fx.default_keep_dids();
+        let m1_a = fx.build_epoch1_manifest(
+            &fx.kp_root1,
+            &fx.kp_root2.public_key_bytes(),
+            &keep_dids,
+            b"epoch-1a",
+        );
+        let rot_1a =
+            RootSuccessorRotation::sign(&fx.kp_root1, 0, fx.genesis_manifest.manifest_cid(), m1_a)
+                .expect("sign rot 1a");
+
+        responder
+            .apply_successor_rotation(&rot_1a)
+            .expect("responder epoch 0 -> 1");
+        monitor
+            .apply_successor_rotation(&rot_1a)
+            .expect("monitor epoch 0 -> 1");
+
+        // 2) Split-brain partition peer (at epoch 0) heals automatically to verified epoch 1!
+        assert_eq!(partition_peer.active_root_epoch(), 0);
+        let healed = partition_peer
+            .heal_partition_with_transitions(&[RootTransitionBundle::Successor(rot_1a.clone())])
+            .expect("heal partition peer to epoch 1");
+        assert!(matches!(
+            healed,
+            RootTransitionOutcome::PartitionHealed {
+                from_epoch: 0,
+                to_epoch: 1,
+                ..
+            }
+        ));
+        assert_eq!(partition_peer.active_root_epoch(), 1);
+
+        // 3) Rollback to epoch 0 MUST be rejected fail-closed both locally AND over live QUIC!
+        let mut rollback_meta = InvokeMeta::new(1601, 1, Tier::High);
+        rollback_meta.manifest_epoch = Some(0);
+        let new_chain = fx.new_root_chain(&fx.kp_root1);
+        let rollback_bundle = fx.bundle_for_chain(&rollback_meta, new_chain.clone(), PRESENTER_DID);
+        let rollback_out = presenter
+            .invoke_cold(responder.endpoint_id(), rollback_meta, &rollback_bundle)
+            .await
+            .expect("rollback invoke");
+        assert_eq!(rollback_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            rollback_out.receipt.deny_reason,
+            Some(DenyReason::RootEpochRollback)
+        );
+
+        // 4) Conflicting valid manifest at the SAME epoch 1 triggers root_equivocated = true!
+        let kp_alt_next = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 219));
+        let m1_b = fx.build_epoch1_manifest(
+            &fx.kp_root1,
+            &kp_alt_next.public_key_bytes(),
+            &keep_dids,
+            b"epoch-1b-conflict",
+        );
+        let eq_outcome = monitor
+            .ingest_root_manifest(&m1_b)
+            .expect("detect same-epoch root equivocation");
+        let evidence = match eq_outcome {
+            RootTransitionOutcome::EquivocationDetected { evidence } => evidence,
+            other => panic!("expected EquivocationDetected, got {other:?}"),
+        };
+        assert!(monitor.state_snapshot().root_equivocated);
+
+        // Broadcast RootFaultEvidence inside exact 256 B BlindedGossipEnvelope (zero cleartext)!
+        let signed_rf = SignedRootFaultEvidence::sign(&fx.kp_monitor, evidence, true, NOW_TS)
+            .expect("sign root fault evidence");
+        let rf_env = monitor
+            .gossip()
+            .seal_delta(&GossipDelta::RootFaultEvidenceNotice(signed_rf))
+            .expect("seal root fault");
+        let raw_rf = rf_env.to_bytes();
+        assert_eq!(raw_rf.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(raw_rf.len(), 256);
+        assert!(
+            !raw_rf
+                .windows(8)
+                .any(|w| w == evidence.manifest_hash1.to_le_bytes()),
+            "256 B root fault envelope must hide manifest_hash1"
+        );
+
+        let mut version_rx = responder.gossip().subscribe_state_version();
+        monitor
+            .broadcast_root_fault_evidence(signed_rf)
+            .await
+            .expect("broadcast root fault evidence");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if responder.state_snapshot().root_equivocated
+                    && responder.gossip().metrics().applied_root_faults >= 1
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("root equivocation fault did not converge via 256 B blinded gossip");
+
+        // 5) Tier::High is frozen with DenyReason::RootEquivocation; equal-epoch conflict never auto-resolves.
+        let frozen_meta = InvokeMeta::new(1602, 1, Tier::High);
+        let frozen_bundle = fx.bundle_for_chain(&frozen_meta, new_chain, PRESENTER_DID);
+        let frozen_out = presenter
+            .invoke_cold(responder.endpoint_id(), frozen_meta, &frozen_bundle)
+            .await
+            .expect("invoke while root equivocated");
+        assert_eq!(frozen_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            frozen_out.receipt.deny_reason,
+            Some(DenyReason::RootEquivocation)
+        );
+        assert!(matches!(
+            responder.heal_partition_with_transitions(&[RootTransitionBundle::Successor(rot_1a)]),
+            Err(RootRecoveryError::RootEquivocated)
+        ));
+
+        partition_peer
+            .shutdown()
+            .await
+            .expect("shutdown partition_peer");
+        presenter.shutdown().await.expect("shutdown presenter");
+        monitor.shutdown().await.expect("shutdown monitor");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 17: A faulty holder of the current root key cannot rotate past the mandatory BLAKE3
+/// `successor_commitment` to an arbitrary key; the legitimate owner wins immediately (`0` delay)
+/// via pre-committed successor reveal without needing the old root's signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_faulty_root_cannot_rotate_past_successor_commitment() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = RootRecoveryFixture::new(17, 50);
+        let lookup = MemoryLookup::new();
+
+        let responder = fx
+            .spawn_node(RESPONDER_DID, fx.seed_responder, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(responder.endpoint_addr());
+        let presenter = fx
+            .spawn_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        let keep_dids = fx.default_keep_dids();
+
+        // 1) Faulty holder of current root key `kp_root0` attempts to rotate to an arbitrary
+        //    replacement key `kp_arbitrary` (even with `kp_root0` counter-signature!).
+        let kp_arbitrary = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 240));
+        let kp_arb_next = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, 241));
+        let faulty_m1 = fx.build_epoch1_manifest(
+            &kp_arbitrary,
+            &kp_arb_next.public_key_bytes(),
+            &keep_dids,
+            b"faulty-epoch-1",
+        );
+        let faulty_rot = RootSuccessorRotation::sign(
+            &kp_arbitrary,
+            0,
+            fx.genesis_manifest.manifest_cid(),
+            faulty_m1,
+        )
+        .expect("sign faulty rotation")
+        .with_prev_root_countersig(&fx.kp_root0)
+        .expect("sign with current root");
+
+        let err = responder
+            .apply_successor_rotation(&faulty_rot)
+            .expect_err("arbitrary key not matching successor_commitment must fail closed");
+        assert!(matches!(
+            err,
+            RootRecoveryError::SuccessorCommitmentMismatch
+        ));
+        assert_eq!(responder.active_root_epoch(), 0);
+
+        // 2) Legitimate owner holding offline pre-committed successor `kp_root1` wins immediately
+        //    (0 delay, without needing `kp_root0`'s counter-signature!).
+        let owner_m1 = fx.build_epoch1_manifest(
+            &fx.kp_root1,
+            &fx.kp_root2.public_key_bytes(),
+            &keep_dids,
+            b"owner-epoch-1",
+        );
+        let owner_rot = RootSuccessorRotation::sign(
+            &fx.kp_root1,
+            0,
+            fx.genesis_manifest.manifest_cid(),
+            owner_m1,
+        )
+        .expect("sign owner successor reveal");
+        assert!(owner_rot.sig_by_prev_root.is_none());
+
+        let out = responder
+            .apply_successor_rotation(&owner_rot)
+            .expect("owner pre-committed successor reveal wins instantly");
+        assert!(matches!(
+            out,
+            RootTransitionOutcome::SuccessorRotated { new_epoch: 1, .. }
+        ));
+        assert_eq!(responder.active_root_epoch(), 1);
+
+        // 3) Faulty holder's old-root Tier::High chain is immediately denied StaleRootManifest,
+        //    while owner's new-root Tier::High chain is Permitted!
+        let old_meta = InvokeMeta::new(1701, 1, Tier::High);
+        let old_bundle = fx.bundle_for_chain(
+            &old_meta,
+            vec![fx.d1_e0.clone(), fx.d2_e0.clone()],
+            PRESENTER_DID,
+        );
+        let old_res = presenter
+            .invoke_cold(responder.endpoint_id(), old_meta, &old_bundle)
+            .await
+            .expect("old-root high invoke");
+        assert_eq!(old_res.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            old_res.receipt.deny_reason,
+            Some(DenyReason::StaleRootManifest)
+        );
+
+        let new_meta = InvokeMeta::new(1702, 1, Tier::High);
+        let new_bundle =
+            fx.bundle_for_chain(&new_meta, fx.new_root_chain(&fx.kp_root1), PRESENTER_DID);
+        let new_res = presenter
+            .invoke_cold(responder.endpoint_id(), new_meta, &new_bundle)
+            .await
+            .expect("owner new-root high invoke");
+        assert_eq!(new_res.receipt.decision, DecisionKind::Permit);
+
+        presenter.shutdown().await.expect("shutdown presenter");
         responder.shutdown().await.expect("shutdown responder");
     })
     .await

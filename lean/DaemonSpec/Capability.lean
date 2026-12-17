@@ -149,21 +149,21 @@ theorem chainScopeAttenuated_mem {root : Delegation} {rest : List Delegation}
     ∀ d ∈ root :: rest, Scope.sub d.scope root.scope = true :=
   chainAdj_mem (R := fun a b => Scope.sub a.scope b.scope = true)
     (fun x => Scope.sub_refl x.scope) Scope.sub_trans chainScopeAttenuated
-    (fun _ _ _ h => (Bool.and_eq_true _ _).mp (by exact h)) hAtt
+    (fun _ _ _ h => bool_and_eq_true (by exact h)) hAtt
 
 theorem chainNotBeforeMonotonic_mem {root : Delegation} {rest : List Delegation}
     (hMono : chainNotBeforeMonotonic (root :: rest) = true) :
     ∀ d ∈ root :: rest, d.notBefore ≥ root.notBefore :=
   chainAdj_mem (R := fun a b => a.notBefore ≥ b.notBefore)
     (fun _ => Nat.le_refl _) (fun h1 h2 => Nat.le_trans h2 h1) chainNotBeforeMonotonic
-    (fun _ _ _ h => let ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp (by exact h); ⟨of_decide_eq_true h1, h2⟩) hMono
+    (fun _ _ _ h => let ⟨h1, h2⟩ := bool_and_eq_true (by exact h); ⟨of_decide_eq_true h1, h2⟩) hMono
 
 theorem chainExpiryMonotonic_mem {root : Delegation} {rest : List Delegation}
     (hMono : chainExpiryMonotonic (root :: rest) = true) :
     ∀ d ∈ root :: rest, d.expiry ≤ root.expiry :=
   chainAdj_mem (R := fun a b => a.expiry ≤ b.expiry)
     (fun _ => Nat.le_refl _) Nat.le_trans chainExpiryMonotonic
-    (fun _ _ _ h => let ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp (by exact h); ⟨of_decide_eq_true h1, h2⟩) hMono
+    (fun _ _ _ h => let ⟨h1, h2⟩ := bool_and_eq_true (by exact h); ⟨of_decide_eq_true h1, h2⟩) hMono
 
 theorem validChain_iff_validateChain_none
     (oracle : VerifyOracle) (st : NodeState) (chain : List Delegation)
@@ -175,11 +175,6 @@ theorem validChain_iff_validateChain_none
   | none => exact ⟨fun _ => rfl, fun _ => rfl⟩
   | some _ => exact ⟨(fun h => nomatch h), (fun h => nomatch h)⟩
 
-private theorem eq_true_of_not_neg {b : Bool} (h : ¬ (!b) = true) : b = true := by
-  cases b with
-  | false => exact absurd rfl h
-  | true => rfl
-
 theorem validateChain_none_monotonic
     {oracle : VerifyOracle} {st : NodeState} {chain : List Delegation}
     {invoker : Did} {requiredScope : Scope} {now : Timestamp}
@@ -188,19 +183,13 @@ theorem validateChain_none_monotonic
     chainExpiryMonotonic chain = true ∧
     chainScopeAttenuated chain = true := by
   unfold validateChain at h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
+  have h := (ite_some_eq_none (ite_some_eq_none (ite_some_eq_none (ite_some_eq_none
+    (ite_some_eq_none (ite_some_eq_none (ite_some_eq_none h).2).2).2).2).2).2).2
   let ⟨hNb, h⟩ := ite_some_eq_none h
   let ⟨hExp, h⟩ := ite_some_eq_none h
-  let ⟨hSc, _⟩ := ite_some_eq_none h
-  exact ⟨((Bool.and_eq_true _ _).mp (eq_true_of_not_neg hNb)).2,
-         ((Bool.and_eq_true _ _).mp (eq_true_of_not_neg hExp)).2,
-         ((Bool.and_eq_true _ _).mp (eq_true_of_not_neg hSc)).1⟩
+  exact ⟨(bool_and_eq_true (eq_true_of_not_neg hNb)).2,
+         (bool_and_eq_true (eq_true_of_not_neg hExp)).2,
+         (bool_and_eq_true (eq_true_of_not_neg (ite_some_eq_none h).1)).1⟩
 
 theorem validateChain_isSome_of_revokedCid
     {oracle : VerifyOracle} {st : NodeState} {chain : List Delegation}

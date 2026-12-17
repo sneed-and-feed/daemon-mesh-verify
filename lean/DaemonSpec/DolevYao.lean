@@ -34,11 +34,20 @@ inductive SignedPayload where
 private def fnvOffsetBasis : UInt64 := 14695981039346656037
 private def fnvPrime : UInt64 := 1099511628211
 
+/-- Pure 8-bit structural XOR (zero axioms, bit-identical to `Nat.xor` on bytes). -/
+private def xorBits : Nat → Nat → Nat → Nat
+  | 0, _, _ => 0
+  | k + 1, a, b =>
+      (if a % 2 == b % 2 then 0 else 1) + 2 * xorBits k (a / 2) (b / 2)
+
 /-- Mix a `UInt64` byte-by-byte little-endian into a running 64-bit FNV-1a state.
-Uses `Nat.xor` and `% 256` to avoid `BitVec`/`Quot.sound` axioms while staying bit-identical. -/
+Zero-axiom pure `Nat` arithmetic, bit-identical to byte-wise `UInt64` FNV-1a. -/
 def fnvMixU64 (acc v : UInt64) : UInt64 :=
   [0, 8, 16, 24, 32, 40, 48, 56].foldl
-    (fun h shift => UInt64.ofNat (Nat.xor h.toNat ((v.toNat >>> shift) % 256)) * fnvPrime) acc
+    (fun h shift =>
+      let n := h.toNat
+      UInt64.ofNat ((n / 256) * 256 + xorBits 8 (n % 256) ((v.toNat >>> shift) % 256)) * fnvPrime)
+    acc
 
 def fnvMixNat (acc : UInt64) (n : Nat) : UInt64 :=
   fnvMixU64 acc (UInt64.ofNat n)
@@ -169,7 +178,7 @@ inductive CanSynthesizePresence (model : AdversaryModel) : Option UserPresenceAt
 def listOracle (validSigs : List (Did × Hash)) : VerifyOracle :=
   fun d h => validSigs.any (fun p => p.1 == d && p.2 == h)
 
-/-! ### Shared Constructive Proof Helpers (Zero `Classical.choice`, Zero `Quot.sound`) -/
+/-! ### Shared Constructive Proof Helpers (Zero Axioms) -/
 
 theorem nat_beq_refl : ∀ n : Nat, (n == n) = true
   | 0 => rfl
@@ -180,31 +189,40 @@ scoped instance (priority := high) natLawfulBEq : LawfulBEq Nat where
   eq_of_beq := Nat.eq_of_beq_eq_true
   rfl := nat_beq_refl _
 
-theorem bne_eq_true_iff {α : Type} [BEq α] [LawfulBEq α] {a b : α} : (a != b) = true ↔ a ≠ b := by
-  constructor
-  · intro h heq; rw [heq, bne, beq_self_eq_true] at h; cases h
-  · intro hne; cases h : (a == b) with | false => simp only [bne, h, Bool.not_false] | true => exact absurd (eq_of_beq h) hne
+theorem bool_and_eq_true : ∀ {a b : Bool}, (a && b) = true → a = true ∧ b = true | true, true, _ => ⟨rfl, rfl⟩
+theorem bool_not_eq_true : ∀ {b : Bool}, (!b) = true → b = false | false, _ => rfl
+theorem eq_true_of_not_neg : ∀ {b : Bool}, (!b) ≠ true → b = true | true, _ => rfl | false, h => absurd rfl h
+
+theorem eq_of_bne_false {α : Type} [BEq α] [LawfulBEq α] {a b : α} (h : (a != b) = false) : a = b := by
+  unfold bne at h; cases hb : (a == b) with | true => exact eq_of_beq hb | false => rw [hb] at h; cases h
+
+theorem bne_eq_true_iff {α : Type} [BEq α] [LawfulBEq α] {a b : α} : (a != b) = true ↔ a ≠ b :=
+  ⟨fun h heq => (by unfold bne at h; rw [heq, beq_self_eq_true] at h; cases h),
+   fun hne => (by unfold bne; cases h : (a == b) with | false => rfl | true => exact absurd (eq_of_beq h) hne)⟩
 
 theorem all_eq_true_iff {α : Type} {p : α → Bool} : ∀ {xs : List α}, xs.all p = true ↔ ∀ x ∈ xs, p x = true
   | [] => ⟨(fun _ _ h => nomatch h), fun _ => rfl⟩
   | x :: xs =>
     ⟨fun h y hy => by
-      cases hx : p x <;> simp only [List.all_cons, hx, Bool.false_and, Bool.true_and] at h
-      · cases h
-      · cases hy with | head => exact hx | tail _ hm => exact all_eq_true_iff.mp h y hm,
-     fun h => by simp only [List.all_cons, h x (.head _), all_eq_true_iff.mpr fun y hy => h y (.tail _ hy), Bool.and_self]⟩
+      let ⟨hx, hr⟩ := bool_and_eq_true (a := p x) (b := xs.all p) h
+      cases hy with | head => exact hx | tail _ hm => exact all_eq_true_iff.mp hr y hm,
+     fun h => by
+      change (p x && xs.all p) = true
+      rw [h x (.head _), all_eq_true_iff.mpr fun y hy => h y (.tail _ hy)]; rfl⟩
 
 theorem any_eq_true_iff {α : Type} {p : α → Bool} : ∀ {xs : List α}, xs.any p = true ↔ ∃ x ∈ xs, p x = true
   | [] => ⟨(fun h => nomatch h), (fun ⟨_, h, _⟩ => nomatch h)⟩
   | x :: xs =>
     ⟨fun h => by
-      cases hx : p x <;> simp only [List.any_cons, hx, Bool.false_or, Bool.true_or] at h
-      · let ⟨y, hy, hpy⟩ := any_eq_true_iff.mp h; exact ⟨y, .tail _ hy, hpy⟩
-      · exact ⟨x, .head _, hx⟩,
+      change (p x || xs.any p) = true at h
+      cases hx : p x with
+      | true => exact ⟨x, .head _, hx⟩
+      | false => rw [hx] at h; let ⟨y, hy, hpy⟩ := any_eq_true_iff.mp h; exact ⟨y, .tail _ hy, hpy⟩,
      fun ⟨y, hy, hpy⟩ => by
+      change (p x || xs.any p) = true
       cases hy with
-      | head => simp only [List.any_cons, hpy, Bool.true_or]
-      | tail _ hm => simp only [List.any_cons, any_eq_true_iff.mpr ⟨y, hm, hpy⟩, Bool.or_true]⟩
+      | head => rw [hpy]; rfl
+      | tail _ hm => rw [any_eq_true_iff.mpr ⟨y, hm, hpy⟩]; cases p x <;> rfl⟩
 
 theorem contains_eq_true_iff {α : Type} [BEq α] [LawfulBEq α] {xs : List α} {a : α} :
     xs.contains a = true ↔ a ∈ xs := by
@@ -212,11 +230,14 @@ theorem contains_eq_true_iff {α : Type} [BEq α] [LawfulBEq α] {xs : List α} 
   induction xs with
   | nil => exact ⟨(fun h => nomatch h), (fun h => nomatch h)⟩
   | cons x rest ih =>
-      simp only [List.elem_cons]
+      change (match a == x with | true => true | false => rest.elem a) = true ↔ _
       cases h : (a == x) with
       | true => exact ⟨fun _ => eq_of_beq h ▸ .head _, fun _ => rfl⟩
       | false => exact ⟨fun hr => .tail _ (ih.mp hr), fun hm => by
           cases hm with | head => rw [beq_self_eq_true] at h; cases h | tail _ hmr => exact ih.mpr hmr⟩
+
+theorem not_mem_of_contains_false {α : Type} [BEq α] [LawfulBEq α] {xs : List α} {a : α}
+    (h : xs.contains a = false) : a ∉ xs := fun hIn => by rw [contains_eq_true_iff.mpr hIn] at h; cases h
 
 theorem mem_map_iff {α β : Type} {f : α → β} {b : β} : ∀ {xs : List α}, b ∈ xs.map f ↔ ∃ a ∈ xs, f a = b
   | [] => ⟨(fun h => nomatch h), (fun ⟨_, h, _⟩ => nomatch h)⟩
@@ -224,6 +245,33 @@ theorem mem_map_iff {α β : Type} {f : α → β} {b : β} : ∀ {xs : List α}
     ⟨fun h => by cases h with | head => exact ⟨x, .head _, rfl⟩ | tail _ hm =>
         let ⟨a, ha, hfa⟩ := mem_map_iff.mp hm; exact ⟨a, .tail _ ha, hfa⟩,
      fun ⟨a, ha, hfa⟩ => by cases ha with | head => exact hfa ▸ .head _ | tail _ hm => exact .tail _ (mem_map_iff.mpr ⟨a, hm, hfa⟩)⟩
+
+theorem mem_filter_iff {α : Type} {p : α → Bool} {a : α} :
+    ∀ {xs : List α}, a ∈ xs.filter p ↔ a ∈ xs ∧ p a = true
+  | [] => ⟨(fun h => nomatch h), (fun ⟨h, _⟩ => nomatch h)⟩
+  | x :: xs => by
+      change a ∈ (match p x with | true => x :: xs.filter p | false => xs.filter p) ↔ _
+      cases hx : p x with
+      | true => exact ⟨fun h => by cases h with | head => exact ⟨.head _, hx⟩ | tail _ hm => let ⟨h1, h2⟩ := mem_filter_iff.mp hm; exact ⟨.tail _ h1, h2⟩,
+                       fun ⟨h1, h2⟩ => by cases h1 with | head => exact .head _ | tail _ hm => exact .tail _ (mem_filter_iff.mpr ⟨hm, h2⟩)⟩
+      | false => exact ⟨fun h => let ⟨h1, h2⟩ := mem_filter_iff.mp h; ⟨.tail _ h1, h2⟩,
+                        fun ⟨h1, h2⟩ => by cases h1 with | head => rw [hx] at h2; cases h2 | tail _ hm => exact mem_filter_iff.mpr ⟨hm, h2⟩⟩
+
+theorem find?_some_eq_true {α : Type} {p : α → Bool} :
+    ∀ {xs : List α} {a : α}, xs.find? p = some a → p a = true
+  | x :: xs, _, h => by
+      change (match p x with | true => some x | false => xs.find? p) = some _ at h
+      cases hx : p x <;> rw [hx] at h
+      · exact find?_some_eq_true h
+      · cases h; exact hx
+
+theorem find?_eq_none_imp {α : Type} {p : α → Bool} :
+    ∀ {xs : List α}, xs.find? p = none → ∀ x ∈ xs, p x = false
+  | x :: xs, h, y, hy => by
+      change (match p x with | true => some x | false => xs.find? p) = none at h
+      cases hx : p x <;> rw [hx] at h
+      · cases hy with | head => exact hx | tail _ hm => exact find?_eq_none_imp h y hm
+      · cases h
 
 theorem ite_true_eq {α : Type} {c : Prop} [d : Decidable c] (hc : c) (a b : α) : (if c then a else b) = a :=
   match d with | isTrue _ => rfl | isFalse h => absurd hc h

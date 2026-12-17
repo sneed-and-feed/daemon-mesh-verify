@@ -85,30 +85,26 @@ theorem mem_dedupDids (xs : List Did) (d : Did) : d ∈ dedupDids xs ↔ d ∈ x
   induction xs with
   | nil => exact ⟨id, id⟩
   | cons x rest ih =>
-      simp only [dedupDids]
+      unfold dedupDids; dsimp only
       cases hIn : (dedupDids rest).contains x with
       | true =>
-          simp only [↓reduceIte]
-          have hx : x ∈ dedupDids rest := contains_eq_true_iff.mp hIn
+          rw [ite_true_eq rfl]
           exact ⟨fun hd => .tail _ (ih.mp hd), fun hm => by
-            cases hm with | head => exact hx | tail _ hr => exact ih.mpr hr⟩
+            cases hm with | head => exact contains_eq_true_iff.mp hIn | tail _ hr => exact ih.mpr hr⟩
       | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte]
+          rw [ite_false_eq (fun hc => nomatch hc)]
           exact ⟨fun hm => by cases hm with | head => exact .head _ | tail _ hr => exact .tail _ (ih.mp hr),
                  fun hm => by cases hm with | head => exact .head _ | tail _ hr => exact .tail _ (ih.mpr hr)⟩
 
-theorem nodup_dedupDids (xs : List Did) : (dedupDids xs).Nodup := by
-  induction xs with
-  | nil => exact List.nodup_nil
-  | cons x rest ih =>
-      simp only [dedupDids]
+theorem nodup_dedupDids : ∀ xs : List Did, (dedupDids xs).Nodup
+  | [] => List.nodup_nil
+  | x :: rest => by
+      unfold dedupDids; dsimp only
       cases hIn : (dedupDids rest).contains x with
-      | true => simpa using ih
+      | true => rw [ite_true_eq rfl]; exact nodup_dedupDids rest
       | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          refine List.nodup_cons.mpr ⟨fun hx => ?_, ih⟩
-          rw [contains_eq_true_iff.mpr hx] at hIn
-          cases hIn
+          rw [ite_false_eq (fun hc => nomatch hc)]
+          exact List.nodup_cons.mpr ⟨not_mem_of_contains_false hIn, nodup_dedupDids rest⟩
 
 /-- Constructive first-occurrence erasure avoiding `Classical.propDecidable` in `List.length_erase_of_mem`. -/
 private def erase1 {α : Type} [DecidableEq α] (a : α) : List α → List α
@@ -117,30 +113,28 @@ private def erase1 {α : Type} [DecidableEq α] (a : α) : List α → List α
 
 private theorem mem_erase1_of_ne {α : Type} [DecidableEq α] {z a : α} (hne : z ≠ a) :
     ∀ {ys : List α}, z ∈ ys → z ∈ erase1 a ys
-  | _ :: _, .head _ => by
-      simp only [erase1]; exact if h : z = a then absurd h hne else by simp only [h, ↓reduceIte]; exact .head _
+  | _ :: _, .head _ => by unfold erase1; rw [ite_false_eq hne]; exact .head _
   | y :: _, .tail _ hm => by
-      simp only [erase1]
-      exact if h : y = a then by simp only [h, ↓reduceIte]; exact hm
-      else by simp only [h, ↓reduceIte]; exact .tail _ (mem_erase1_of_ne hne hm)
+      unfold erase1
+      exact if h : y = a then by rw [ite_true_eq h]; exact hm
+      else by rw [ite_false_eq h]; exact .tail _ (mem_erase1_of_ne hne hm)
 
 private theorem length_erase1_of_mem {α : Type} [DecidableEq α] {a : α} :
     ∀ {ys : List α}, a ∈ ys → (erase1 a ys).length + 1 = ys.length
-  | _ :: _, .head _ => by simp only [erase1, ↓reduceIte, List.length_cons]
+  | _ :: _, .head _ => by unfold erase1; rw [ite_true_eq rfl]; rfl
   | y :: _, .tail _ hm => by
-      simp only [erase1]
-      exact if h : y = a then by simp only [h, ↓reduceIte]; rfl
-      else by simp only [h, ↓reduceIte, List.length_cons, length_erase1_of_mem hm]
+      unfold erase1
+      exact if h : y = a then by rw [ite_true_eq h]; rfl
+      else by rw [ite_false_eq h]; exact congrArg Nat.succ (length_erase1_of_mem hm)
 
 theorem nodup_length_le_of_subset {α : Type} [DecidableEq α] :
     ∀ (xs ys : List α), xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length
   | [], _, _, _ => Nat.zero_le _
   | x :: rest, ys, hNodup, hSub => by
       have ⟨hxNotIn, hRestNodup⟩ := List.nodup_cons.mp hNodup
-      have hxIn : x ∈ ys := hSub x (.head _)
       have hIh := nodup_length_le_of_subset rest (erase1 x ys) hRestNodup fun z hz =>
         mem_erase1_of_ne (fun (h : z = x) => hxNotIn (h ▸ hz)) (hSub z (.tail _ hz))
-      rw [List.length_cons, ← length_erase1_of_mem hxIn]
+      rw [List.length_cons, ← length_erase1_of_mem (hSub x (.head _))]
       exact Nat.succ_le_succ hIh
 
 theorem mem_qualifiedWitnessDids
@@ -148,11 +142,10 @@ theorem mem_qualifiedWitnessDids
     {expectedEpochHash : Hash} {now : Timestamp} {witnesses : List WitnessReceipt} {w : Did} :
     w ∈ qualifiedWitnessDids oracle st subject expectedEpochHash now witnesses ↔
       ∃ r ∈ witnesses, r.witness = w ∧
-        isQualifiedWitness oracle st subject expectedEpochHash now r = true := by
-  unfold qualifiedWitnessDids
-  rw [mem_dedupDids, mem_map_iff]
-  exact ⟨fun ⟨r, hr, hw⟩ => let ⟨hm, hq⟩ := List.mem_filter.mp hr; ⟨r, hm, hw, hq⟩,
-         fun ⟨r, hm, hw, hq⟩ => ⟨r, List.mem_filter.mpr ⟨hm, hq⟩, hw⟩⟩
+        isQualifiedWitness oracle st subject expectedEpochHash now r = true :=
+  (mem_dedupDids _ w).trans <| mem_map_iff.trans
+    ⟨fun ⟨r, hr, hw⟩ => let ⟨hm, hq⟩ := mem_filter_iff.mp hr; ⟨r, hm, hw, hq⟩,
+     fun ⟨r, hm, hw, hq⟩ => ⟨r, mem_filter_iff.mpr ⟨hm, hq⟩, hw⟩⟩
 
 theorem isQualifiedWitness_elim
     {oracle : VerifyOracle} {st : NodeState} {subject : Did}
@@ -168,28 +161,20 @@ theorem isQualifiedWitness_elim
     witnessInRange st w = true ∧
     witnessFresh st now w = true := by
   unfold isQualifiedWitness at h
-  simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hSig, hTrust⟩, hNotRev⟩, hNotEq⟩, hNeSubj⟩, hSubj⟩, hEpoch⟩, hRange⟩, hFresh⟩ := h
-  refine ⟨hSig, contains_eq_true_iff.mp hTrust, ?_, ?_,
+  let ⟨h, hFresh⟩ := bool_and_eq_true h; let ⟨h, hRange⟩ := bool_and_eq_true h
+  let ⟨h, hEpoch⟩ := bool_and_eq_true h; let ⟨h, hSubj⟩ := bool_and_eq_true h
+  let ⟨h, hNeSubj⟩ := bool_and_eq_true h; let ⟨h, hNotEq⟩ := bool_and_eq_true h
+  let ⟨h, hNotRev⟩ := bool_and_eq_true h; let ⟨hSig, hTrust⟩ := bool_and_eq_true h
+  exact ⟨hSig, contains_eq_true_iff.mp hTrust,
+    not_mem_of_contains_false (bool_not_eq_true hNotRev),
+    not_mem_of_contains_false (bool_not_eq_true hNotEq),
     bne_eq_true_iff.mp hNeSubj, eq_of_beq hSubj, eq_of_beq hEpoch, hRange, hFresh⟩
-  · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotRev; cases hNotRev
-  · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotEq; cases hNotEq
 
 theorem canSynthesizeWitnesses_mem {model : AdversaryModel} :
     ∀ {ws : List WitnessReceipt}, CanSynthesizeWitnesses model ws →
       ∀ {r : WitnessReceipt}, r ∈ ws → CanSynthesize model r.sig (witnessPayloadHash r)
   | _, .cons _ _ hw _, _, .head _ => hw
   | _, .cons _ _ _ hRest, _, .tail _ hTail => canSynthesizeWitnesses_mem hRest hTail
-
-private theorem find?_eq_none_imp {α : Type} {p : α → Bool} :
-    ∀ {xs : List α}, xs.find? p = none → ∀ x ∈ xs, p x = false
-  | x :: xs, hFind, y, hy => by
-      simp only [List.find?] at hFind
-      cases hpx : p x <;> rw [hpx] at hFind
-      · cases hy with
-        | head => exact hpx
-        | tail _ hm => exact find?_eq_none_imp hFind y hm
-      · cases hFind
 
 theorem detectEquivocation_some_of_conflict
     {oracle : VerifyOracle} {st : NodeState} {h1 h2 : EpochHeader} {d : Did} {seq : SeqNo}
@@ -207,13 +192,13 @@ theorem detectEquivocation_some_of_conflict
   | none =>
       have hFalse := find?_eq_none_imp hFind h1 hMem
       have hTrue : pred h1 = true := by
-        simp only [pred, Bool.and_eq_true, beq_iff_eq, bne_eq_true_iff]
-        exact ⟨⟨hA1.trans hA2.symm, hS1.trans hS2.symm⟩, hNe⟩
+        dsimp only [pred]
+        rw [hA1.trans hA2.symm, nat_beq_refl, hS1.trans hS2.symm, nat_beq_refl,
+            bne_eq_true_iff.mpr hNe]; rfl
       rw [hTrue] at hFalse; cases hFalse
   | some existing =>
-      have hPred := List.find?_some hFind
-      simp only [pred, Bool.and_eq_true, bne_eq_true_iff] at hPred
+      have hPred : pred existing = true := find?_some_eq_true hFind
       exact ⟨{ actor := h2.author, seq := h2.seq, rootHash1 := existing.rootHash, rootHash2 := h2.rootHash },
-        rfl, hA2, hS2, rfl, hPred.2⟩
+        rfl, hA2, hS2, rfl, bne_eq_true_iff.mp (bool_and_eq_true (by exact hPred)).2⟩
 
 end DaemonSpec

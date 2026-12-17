@@ -161,18 +161,10 @@ theorem validateWitnesses_none_elim
     (qualifiedWitnessDids oracle st req.invoker anchorHash req.now req.witnesses).length ≥ st.quorumK := by
   unfold validateWitnesses at h
   let ⟨hK, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨_, h⟩ := ite_some_eq_none h
-  let ⟨hLen, _⟩ := ite_some_eq_none h
-  refine ⟨Nat.pos_of_ne_zero fun h0 => hK (by rw [h0]; rfl), Nat.le_of_not_lt hLen⟩
-
-private theorem eq_of_bne_eq_false {a b : Nat} (h : (a != b) = false) : a = b := by
-  cases hb : (a == b) with
-  | true => exact eq_of_beq hb
-  | false => simp only [bne, hb, Bool.not_false] at h; cases h
+  have h := (ite_some_eq_none (ite_some_eq_none (ite_some_eq_none
+    (ite_some_eq_none (ite_some_eq_none h).2).2).2).2).2
+  exact ⟨Nat.pos_of_ne_zero fun h0 => hK (by rw [h0]; rfl),
+    Nat.le_of_not_lt (ite_some_eq_none h).1⟩
 
 theorem validatePresence_none_elim
     {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest}
@@ -189,35 +181,18 @@ theorem validatePresence_none_elim
       presenceFresh st a = true := by
   unfold validatePresence at h
   cases hPres : req.presence with
-  | none => simp only [hPres] at h; cases h
+  | none => rw [hPres] at h; cases h
   | some a =>
-      simp only [hPres] at h
+      rw [hPres] at h
       let ⟨hInv, h⟩ := ite_some_eq_none h
-      let ⟨hStale, _⟩ := ite_some_eq_none h
-      have hInvF :
-          (!presenceSigValid oracle a ||
-           !presenceKeyEnrolled st a ||
-           a.subject != req.invoker ||
-           a.challengeHash != req.intentChallengeHash ||
-           !a.userVerified) = false := by
-        cases hb : (!presenceSigValid oracle a || !presenceKeyEnrolled st a ||
-            a.subject != req.invoker || a.challengeHash != req.intentChallengeHash ||
-            !a.userVerified) with
-        | false => rfl
-        | true => exact absurd hb hInv
-      have hFreshT : presenceFresh st a = true := by
-        cases hb : presenceFresh st a with
-        | true => rfl
-        | false => exact absurd (by simp only [hb, Bool.not_false]) hStale
-      simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hInvF
-      obtain ⟨⟨⟨⟨hSig, hEnr⟩, hSubj⟩, hChal⟩, hUv⟩ := hInvF
-      unfold presenceKeyEnrolled at hEnr
-      simp only [Bool.and_eq_true, Bool.not_eq_true'] at hEnr
-      obtain ⟨⟨hTrust, hNotRev⟩, hNotEq⟩ := hEnr
-      refine ⟨a, rfl, contains_eq_true_iff.mp hTrust, ?_, ?_,
-        eq_of_bne_eq_false hSubj, eq_of_bne_eq_false hChal, hUv, hSig, hFreshT⟩
-      · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotRev; cases hNotRev
-      · intro hIn; rw [contains_eq_true_iff.mpr hIn] at hNotEq; cases hNotEq
+      have hFresh := eq_true_of_not_neg (ite_some_eq_none h).1
+      have hInvF := Bool.eq_false_of_ne_true hInv
+      simp only [Bool.or_eq_false_iff, Bool.not_eq_false', presenceKeyEnrolled,
+        Bool.and_eq_true, Bool.not_eq_true'] at hInvF
+      obtain ⟨⟨⟨⟨hSig, ⟨hTrust, hNotRev⟩, hNotEq⟩, hSubj⟩, hChal⟩, hUv⟩ := hInvF
+      exact ⟨a, rfl, contains_eq_true_iff.mp hTrust,
+        not_mem_of_contains_false hNotRev, not_mem_of_contains_false hNotEq,
+        eq_of_bne_false hSubj, eq_of_bne_false hChal, hUv, hSig, hFresh⟩
 
 theorem validateRootState_high_none_elim
     {st : NodeState} {req : IntentRequest}
@@ -230,31 +205,15 @@ theorem validateRootState_high_none_elim
   unfold validateRootState at h
   let ⟨hNotLt, h⟩ := ite_some_eq_none h
   let ⟨hNotGt, h⟩ := ite_some_eq_none h
-  have hManEq : req.manifestEpoch = st.activeRootEpoch :=
-    Nat.le_antisymm (Nat.le_of_not_lt hNotGt) (Nat.le_of_not_lt hNotLt)
   rw [hTier] at h
-  dsimp only at h
   let ⟨hNotEq, h⟩ := ite_some_eq_none h
   let ⟨hNotRec, h⟩ := ite_some_eq_none h
   let ⟨hNotIntNe, _⟩ := ite_some_eq_none h
-  have hEqFalse : st.rootEquivocated = false := by
-    cases hb : st.rootEquivocated with
-    | false => rfl
-    | true => exact absurd hb hNotEq
-  have hIntEq : req.intentRootEpoch = st.activeRootEpoch := by
-    cases hb : (req.intentRootEpoch != st.activeRootEpoch) with
-    | false => exact eq_of_bne_eq_false hb
-    | true => exact absurd hb hNotIntNe
-  have hRecDone : st.recoveryPending = true →
-      st.recoveryStartEpoch + st.recoveryDelayEpochs ≤ st.currentCheckpointEpoch := by
-    intro hPend
-    apply Nat.le_of_not_lt
-    intro hLt
-    apply hNotRec
-    unfold recoveryWindowActive
-    rw [hPend, decide_eq_true hLt]
-    rfl
-  exact ⟨hIntEq, hManEq, hEqFalse, hRecDone⟩
+  refine ⟨eq_of_bne_false (Bool.eq_false_of_ne_true hNotIntNe),
+    Nat.le_antisymm (Nat.le_of_not_lt hNotGt) (Nat.le_of_not_lt hNotLt),
+    Bool.eq_false_of_ne_true hNotEq,
+    fun hPend => Nat.le_of_not_lt fun hLt => hNotRec ?_⟩
+  unfold recoveryWindowActive; rw [hPend, decide_eq_true hLt]; rfl
 
 theorem admit_high_permit_elim
     {oracle : VerifyOracle} {st : NodeState} {req : IntentRequest}
@@ -268,34 +227,25 @@ theorem admit_high_permit_elim
       validateRootState st req = none ∧
       req.policyForbidFlag = false := by
   unfold admit at hPermit
-  cases hVal : validateChain oracle st req.chain req.invoker req.requiredScope req.now with
-  | some _ => simp only [hVal] at hPermit; cases hPermit
-  | none =>
-      simp only [hVal, hTier] at hPermit
-      cases hAnc : req.causalAnchor with
-      | none => simp only [hAnc] at hPermit; cases hPermit
-      | some anchorHash =>
-          simp only [hAnc] at hPermit
-          cases hKnown : hasKnownEpoch st anchorHash with
-          | false => simp only [hKnown, Bool.not_false, ↓reduceIte] at hPermit; cases hPermit
-          | true =>
-              simp only [hKnown, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hPermit
-              cases hWit : validateWitnesses oracle st req anchorHash with
-              | some _ => simp only [hWit] at hPermit; cases hPermit
-              | none =>
-                  simp only [hWit] at hPermit
-                  cases hPres : validatePresence oracle st req with
-                  | some _ => simp only [hPres] at hPermit; cases hPermit
-                  | none =>
-                      simp only [hPres] at hPermit
-                      cases hRoot : validateRootState st req with
-                      | some _ => simp only [hRoot] at hPermit; cases hPermit
-                      | none =>
-                          simp only [hRoot] at hPermit
-                          cases hForbid : req.policyForbidFlag with
-                          | true => simp only [hForbid, ↓reduceIte] at hPermit; cases hPermit
-                          | false =>
-                              exact ⟨(validChain_iff_validateChain_none ..).mpr hVal,
-                                anchorHash, rfl, hKnown, hWit, rfl, rfl, rfl⟩
+  cases hVal : validateChain oracle st req.chain req.invoker req.requiredScope req.now <;>
+    rw [hVal] at hPermit
+  case some => cases hPermit
+  rw [hTier] at hPermit
+  cases hAnc : req.causalAnchor <;> rw [hAnc] at hPermit
+  case none => cases hPermit
+  rename_i anchorHash; dsimp only at hPermit
+  cases hKnown : hasKnownEpoch st anchorHash <;> rw [hKnown] at hPermit
+  case false => cases hPermit
+  rw [Bool.not_true, ite_false_eq (fun h => nomatch h)] at hPermit
+  cases hWit : validateWitnesses oracle st req anchorHash <;> rw [hWit] at hPermit
+  case some => cases hPermit
+  cases hPres : validatePresence oracle st req <;> rw [hPres] at hPermit
+  case some => cases hPermit
+  cases hRoot : validateRootState st req <;> rw [hRoot] at hPermit
+  case some => cases hPermit
+  cases hForbid : req.policyForbidFlag <;> rw [hForbid] at hPermit
+  case true => cases hPermit
+  exact ⟨(validChain_iff_validateChain_none ..).mpr hVal,
+    anchorHash, rfl, hKnown, hWit, rfl, rfl, rfl⟩
 
 end DaemonSpec

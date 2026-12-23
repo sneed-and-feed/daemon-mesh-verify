@@ -35,6 +35,12 @@ use sim_policy::PolicyEngine;
 use thiserror::Error;
 use tokio::time::timeout;
 
+pub use mesh_codec::session::{
+    AuthSessionEvent, AuthSessionMachine, AuthSessionOutput, AuthSessionState, ByteCidAuthSession,
+    WitnessOutcome, WitnessSessionEvent, WitnessSessionMachine, WitnessSessionState,
+};
+pub use mesh_codec::wire_cell::{CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_WARM_BYTES};
+
 use crate::cache::CidCache;
 use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
 use crate::gossip::{
@@ -42,6 +48,7 @@ use crate::gossip::{
     revocation_topic_id,
 };
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
+pub use crate::handler::{Ed25519SessionBindingVerifier, SessionBinding, SessionBindingVerifier};
 use crate::root_recovery::{
     GuardianRecoveryProposal, RootRecoveryError, RootSuccessorRotation, RootTransitionBundle,
     RootTransitionOutcome, RootTrustLedger, advance_checkpoint_epoch, apply_recovery_veto,
@@ -215,6 +222,8 @@ impl DaemonNode {
             policy_engine,
             clock: config.clock,
             permitted_epochs: Arc::new(RwLock::new(BTreeSet::new())),
+            revoked_full_cids: Arc::new(RwLock::new(BTreeSet::new())),
+            session_binding_verifier: Arc::new(Ed25519SessionBindingVerifier),
         };
 
         let gossip_proto = Gossip::builder().spawn(bound.endpoint.clone());
@@ -244,6 +253,7 @@ impl DaemonNode {
             Arc::clone(&ctx.rotation_ledger),
             root_ledger,
             Arc::clone(&ctx.cache),
+            Arc::clone(&ctx.revoked_full_cids),
         )
         .await?;
 
@@ -382,6 +392,20 @@ impl DaemonNode {
     #[must_use]
     pub fn state_snapshot(&self) -> NodeState {
         self.ctx.state_snapshot()
+    }
+
+    /// Return a cloned snapshot of all full 256-bit revoked delegation CIDs enforced by this node.
+    #[must_use]
+    pub fn revoked_full_cids_snapshot(&self) -> BTreeSet<Cid> {
+        self.ctx.revoked_full_cids_snapshot()
+    }
+
+    /// Record a full 256-bit delegation `Cid` as revoked locally (without mutating `NodeState`'s
+    /// 53-bit `revoked_cids` set), verifying full 256-bit defense-in-depth admission enforcement.
+    pub fn record_revoked_full_cid(&self, cid: Cid) {
+        if let Ok(mut set) = self.ctx.revoked_full_cids.write() {
+            set.insert(cid);
+        }
     }
 
     /// Sign a challenge-bound `SignedUserPresenceAttestation` at this node's current clock time.

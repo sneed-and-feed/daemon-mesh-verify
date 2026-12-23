@@ -5,14 +5,22 @@
 //! `policies/daemon.cedarschema` across all 64-bit `Long`, `String`, and `Bool` inputs:
 //! 1. No dead, pairwise-subsumed, or operationally redundant `forbid` rules (and zero eval
 //!    errors / 64-bit Long overflow errors).
-//! 2. No `InvokeHigh` permit if ANY numeric bound or security guard fails:
-//!    chain structural/sig/scope, depth `[1, maxDepth]`, validity window
-//!    `0 <= maxChainNotBefore <= nowSec <= minChainExpiry`, causal anchor, non-revoked,
-//!    non-equivocator, witness quorum `quorumK >= 1 && distinctVerifiedWitnesses >= quorumK`,
-//!    distance `0 <= maxWitnessDistanceCm <= radiusCm`, witness freshness
-//!    `0 <= oldestWitnessAgeSec <= maxWitnessAgeSec`, and signed user-presence attestation
-//!    (`presencePresent`, enrolled, challenge-bound, sig valid, user-verified, and
-//!    `0 <= presenceAttestedAt <= localClockSec && localClockSec - presenceAttestedAt <= maxPresenceAgeSec`).
+//! 2. Exact SMT equivalence and unsafe-disjointness across all three action tiers:
+//!    - `InvokeLow` and `InvokeMedium`: no permit if ANY shared chain structural/sig/scope,
+//!      depth `[1, maxDepth]`, validity window `0 <= maxChainNotBefore <= nowSec <= minChainExpiry`,
+//!      non-revoked, non-equivocator, policy-forbid, or manifest/root-epoch guard
+//!      (`0 <= manifestEpoch == rootEpoch`, `0 <= intentRootEpoch <= rootEpoch`) fails, plus
+//!      `causalAnchored` for `InvokeMedium`, while explicitly locking the intentional
+//!      grandfathering boundary (`intentRootEpoch <= rootEpoch`) and scoping of
+//!      `rootEquivocated`/`recoveryPending`/witness/presence guards to `InvokeHigh`.
+//!    - `InvokeHigh`: no permit if ANY shared guard, witness quorum
+//!      `quorumK >= 1 && distinctVerifiedWitnesses >= quorumK`, distance
+//!      `0 <= maxWitnessDistanceCm <= radiusCm`, witness freshness
+//!      `0 <= oldestWitnessAgeSec <= maxWitnessAgeSec`, signed user-presence attestation
+//!      (`presencePresent`, enrolled, challenge-bound, sig valid, user-verified, and
+//!      `0 <= presenceAttestedAt <= localClockSec && localClockSec - presenceAttestedAt <= maxPresenceAgeSec`),
+//!      strict current-epoch intent (`intentRootEpoch == rootEpoch`), non-equivocated root,
+//!      or recovery-delay clearance fails.
 //! 3. Every `forbid` rule strictly dominates all `permit` rules (zero escalation paths).
 
 #![cfg(feature = "symcc")]
@@ -184,6 +192,99 @@ fn build_safe_and_unsafe_high_specs() -> (PolicySet, PolicySet) {
     (safe_high_spec, unsafe_high_spec)
 }
 
+fn build_safe_and_unsafe_shared_tier_specs(
+    action: &str,
+    require_causal_anchor: bool,
+) -> (PolicySet, PolicySet) {
+    let safe_causal = if require_causal_anchor {
+        "          context.causalAnchored &&\n"
+    } else {
+        ""
+    };
+    let unsafe_causal = if require_causal_anchor {
+        "          !context.causalAnchored ||\n"
+    } else {
+        ""
+    };
+
+    let safe_src = format!(
+        r#"
+        permit (
+          principal is DaemonMesh::Daemon,
+          action == DaemonMesh::Action::"{action}",
+          resource is DaemonMesh::IntentTarget
+        )
+        when {{
+          context.chainSigsAndScopeValid &&
+{safe_causal}          context.chainDepth >= 1 &&
+          context.maxDepth >= 1 &&
+          context.chainDepth <= context.maxDepth &&
+          context.nowSec >= 0 &&
+          context.maxChainNotBefore >= 0 &&
+          context.minChainExpiry >= 0 &&
+          context.nowSec >= context.maxChainNotBefore &&
+          context.nowSec <= context.minChainExpiry &&
+          !principal.revoked &&
+          !context.hasRevokedActorOrCid &&
+          !principal.equivocating &&
+          !context.hasEquivocator &&
+          !context.policyForbidFlag &&
+          context.rootEpoch >= 0 &&
+          context.manifestEpoch >= 0 &&
+          context.manifestEpoch == context.rootEpoch &&
+          context.intentRootEpoch >= 0 &&
+          context.intentRootEpoch <= context.rootEpoch
+        }};
+        "#
+    );
+
+    let unsafe_src = format!(
+        r#"
+        permit (
+          principal is DaemonMesh::Daemon,
+          action == DaemonMesh::Action::"{action}",
+          resource is DaemonMesh::IntentTarget
+        )
+        when {{
+          !context.chainSigsAndScopeValid ||
+{unsafe_causal}          context.chainDepth < 1 ||
+          context.maxDepth < 1 ||
+          context.chainDepth > context.maxDepth ||
+          context.nowSec < 0 ||
+          context.maxChainNotBefore < 0 ||
+          context.minChainExpiry < 0 ||
+          context.nowSec < context.maxChainNotBefore ||
+          context.nowSec > context.minChainExpiry ||
+          principal.revoked ||
+          context.hasRevokedActorOrCid ||
+          principal.equivocating ||
+          context.hasEquivocator ||
+          context.policyForbidFlag ||
+          context.rootEpoch < 0 ||
+          context.manifestEpoch < 0 ||
+          context.manifestEpoch != context.rootEpoch ||
+          context.intentRootEpoch < 0 ||
+          context.intentRootEpoch > context.rootEpoch
+        }};
+        "#
+    );
+
+    let safe_spec = PolicySet::from_str(&safe_src)
+        .unwrap_or_else(|e| panic!("parse safe spec for {action}: {e}"));
+    let unsafe_spec = PolicySet::from_str(&unsafe_src)
+        .unwrap_or_else(|e| panic!("parse unsafe spec for {action}: {e}"));
+
+    (safe_spec, unsafe_spec)
+}
+
+fn build_safe_and_unsafe_low_specs() -> (PolicySet, PolicySet) {
+    build_safe_and_unsafe_shared_tier_specs("InvokeLow", false)
+}
+
+fn build_safe_and_unsafe_medium_specs() -> (PolicySet, PolicySet) {
+    build_safe_and_unsafe_shared_tier_specs("InvokeMedium", true)
+}
+
 #[test]
 fn symcc_compiles_schema_and_policies_without_solver() {
     let engine = PolicyEngine::default_embedded().expect("embedded schema and policies");
@@ -193,6 +294,8 @@ fn symcc_compiles_schema_and_policies_without_solver() {
     assert_eq!(envs.len(), 3);
 
     let augmented_pset = build_augmented_policy_set(&engine);
+    let (safe_low_spec, unsafe_low_spec) = build_safe_and_unsafe_low_specs();
+    let (safe_medium_spec, unsafe_medium_spec) = build_safe_and_unsafe_medium_specs();
     let (safe_high_spec, unsafe_high_spec) = build_safe_and_unsafe_high_specs();
 
     for (label, req_env) in &envs {
@@ -209,14 +312,24 @@ fn symcc_compiles_schema_and_policies_without_solver() {
         }
     }
 
-    let (_, high_env) = envs
-        .iter()
-        .find(|(label, _)| *label == "InvokeHigh")
-        .expect("InvokeHigh env");
-    let _c_safe = CompiledPolicySet::compile(&safe_high_spec, high_env, &compiled_schema)
-        .expect("safe_high_spec must compile for SymCC");
-    let _c_unsafe = CompiledPolicySet::compile(&unsafe_high_spec, high_env, &compiled_schema)
-        .expect("unsafe_high_spec must compile for SymCC");
+    for (label, safe_spec, unsafe_spec) in [
+        ("InvokeLow", &safe_low_spec, &unsafe_low_spec),
+        ("InvokeMedium", &safe_medium_spec, &unsafe_medium_spec),
+        ("InvokeHigh", &safe_high_spec, &unsafe_high_spec),
+    ] {
+        let (_, tier_env) = envs
+            .iter()
+            .find(|(env_label, _)| *env_label == label)
+            .unwrap_or_else(|| panic!("{label} env"));
+        let _c_safe = CompiledPolicySet::compile(safe_spec, tier_env, &compiled_schema)
+            .unwrap_or_else(|e| panic!("safe spec for {label} must compile for SymCC: {e}"));
+        let _c_unsafe = CompiledPolicySet::compile(unsafe_spec, tier_env, &compiled_schema)
+            .unwrap_or_else(|e| panic!("unsafe spec for {label} must compile for SymCC: {e}"));
+        for policy in safe_spec.policies().chain(unsafe_spec.policies()) {
+            let _c_pol = CompiledPolicy::compile(policy, tier_env, &compiled_schema)
+                .unwrap_or_else(|e| panic!("spec policy for {label} must compile for SymCC: {e}"));
+        }
+    }
 }
 
 #[test]
@@ -400,6 +513,106 @@ fn symcc_invariant_2_tier_high_requires_all_security_guards() {
             disjoint_unsafe,
             "InvokeHigh must be strictly disjoint from any unsafe high-tier request"
         );
+    });
+}
+
+#[test]
+fn symcc_invariant_2b_low_and_medium_tier_exact_equivalence_and_safety() {
+    if !require_or_skip_cvc5() {
+        return;
+    }
+
+    let engine = PolicyEngine::default_embedded().expect("engine");
+    let compiled_schema = CompiledSchema::new(engine.schema()).expect("compiled schema");
+    let envs = daemon_request_envs();
+
+    let tier_specs = [
+        ("InvokeLow", build_safe_and_unsafe_low_specs()),
+        ("InvokeMedium", build_safe_and_unsafe_medium_specs()),
+    ];
+
+    block_on(async {
+        let solver = LocalSolver::cvc5().expect("spawn cvc5");
+        let mut compiler = CedarSymCompiler::new(solver).expect("init CedarSymCompiler");
+
+        for (label, (safe_spec, unsafe_spec)) in &tier_specs {
+            let (_, tier_env) = envs
+                .iter()
+                .find(|(env_label, _)| env_label == label)
+                .unwrap_or_else(|| panic!("{label} env"));
+
+            assert_eq!(
+                safe_spec.policies().count(),
+                1,
+                "{label} safe_spec must contain exactly one policy"
+            );
+            assert_eq!(
+                unsafe_spec.policies().count(),
+                1,
+                "{label} unsafe_spec must contain exactly one policy"
+            );
+
+            for (spec_kind, spec_set) in [("safe", safe_spec), ("unsafe", unsafe_spec)] {
+                for policy in spec_set.policies() {
+                    let c_pol = CompiledPolicy::compile(policy, tier_env, &compiled_schema)
+                        .unwrap_or_else(|e| {
+                            panic!("compile {spec_kind} spec policy for {label}: {e}")
+                        });
+                    let never_errors = compiler
+                        .check_never_errors_opt(&c_pol)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("check_never_errors_opt ({spec_kind}, {label}): {e}")
+                        });
+                    assert!(
+                        never_errors,
+                        "{label} {spec_kind} spec policy can produce an evaluation error"
+                    );
+                }
+            }
+
+            let c_full = CompiledPolicySet::compile(engine.policies(), tier_env, &compiled_schema)
+                .unwrap_or_else(|e| panic!("compile full PolicySet for {label}: {e}"));
+            let c_safe = CompiledPolicySet::compile(safe_spec, tier_env, &compiled_schema)
+                .unwrap_or_else(|e| panic!("compile safe spec for {label}: {e}"));
+            let c_unsafe = CompiledPolicySet::compile(unsafe_spec, tier_env, &compiled_schema)
+                .unwrap_or_else(|e| panic!("compile unsafe spec for {label}: {e}"));
+
+            let implies_safe = compiler
+                .check_implies_opt(&c_full, &c_safe)
+                .await
+                .unwrap_or_else(|e| panic!("check_implies_opt ({label}): {e}"));
+            assert!(
+                implies_safe,
+                "{label} permitted a request violating required shared/tier safety invariants"
+            );
+
+            // Exact biconditional characterization of `InvokeLow` and `InvokeMedium`:
+            // locks all shared guards (and `causalAnchored` for Medium), explicitly locks
+            // the intentional grandfathering boundary `0 <= intentRootEpoch <= rootEpoch`,
+            // and locks that `rootEquivocated`, `recoveryPending`, witness, and presence
+            // guards are scoped strictly to `InvokeHigh`.
+            let equiv_safe = compiler
+                .check_equivalent_opt(&c_full, &c_safe)
+                .await
+                .unwrap_or_else(|e| panic!("check_equivalent_opt ({label}): {e}"));
+            assert!(
+                equiv_safe,
+                "{label} authorization behavior must be exactly equivalent to its safe tier spec"
+            );
+
+            // Disjointness from every unsafe condition across shared chain, depth, time,
+            // revocation, equivocation, policy-forbid, manifest/root-epoch, and (for Medium)
+            // causal-anchor guards.
+            let disjoint_unsafe = compiler
+                .check_disjoint_opt(&c_full, &c_unsafe)
+                .await
+                .unwrap_or_else(|e| panic!("check_disjoint_opt ({label}): {e}"));
+            assert!(
+                disjoint_unsafe,
+                "{label} must be strictly disjoint from any unsafe {label} request"
+            );
+        }
     });
 }
 

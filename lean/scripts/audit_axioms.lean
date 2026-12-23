@@ -1,11 +1,16 @@
 import Lean
 import DaemonSpec.Soundness
+import DaemonSpec.NonVacuity
+import DaemonSpec.EnvelopeSpec
+import DaemonSpec.SessionAutomata
+import DaemonSpec.KeyRotation
 
 /-!
 # DaemonSpec Axiom & Theorem Signature Audit Script
 
 Verifies:
-1. All 10 required theorems in `DaemonSpec.Soundness` exist with their exact locked types
+1. All 10 required `Soundness` theorems plus all `v0.0.6` `NonVacuity`, `EnvelopeSpec`,
+   `SessionAutomata`, and `KeyRotation` theorems exist with their exact locked types
    (prevents accidental signature weakening during proof golfing).
 2. Every theorem's transitive axiom footprint is strictly a subset of
    `{propext, Quot.sound}` (100% constructive: zero `Classical.choice`, zero `sorryAx`,
@@ -220,6 +225,217 @@ example :
           ev.manifestHash1 ≠ m2.manifestHash) :=
   @DaemonSpec.root_rotation_soundness
 
+-- v0.0.6 NonVacuity Signature Locks
+example :
+    ∃ (oracle : VerifyOracle) (st0 stN : NodeState) (req : IntentRequest),
+      StepStar oracle st0 stN ∧
+      stN.activeRootEpoch = 0 ∧
+      req.tier = Tier.High ∧
+      admit oracle stN req = Decision.Permit :=
+  @DaemonSpec.high_tier_permit_reachable_genesis_stepstar
+
+example :
+    ∃ (oracle : VerifyOracle) (commitFn : Did → Hash) (g m1 : RootManifest)
+      (st1 : NodeState) (req : IntentRequest),
+      ValidRootChain oracle commitFn g m1 ∧
+      m1.epoch = 1 ∧
+      st1.activeRootEpoch = m1.epoch ∧
+      req.tier = Tier.High ∧
+      admit oracle st1 req = Decision.Permit :=
+  @DaemonSpec.high_tier_permit_reachable_after_successor_reveal
+
+example :
+    ∃ (oracle : VerifyOracle) (commitFn : Did → Hash) (g m1 : RootManifest)
+      (st1 : NodeState) (req : IntentRequest),
+      ValidRootChain oracle commitFn g m1 ∧
+      m1.epoch = 1 ∧
+      st1.activeRootEpoch = m1.epoch ∧
+      st1.recoveryPending = true ∧
+      st1.recoveryStartEpoch + st1.recoveryDelayEpochs ≤ st1.currentCheckpointEpoch ∧
+      req.tier = Tier.High ∧
+      admit oracle st1 req = Decision.Permit :=
+  @DaemonSpec.high_tier_permit_reachable_after_guardian_recovery
+
+example :
+    ∃ (oracle : VerifyOracle) (model : AdversaryModel) (inst : DecidablePred model.B)
+      (st : NodeState) (req : IntentRequest),
+      st.quorumK = 2 ∧
+      (st.trustedWitnesses.filter (fun w => @decide (model.B w) (inst w))).length = 1 ∧
+      UnforgeabilityInvariant model oracle ∧
+      (st.trustedWitnesses.filter (fun w => @decide (model.B w) (inst w))).length < st.quorumK ∧
+      req.tier = Tier.High ∧
+      CanSynthesizeWitnesses model req.witnesses ∧
+      (∀ r ∈ req.witnesses,
+        ¬ model.B r.witness → r.witness ∈ st.trustedWitnesses →
+        witnessInRange st r = true → witnessFresh st req.now r = true →
+        r.subject = req.invoker → (r.witness, witnessPayloadHash r) ∉ model.honestLog) ∧
+      admit oracle st req ≠ Decision.Permit :=
+  @DaemonSpec.byzantine_quorum_isolation_hypotheses_inhabited
+
+example :
+    validGenesisManifest baseOracle (mkGuardianClassManifest .Device) = true ∧
+    validGenesisManifest baseOracle (mkGuardianClassManifest .Human) = true ∧
+    validRootTransition baseOracle nvCommitFn (mkGuardianClassManifest .Device) none recoveryTransition1 = false ∧
+    validRootTransition baseOracle nvCommitFn (mkGuardianClassManifest .Human) none recoveryTransition1 = true :=
+  @DaemonSpec.guard_minimal_homogeneous_guardians
+
+example :
+    admit baseOracle baseState baseReq = Decision.Permit ∧
+    (∀ r : DenyReason, ∃ (st' : NodeState) (req' : IntentRequest),
+      admit baseOracle st' req' = Decision.Deny r) ∧
+    (∃ (commitFn : Did → Hash) (prevDev prevMixed : RootManifest) (tr : RootTransition),
+      validGenesisManifest baseOracle prevDev = true ∧
+      validGenesisManifest baseOracle prevMixed = true ∧
+      validRootTransition baseOracle commitFn prevDev none tr = false ∧
+      validRootTransition baseOracle commitFn prevMixed none tr = true) :=
+  @DaemonSpec.all_23_deny_reasons_minimally_witnessed
+
+-- v0.0.6 EnvelopeSpec Signature Locks
+example :
+    ∀ (streamFn : StreamFn) (macFn : MacFn) (key epoch : Nat) (nonce p1 p2 : List Nat),
+      nonce.length = envelopeNonceBytes →
+      (streamFn key envelopeVersion nonce).length = envelopeCiphertextBytes →
+      (∀ ct, ct.length = envelopeCiphertextBytes →
+        (macFn key epoch envelopeVersion nonce ct).length = envelopeTagBytes) →
+      1 ≤ p1.length → p1.length ≤ envelopeMaxPlaintextBytes →
+      1 ≤ p2.length → p2.length ≤ envelopeMaxPlaintextBytes →
+      ∃ e1 e2 : BlindedEnvelope,
+        sealEnvelope streamFn macFn key epoch nonce p1 = some e1 ∧
+        sealEnvelope streamFn macFn key epoch nonce p2 = some e2 ∧
+        e1.publicHeader = e2.publicHeader ∧
+        e1.publicHeader.version = envelopeVersion ∧
+        e1.publicHeader.wireLen = envelopeWireBytes ∧
+        e1.publicHeader.ciphertextLen = envelopeCiphertextBytes :=
+  @DaemonSpec.envelope_public_header_projection_equiv
+
+example :
+    ∀ (streamFn : StreamFn) (macFn : MacFn) (key epoch : Nat) (nonce plain : List Nat)
+      (env : BlindedEnvelope),
+      (∀ b ∈ plain, b < 256) →
+      sealEnvelope streamFn macFn key epoch nonce plain = some env →
+      openEnvelope streamFn macFn key epoch env = some plain :=
+  @DaemonSpec.envelope_seal_open_roundtrip
+
+example :
+    ∀ (block : List Nat) (len i b : Nat),
+      block[0]? = some len →
+      1 + len ≤ i →
+      block[i]? = some b →
+      b ≠ 0 →
+      unpadPlaintext block = none :=
+  @DaemonSpec.envelope_nonzero_pad_rejected
+
+example :
+    ∀ (streamFn : StreamFn) (macFn : MacFn) (key e1 e2 : Nat) (nonce plain : List Nat)
+      (env : BlindedEnvelope),
+      (∀ ep1 ep2 ct, ep1 ≠ ep2 →
+        macFn key ep1 envelopeVersion nonce ct ≠ macFn key ep2 envelopeVersion nonce ct) →
+      sealEnvelope streamFn macFn key e1 nonce plain = some env →
+      e2 ≠ e1 →
+      openEnvelope streamFn macFn key e2 env = none :=
+  @DaemonSpec.envelope_epoch_aad_binding
+
+example :
+    ∀ (streamFn : StreamFn) (macFn : MacFn) (ring : GossipKeyRing)
+      (currentCheckpoint : Nat) (env : BlindedEnvelope) (plain : List Nat) (matchedEpoch : Nat),
+      openWithKeyRing streamFn macFn ring currentCheckpoint env = some (plain, matchedEpoch, true) →
+      matchedEpoch < ring.activeEpoch ∧
+      ∃ entry ∈ ring.overlapKeys,
+        entry.rootEpoch = matchedEpoch ∧
+        currentCheckpoint ≤ entry.validUntilCheckpoint :=
+  @DaemonSpec.keyring_overlap_strictly_pre_rotation
+
+-- v0.0.6 SessionAutomata Signature Locks
+example :
+    ∀ (cache reqCids missing : List CidId) (permit : Bool) (blobs : List ProvidedBlob),
+      (authStep { state := .idle, cache := cache } (.recvWarm reqCids permit)).state =
+        .awaitingHydration reqCids missing permit →
+      allBlobsValidForMissing missing blobs = false →
+      let m1 := authStep { state := .idle, cache := cache } (.recvWarm reqCids permit)
+      let m2 := authStep m1 (.recvHydrate blobs)
+      m2.cache = cache ∧ m2.state = .terminated false :=
+  @DaemonSpec.auth_hydration_cache_non_interference_mismatch
+
+example :
+    ∀ (cache reqCids : List CidId) (blobs : List ProvidedBlob),
+      (authRun { state := .idle, cache := cache } [.recvWarm reqCids false, .recvHydrate blobs]).cache = cache ∧
+      (authRun { state := .idle, cache := cache } [.recvWarm reqCids false, .recvHydrate blobs]).state = .terminated false ∧
+      (authStep { state := .idle, cache := cache } (.recvCold reqCids false)).cache = cache ∧
+      (authStep { state := .idle, cache := cache } (.recvCold reqCids false)).state = .terminated false :=
+  @DaemonSpec.auth_hydration_cache_non_interference_deny
+
+example :
+    ∀ (cache reqCids : List CidId) (blobs : List ProvidedBlob),
+      allBlobsValidForMissing (missingCids cache reqCids) blobs = true →
+      (missingCids cache reqCids ≠ [] →
+        authRun { state := .idle, cache := cache } [.recvWarm reqCids true, .recvHydrate blobs] =
+        authStep { state := .idle, cache := cache } (.recvCold reqCids true)) ∧
+      (missingCids cache reqCids = [] →
+        let mWarm := authStep { state := .idle, cache := cache } (.recvWarm reqCids true)
+        let mCold := authStep { state := .idle, cache := cache } (.recvCold reqCids true)
+        mWarm = mCold ∧
+        mWarm.state = .terminated true ∧
+        (∀ c, c ∈ mWarm.cache ↔ c ∈ mCold.cache)) :=
+  @DaemonSpec.auth_hydrated_cold_bisimulation
+
+example :
+    ∀ (maxRtt : Nat) (evs : List WitnessEvent),
+      (witnessRun (initWitness maxRtt) evs).receiptCount ≤ 1 ∧
+      ∀ (o : WitnessOutcome) (tail : List WitnessEvent),
+        (witnessRun (initWitness maxRtt) evs).state = .terminated o →
+        witnessRun (witnessRun (initWitness maxRtt) evs) tail =
+          witnessRun (initWitness maxRtt) evs :=
+  @DaemonSpec.witness_receipt_at_most_once
+
+example :
+    ∀ (maxRtt : Nat) (evs : List WitnessEvent),
+      (witnessRun (initWitness maxRtt) evs).state = .terminated .receipt →
+      let m' := witnessRun (initWitness maxRtt) evs
+      ∃ t0 t1 : Nat,
+        m'.lastEchoT0 = some t0 ∧
+        m'.lastEchoT1 = some t1 ∧
+        t0 ≤ t1 ∧
+        t1 - t0 ≤ maxRtt :=
+  @DaemonSpec.witness_receipt_temporal_monotonicity
+
+-- v0.0.6 KeyRotation Signature Locks
+example :
+    ∀ (oracle : VerifyOracle) (ledger : KeyRotationLedger) (rec : KeyRotationRecord),
+      (∀ p ∈ ledger.activeKeys, p.1 ≠ rec.did) →
+      applyKeyRotation oracle ledger rec = (ledger, .rejectedUnknownDid) :=
+  @DaemonSpec.key_rotation_unknown_did_never_registered
+
+example :
+    ∀ (oracle : VerifyOracle) (ledger : KeyRotationLedger) (rec : KeyRotationRecord)
+      (currentPk pk1 : PubKey),
+      lookupActiveKey ledger rec.did = some currentPk →
+      rec.oldPubkey ≠ rec.newPubkey →
+      observedRotationSigValid oracle ledger rec = true →
+      (rec.did, rec.seq, pk1) ∈ ledger.seenRotations →
+      pk1 ≠ rec.newPubkey →
+      (applyKeyRotation oracle ledger rec).2 = .equivocationQuarantined ∧
+      rec.did ∈ (applyKeyRotation oracle ledger rec).1.equivocators :=
+  @DaemonSpec.key_rotation_equivocation_quarantines
+
+example :
+    ∀ (oracle : VerifyOracle) (ledger : KeyRotationLedger) (rec : KeyRotationRecord)
+      (evicted : Nat),
+      (applyKeyRotation oracle ledger rec).2 = .applied evicted →
+      ∀ entry ∈ (applyKeyRotation oracle ledger rec).1.cacheEntries,
+        entry.2 ≠ rec.oldPubkey ∧
+        ∀ currentPk, lookupActiveKey ledger rec.did = some currentPk → entry.2 ≠ currentPk :=
+  @DaemonSpec.key_rotation_evicts_retired_cache_entries
+
+example :
+    ∀ (oracle : VerifyOracle) (ledger : KeyRotationLedger) (rec : KeyRotationRecord)
+      (evicted : Nat),
+      (applyKeyRotation oracle ledger rec).2 = .applied evicted →
+      let ledger' := (applyKeyRotation oracle ledger rec).1
+      lookupLatestSeq ledger' rec.did = rec.seq ∧
+      lookupLatestSeq ledger rec.did < lookupLatestSeq ledger' rec.did ∧
+      (rec.did, rec.seq, rec.newPubkey) ∈ ledger'.seenRotations :=
+  @DaemonSpec.key_rotation_monotonic_seq
+
 end SignatureLock
 
 section AxiomAudit
@@ -228,6 +444,7 @@ open Lean in
 #eval show MetaM Unit from do
   let allowed : List Name := [`propext, `Quot.sound]
   let targets : List Name := [
+    -- v0.0.5 Soundness (10 locked theorems)
     `DaemonSpec.attenuation_monotonic,
     `DaemonSpec.revocation_irreversible,
     `DaemonSpec.quorum_co_presence_required,
@@ -237,7 +454,31 @@ open Lean in
     `DaemonSpec.revocation_crdt_semilattice,
     `DaemonSpec.decision_soundness_and_fail_closed,
     `DaemonSpec.user_presence_attested,
-    `DaemonSpec.root_rotation_soundness
+    `DaemonSpec.root_rotation_soundness,
+    -- v0.0.6 NonVacuity (6 locked theorems)
+    `DaemonSpec.high_tier_permit_reachable_genesis_stepstar,
+    `DaemonSpec.high_tier_permit_reachable_after_successor_reveal,
+    `DaemonSpec.high_tier_permit_reachable_after_guardian_recovery,
+    `DaemonSpec.byzantine_quorum_isolation_hypotheses_inhabited,
+    `DaemonSpec.guard_minimal_homogeneous_guardians,
+    `DaemonSpec.all_23_deny_reasons_minimally_witnessed,
+    -- v0.0.6 EnvelopeSpec (5 locked theorems)
+    `DaemonSpec.envelope_public_header_projection_equiv,
+    `DaemonSpec.envelope_seal_open_roundtrip,
+    `DaemonSpec.envelope_nonzero_pad_rejected,
+    `DaemonSpec.envelope_epoch_aad_binding,
+    `DaemonSpec.keyring_overlap_strictly_pre_rotation,
+    -- v0.0.6 SessionAutomata (5 locked theorems)
+    `DaemonSpec.auth_hydration_cache_non_interference_mismatch,
+    `DaemonSpec.auth_hydration_cache_non_interference_deny,
+    `DaemonSpec.auth_hydrated_cold_bisimulation,
+    `DaemonSpec.witness_receipt_at_most_once,
+    `DaemonSpec.witness_receipt_temporal_monotonicity,
+    -- v0.0.6 KeyRotation (4 locked theorems)
+    `DaemonSpec.key_rotation_unknown_did_never_registered,
+    `DaemonSpec.key_rotation_equivocation_quarantines,
+    `DaemonSpec.key_rotation_evicts_retired_cache_entries,
+    `DaemonSpec.key_rotation_monotonic_seq
   ]
   let env ← getEnv
   for name in targets do
@@ -248,7 +489,7 @@ open Lean in
     if !forbidden.isEmpty then
       throwError "Theorem {name} uses disallowed axioms: {forbidden}"
     IO.println s!"[OK] {name}: axioms = {axioms.toList}"
-  IO.println "AUDIT PASSED: all 10 theorems exist with locked signatures and 0 Classical.choice."
+  IO.println s!"AUDIT PASSED: all {targets.length} theorems exist with locked signatures and 0 Classical.choice."
 
 #print axioms DaemonSpec.attenuation_monotonic
 #print axioms DaemonSpec.revocation_irreversible
@@ -260,5 +501,25 @@ open Lean in
 #print axioms DaemonSpec.decision_soundness_and_fail_closed
 #print axioms DaemonSpec.user_presence_attested
 #print axioms DaemonSpec.root_rotation_soundness
+#print axioms DaemonSpec.high_tier_permit_reachable_genesis_stepstar
+#print axioms DaemonSpec.high_tier_permit_reachable_after_successor_reveal
+#print axioms DaemonSpec.high_tier_permit_reachable_after_guardian_recovery
+#print axioms DaemonSpec.byzantine_quorum_isolation_hypotheses_inhabited
+#print axioms DaemonSpec.guard_minimal_homogeneous_guardians
+#print axioms DaemonSpec.all_23_deny_reasons_minimally_witnessed
+#print axioms DaemonSpec.envelope_public_header_projection_equiv
+#print axioms DaemonSpec.envelope_seal_open_roundtrip
+#print axioms DaemonSpec.envelope_nonzero_pad_rejected
+#print axioms DaemonSpec.envelope_epoch_aad_binding
+#print axioms DaemonSpec.keyring_overlap_strictly_pre_rotation
+#print axioms DaemonSpec.auth_hydration_cache_non_interference_mismatch
+#print axioms DaemonSpec.auth_hydration_cache_non_interference_deny
+#print axioms DaemonSpec.auth_hydrated_cold_bisimulation
+#print axioms DaemonSpec.witness_receipt_at_most_once
+#print axioms DaemonSpec.witness_receipt_temporal_monotonicity
+#print axioms DaemonSpec.key_rotation_unknown_did_never_registered
+#print axioms DaemonSpec.key_rotation_equivocation_quarantines
+#print axioms DaemonSpec.key_rotation_evicts_retired_cache_entries
+#print axioms DaemonSpec.key_rotation_monotonic_seq
 
 end AxiomAudit

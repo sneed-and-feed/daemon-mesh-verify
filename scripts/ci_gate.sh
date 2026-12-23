@@ -49,16 +49,16 @@ sha256_file() {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)
 # ---------------------------------------------------------------------------
-gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)"
-FROZEN_PATHS=("lean/" "crates/sim-core/" "crates/sim-policy/" "policies/" "vectors/")
+gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)"
+FROZEN_PATHS=("lean/" "crates/sim-core/" "crates/sim-policy/" "crates/mesh-codec/" "policies/" "vectors/")
 if ! (cd "${REPO_ROOT}" && git diff --exit-code -- "${FROZEN_PATHS[@]}" >/dev/null 2>&1); then
-    echo "Gate 0 FAILED: unstaged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/)." >&2
+    echo "Gate 0 FAILED: unstaged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/)." >&2
     exit 1
 fi
 if ! (cd "${REPO_ROOT}" && git diff --cached --exit-code -- "${FROZEN_PATHS[@]}" >/dev/null 2>&1); then
-    echo "Gate 0 FAILED: staged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/)." >&2
+    echo "Gate 0 FAILED: staged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/)." >&2
     exit 1
 fi
 WT_STATUS="$(cd "${REPO_ROOT}" && git status --porcelain -- "${FROZEN_PATHS[@]}")"
@@ -67,17 +67,17 @@ if [ -n "${WT_STATUS}" ]; then
     echo "${WT_STATUS}" >&2
     exit 1
 fi
-if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.5 >/dev/null 2>&1); then
-    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.5..HEAD -- "${FROZEN_PATHS[@]}")"
+if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.6 >/dev/null 2>&1); then
+    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.6..HEAD -- "${FROZEN_PATHS[@]}")"
     if [ -n "${TAG_DIFF}" ]; then
-        echo "Gate 0 FAILED: verified core modified since v0.0.5:" >&2
+        echo "Gate 0 FAILED: verified core modified since v0.0.6:" >&2
         echo "${TAG_DIFF}" >&2
         exit 1
     fi
 else
-    echo "[INFO] Gate 0: tag v0.0.5 not yet present; verified clean working-tree immutability."
+    echo "[INFO] Gate 0: tag v0.0.6 not yet present; verified clean working-tree immutability."
 fi
-echo "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/."
+echo "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/."
 
 # ---------------------------------------------------------------------------
 # Gate 1: Lean 4 Clean Build (Zero Mathlib, Zero Warnings)
@@ -117,12 +117,12 @@ for pat in "${FORBIDDEN_LEAN_PATTERNS[@]}"; do
     fi
 done
 (cd "${LEAN_DIR}" && lake env lean scripts/audit_axioms.lean)
-echo "[PASS] Gate 2: Zero forbidden tokens; all 10 constructive theorem signatures and axiom allowlists verified (0/10 Classical.choice, 3/10 [])."
+echo "[PASS] Gate 2: Zero forbidden tokens; all 30 constructive theorem signatures and axiom allowlists verified (0/30 Classical.choice, 8/30 [])."
 
 # ---------------------------------------------------------------------------
-# Gate 3: Golden Vector Export (>=620 Cases, Deterministic Byte-Identical)
+# Gate 3: Golden & Protocol Vector Export (Deterministic Byte-Identical)
 # ---------------------------------------------------------------------------
-gate_header "Gate 3: Golden Vector Export"
+gate_header "Gate 3: Golden & Protocol Vector Export"
 TMP_VEC_DIR="$(mktemp -d)"
 VEC_RUN1="${TMP_VEC_DIR}/vectors_run1.json"
 VEC_RUN2="${TMP_VEC_DIR}/vectors_run2.json"
@@ -158,9 +158,44 @@ if [ -z "${VECTOR_COUNT}" ] || [ "${VECTOR_COUNT}" -lt 620 ]; then
     echo "Gate 3 FAILED: expected >=620 golden vectors, found '${VECTOR_COUNT}'." >&2
     exit 1
 fi
+
+PROTO_VECTORS_FILE="${REPO_ROOT}/vectors/v006_protocol_vectors.json"
+PROTO_RUN1="${TMP_VEC_DIR}/proto_run1.json"
+PROTO_RUN2="${TMP_VEC_DIR}/proto_run2.json"
+(cd "${LEAN_DIR}" && lake exe export_protocol_vectors "${PROTO_RUN1}")
+(cd "${LEAN_DIR}" && lake exe export_protocol_vectors "${PROTO_RUN2}")
+
+PH1="$(sha256_file "${PROTO_RUN1}")"
+PH2="$(sha256_file "${PROTO_RUN2}")"
+if [ "${PH1}" != "${PH2}" ]; then
+    rm -rf "${TMP_VEC_DIR}"
+    echo "Gate 3 FAILED: export_protocol_vectors is non-deterministic (${PH1} vs ${PH2})." >&2
+    exit 1
+fi
+if [ ! -f "${PROTO_VECTORS_FILE}" ]; then
+    rm -rf "${TMP_VEC_DIR}"
+    echo "Gate 3 FAILED: tracked protocol vectors file missing at ${PROTO_VECTORS_FILE}" >&2
+    exit 1
+fi
+PH_TRACKED="$(sha256_file "${PROTO_VECTORS_FILE}")"
+if [ "${PH1}" != "${PH_TRACKED}" ]; then
+    rm -rf "${TMP_VEC_DIR}"
+    echo "Gate 3 FAILED: exported protocol vectors (${PH1}) differ from tracked vectors/v006_protocol_vectors.json (${PH_TRACKED})." >&2
+    exit 1
+fi
+if ! grep -Eqm 1 '"schemaVersion"[[:space:]]*:[[:space:]]*"1\.0\.0"' "${PROTO_RUN1}"; then
+    echo "Gate 3 FAILED: unexpected or missing schemaVersion '1.0.0' in exported protocol vectors." >&2
+    exit 1
+fi
+PROTO_COUNT="$(grep -Eom 1 '"vectorCount"[[:space:]]*:[[:space:]]*[0-9]+' "${PROTO_RUN1}" | grep -Eo '[0-9]+')"
+if [ -z "${PROTO_COUNT}" ] || [ "${PROTO_COUNT}" -lt 28 ]; then
+    echo "Gate 3 FAILED: expected >=28 protocol vectors, found '${PROTO_COUNT}'." >&2
+    exit 1
+fi
+
 rm -rf "${TMP_VEC_DIR}"
 TMP_VEC_DIR=""
-echo "[PASS] Gate 3: ${VECTOR_COUNT} golden vectors verified byte-identical (SHA256=${H1})."
+echo "[PASS] Gate 3: ${VECTOR_COUNT} golden vectors (SHA256=${H1}) + ${PROTO_COUNT} protocol vectors (SHA256=${PH1}) verified byte-identical."
 
 # ---------------------------------------------------------------------------
 # Gate 4a: Rust Quality, #![forbid(unsafe_code)], Property & Truth-Table Tests
@@ -172,6 +207,7 @@ for rel in \
     "crates/sim-channel/src/lib.rs" \
     "crates/sim-eval/src/lib.rs" \
     "crates/sim-eval/src/main.rs" \
+    "crates/mesh-codec/src/lib.rs" \
     "crates/mesh-iroh/src/lib.rs"; do
     if ! grep -Fq '#![forbid(unsafe_code)]' "${REPO_ROOT}/${rel}"; then
         echo "Gate 4a FAILED: missing #![forbid(unsafe_code)] in ${rel}" >&2
@@ -193,7 +229,8 @@ if MIRI_VER="$(cargo +nightly miri --version 2>/dev/null)"; then
     # zero host filesystem/clock syscalls, and byte-identical serialization across seeds.
     (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-core --lib)
     (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-channel --lib)
-    echo "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib and sim-channel --lib."
+    (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p mesh-codec --lib -- --skip prop_)
+    echo "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib, sim-channel --lib, and mesh-codec --lib."
 elif [ "${CI_REQUIRE_MIRI:-0}" = "1" ]; then
     echo "Gate 4b FAILED: CI_REQUIRE_MIRI=1 but cargo +nightly miri is not available." >&2
     exit 1
@@ -202,11 +239,26 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Gate 4c: Kani Bit-Vector Codec & Automata Verification (Auto)
+# ---------------------------------------------------------------------------
+gate_header "Gate 4c: Kani Bit-Vector Codec & Automata Verification (mesh-codec)"
+if KANI_VER="$(cargo kani --version 2>/dev/null)"; then
+    echo "Detected Kani: ${KANI_VER}"
+    (cd "${CRATES_DIR}" && cargo kani -p mesh-codec --output-format terse)
+    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (11/11) verified for mesh-codec."
+elif [ "${CI_REQUIRE_KANI:-0}" = "1" ]; then
+    echo "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available." >&2
+    exit 1
+else
+    echo "[SKIP] Gate 4c: cargo kani not available on host."
+fi
+
+# ---------------------------------------------------------------------------
 # Gate 5a: Differential Verification (Lean <-> Rust sim-core <-> Cedar 4.15)
 # ---------------------------------------------------------------------------
 gate_header "Gate 5a: Differential Verification (Lean <-> sim-core <-> Cedar 4.15)"
 (cd "${CRATES_DIR}" && cargo test -p sim-eval --test differential_vectors -- --nocapture)
-echo "[PASS] Gate 5a: 100% Decision & DenyReason parity verified across all Lean golden vectors."
+echo "[PASS] Gate 5a: 100% parity verified across 632 golden vectors, 28 v0.0.6 protocol vectors, and 18 crypto-bridge flows."
 
 # ---------------------------------------------------------------------------
 # Gate 5b: Cedar SMT Policy Audit via cedar-policy-symcc (Auto-Enabled)
@@ -277,7 +329,7 @@ if [ "${SKIP_BENCH}" -eq 1 ]; then
 else
     (cd "${CRATES_DIR}" && cargo bench -p sim-eval -- --quick)
 fi
-echo "[PASS] Gate 7: Criterion wire-budget (<1,200 B) and admission-latency microbenchmarks passed."
+echo "[PASS] Gate 7: Criterion wire-budget (<1,200 B inner CBOR, 640 B / 1,280 B padded cells) and admission-latency microbenchmarks passed."
 
 # ---------------------------------------------------------------------------
 # Gate 8: Cross-Platform CI Parity & Scope-Terminology Hygiene
@@ -294,14 +346,14 @@ for req_file in "${CI_YML}" "${CI_SH}" "${CI_PS}"; do
     fi
 done
 
-for needle in "ubuntu-latest" "macos-latest" "windows-latest" "leanprover/lean4:v4.36.0" "cvc5" "miri" "ci_gate.sh" "ci_gate.ps1"; do
+for needle in "ubuntu-latest" "macos-latest" "windows-latest" "leanprover/lean4:v4.36.0" "cvc5" "miri" "kani" "ci_gate.sh" "ci_gate.ps1"; do
     if ! grep -Fq "${needle}" "${CI_YML}"; then
         echo "Gate 8 FAILED: .github/workflows/ci.yml missing required entry '${needle}'." >&2
         exit 1
     fi
 done
 
-for gate_marker in "Gate 0:" "Gate 1:" "Gate 2:" "Gate 3:" "Gate 4a:" "Gate 4b:" "Gate 5a:" "Gate 5b:" "Gate 6:" "Gate 7:" "Gate 8:" "Gate 9:"; do
+for gate_marker in "Gate 0:" "Gate 1:" "Gate 2:" "Gate 3:" "Gate 4a:" "Gate 4b:" "Gate 4c:" "Gate 5a:" "Gate 5b:" "Gate 6:" "Gate 7:" "Gate 8:" "Gate 9:"; do
     if ! grep -Fq "${gate_marker}" "${CI_SH}"; then
         echo "Gate 8 FAILED: scripts/ci_gate.sh missing '${gate_marker}'." >&2
         exit 1
@@ -359,8 +411,8 @@ done
 (cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test loopback_e2e -- --nocapture)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test lan_mdns -- --nocapture)
-echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (17/17), and lan_mdns passed."
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (21/21), and lan_mdns passed."
 
 echo ""
-echo "ALL GATES (0-9) PASSED."
+echo "ALL GATES (0-9 + 4c) PASSED."
 exit 0

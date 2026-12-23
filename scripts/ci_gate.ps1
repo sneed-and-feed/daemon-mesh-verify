@@ -75,10 +75,10 @@ function Invoke-Captured {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.5 Tag Anchor)"
-$frozenPaths = @("lean/", "crates/sim-core/", "crates/sim-policy/", "policies/", "vectors/")
+Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)"
+$frozenPaths = @("lean/", "crates/sim-core/", "crates/sim-policy/", "crates/mesh-codec/", "policies/", "vectors/")
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
@@ -86,11 +86,11 @@ try {
     try {
         & git diff --exit-code -- @frozenPaths | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            throw "Gate 0 FAILED: unstaged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/)."
+            throw "Gate 0 FAILED: unstaged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/)."
         }
         & git diff --cached --exit-code -- @frozenPaths | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            throw "Gate 0 FAILED: staged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/)."
+            throw "Gate 0 FAILED: staged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/)."
         }
         $wtStatus = & git status --porcelain -- @frozenPaths
         if ($LASTEXITCODE -ne 0) {
@@ -100,18 +100,18 @@ try {
             throw "Gate 0 FAILED: dirty working tree under verified core:`n$($wtStatus -join "`n")"
         }
 
-        & git rev-parse --verify --quiet v0.0.5 | Out-Null
+        & git rev-parse --verify --quiet v0.0.6 | Out-Null
         $hasTag = ($LASTEXITCODE -eq 0)
         if ($hasTag) {
-            $tagDiff = & git diff --name-only v0.0.5..HEAD -- @frozenPaths
+            $tagDiff = & git diff --name-only v0.0.6..HEAD -- @frozenPaths
             if ($LASTEXITCODE -ne 0) {
-                throw "Gate 0 FAILED: git diff against v0.0.5 errored."
+                throw "Gate 0 FAILED: git diff against v0.0.6 errored."
             }
             if ($tagDiff) {
-                throw "Gate 0 FAILED: verified core modified since v0.0.5:`n$($tagDiff -join "`n")"
+                throw "Gate 0 FAILED: verified core modified since v0.0.6:`n$($tagDiff -join "`n")"
             }
         } else {
-            Write-Host "[INFO] Gate 0: tag v0.0.5 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
+            Write-Host "[INFO] Gate 0: tag v0.0.6 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
         }
     } finally {
         Pop-Location
@@ -119,7 +119,7 @@ try {
 } finally {
     $ErrorActionPreference = $prevPref
 }
-Write-Host "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, policies/, vectors/." -ForegroundColor Green
+Write-Host "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 1: Lean 4 Clean Build (Zero Mathlib, Zero Warnings)
@@ -158,12 +158,12 @@ foreach ($f in $leanSpecFiles) {
     }
 }
 Invoke-Checked -WorkDir $LeanDir -Command "lake" -Arguments @("env", "lean", "scripts/audit_axioms.lean")
-Write-Host "[PASS] Gate 2: Zero forbidden tokens; all 10 constructive theorem signatures and axiom allowlists verified (0/10 Classical.choice, 3/10 [])." -ForegroundColor Green
+Write-Host "[PASS] Gate 2: Zero forbidden tokens; all 30 constructive theorem signatures and axiom allowlists verified (0/30 Classical.choice, 8/30 [])." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
-# Gate 3: Golden Vector Export (>=620 Cases, Deterministic Byte-Identical)
+# Gate 3: Golden & Protocol Vector Export (Deterministic Byte-Identical)
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 3: Golden Vector Export"
+Write-GateHeader "Gate 3: Golden & Protocol Vector Export"
 $tmpVecDir = Join-Path ([System.IO.Path]::GetTempPath()) ("daemon-mesh-vec-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpVecDir -Force | Out-Null
 try {
@@ -193,7 +193,33 @@ try {
     if ([int]$vecJson.vectorCount -lt 620 -or $vecJson.vectors.Count -ne [int]$vecJson.vectorCount) {
         throw "Gate 3 FAILED: expected >=620 vectors with matching vectorCount (got $($vecJson.vectorCount) / $($vecJson.vectors.Count))."
     }
-    Write-Host "[PASS] Gate 3: $($vecJson.vectorCount) golden vectors verified byte-identical (SHA256=$h1)." -ForegroundColor Green
+
+    $protoVectorsFile = Join-Path $RepoRoot "vectors\v006_protocol_vectors.json"
+    $protoRun1 = Join-Path $tmpVecDir "proto_run1.json"
+    $protoRun2 = Join-Path $tmpVecDir "proto_run2.json"
+    Invoke-Checked -WorkDir $LeanDir -Command "lake" -Arguments @("exe", "export_protocol_vectors", $protoRun1)
+    Invoke-Checked -WorkDir $LeanDir -Command "lake" -Arguments @("exe", "export_protocol_vectors", $protoRun2)
+
+    $ph1 = (Get-FileHash -Path $protoRun1 -Algorithm SHA256).Hash
+    $ph2 = (Get-FileHash -Path $protoRun2 -Algorithm SHA256).Hash
+    if ($ph1 -ne $ph2) {
+        throw "Gate 3 FAILED: export_protocol_vectors is non-deterministic ($ph1 vs $ph2)."
+    }
+    if (-not (Test-Path $protoVectorsFile)) {
+        throw "Gate 3 FAILED: tracked protocol vectors file missing at $protoVectorsFile"
+    }
+    $phTracked = (Get-FileHash -Path $protoVectorsFile -Algorithm SHA256).Hash
+    if ($ph1 -ne $phTracked) {
+        throw "Gate 3 FAILED: exported protocol vectors ($ph1) differ from tracked vectors/v006_protocol_vectors.json ($phTracked)."
+    }
+    $protoJson = Get-Content $protoRun1 -Raw | ConvertFrom-Json
+    if ($protoJson.schemaVersion -ne "1.0.0") {
+        throw "Gate 3 FAILED: unexpected protocol schemaVersion '$($protoJson.schemaVersion)' (expected '1.0.0')."
+    }
+    if ([int]$protoJson.vectorCount -lt 28) {
+        throw "Gate 3 FAILED: expected >=28 protocol vectors (got $($protoJson.vectorCount))."
+    }
+    Write-Host "[PASS] Gate 3: $($vecJson.vectorCount) golden vectors (SHA256=$h1) + $($protoJson.vectorCount) protocol vectors (SHA256=$ph1) verified byte-identical." -ForegroundColor Green
 } finally {
     Remove-Item -Path $tmpVecDir -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -208,6 +234,7 @@ $crateRoots = @(
     "crates\sim-channel\src\lib.rs",
     "crates\sim-eval\src\lib.rs",
     "crates\sim-eval\src\main.rs",
+    "crates\mesh-codec\src\lib.rs",
     "crates\mesh-iroh\src\lib.rs"
 )
 foreach ($rel in $crateRoots) {
@@ -247,10 +274,11 @@ if ($miriAvailable) {
     try {
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-core", "--lib")
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-channel", "--lib")
+        Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "mesh-codec", "--lib", "--", "--skip", "prop_")
     } finally {
         $env:MIRIFLAGS = $prevMiriFlags
     }
-    Write-Host "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib and sim-channel --lib." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib, sim-channel --lib, and mesh-codec --lib." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_MIRI -eq "1") {
     throw "Gate 4b FAILED: CI_REQUIRE_MIRI=1 but cargo +nightly miri is not available."
 } else {
@@ -258,11 +286,37 @@ if ($miriAvailable) {
 }
 
 # ---------------------------------------------------------------------------
+# Gate 4c: Kani Bit-Vector Codec & Automata Verification (Auto)
+# ---------------------------------------------------------------------------
+Write-GateHeader "Gate 4c: Kani Bit-Vector Codec & Automata Verification (mesh-codec)"
+$kaniAvailable = $false
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $kaniVer = & cargo kani --version 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        $kaniAvailable = $true
+        Write-Host "Detected Kani: $kaniVer"
+    }
+} finally {
+    $ErrorActionPreference = $prevPref
+}
+
+if ($kaniAvailable) {
+    Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("kani", "-p", "mesh-codec", "--output-format", "terse")
+    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (11/11) verified for mesh-codec." -ForegroundColor Green
+} elseif ($env:CI_REQUIRE_KANI -eq "1") {
+    throw "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available."
+} else {
+    Write-Host "[SKIP] Gate 4c: cargo kani not available on host." -ForegroundColor Yellow
+}
+
+# ---------------------------------------------------------------------------
 # Gate 5a: Differential Verification (Lean <-> Rust sim-core <-> Cedar 4.15)
 # ---------------------------------------------------------------------------
 Write-GateHeader "Gate 5a: Differential Verification (Lean <-> sim-core <-> Cedar 4.15)"
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-eval", "--test", "differential_vectors", "--", "--nocapture")
-Write-Host "[PASS] Gate 5a: 100% Decision & DenyReason parity verified across all Lean golden vectors." -ForegroundColor Green
+Write-Host "[PASS] Gate 5a: 100% parity verified across 632 golden vectors, 28 v0.0.6 protocol vectors, and 18 crypto-bridge flows." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 5b: Cedar SMT Policy Audit via cedar-policy-symcc (Auto-Enabled)
@@ -350,7 +404,7 @@ if ($SkipBench) {
 } else {
     Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("bench", "-p", "sim-eval", "--", "--quick")
 }
-Write-Host "[PASS] Gate 7: Criterion wire-budget (<1,200 B) and admission-latency microbenchmarks passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 7: Criterion wire-budget (<1,200 B inner CBOR, 640 B / 1,280 B padded cells) and admission-latency microbenchmarks passed." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 8: Cross-Platform CI Parity & Scope-Terminology Hygiene
@@ -367,7 +421,7 @@ foreach ($reqFile in @($ciYml, $ciSh, $ciPs)) {
 }
 
 $ymlText = Get-Content $ciYml -Raw
-foreach ($needle in @("ubuntu-latest", "macos-latest", "windows-latest", "leanprover/lean4:v4.36.0", "cvc5", "miri", "ci_gate.sh", "ci_gate.ps1")) {
+foreach ($needle in @("ubuntu-latest", "macos-latest", "windows-latest", "leanprover/lean4:v4.36.0", "cvc5", "miri", "kani", "ci_gate.sh", "ci_gate.ps1")) {
     if ($ymlText -notmatch [regex]::Escape($needle)) {
         throw "Gate 8 FAILED: .github/workflows/ci.yml missing required entry '$needle'."
     }
@@ -375,7 +429,7 @@ foreach ($needle in @("ubuntu-latest", "macos-latest", "windows-latest", "leanpr
 
 $shText = Get-Content $ciSh -Raw
 $psText = Get-Content $ciPs -Raw
-foreach ($gateMarker in @("Gate 0:", "Gate 1:", "Gate 2:", "Gate 3:", "Gate 4a:", "Gate 4b:", "Gate 5a:", "Gate 5b:", "Gate 6:", "Gate 7:", "Gate 8:", "Gate 9:")) {
+foreach ($gateMarker in @("Gate 0:", "Gate 1:", "Gate 2:", "Gate 3:", "Gate 4a:", "Gate 4b:", "Gate 4c:", "Gate 5a:", "Gate 5b:", "Gate 6:", "Gate 7:", "Gate 8:", "Gate 9:")) {
     if ($shText -notmatch [regex]::Escape($gateMarker)) {
         throw "Gate 8 FAILED: scripts/ci_gate.sh missing '$gateMarker'."
     }
@@ -443,8 +497,8 @@ foreach ($mf in $meshFiles) {
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "loopback_e2e", "--", "--nocapture")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "lan_mdns", "--", "--nocapture")
-Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (17/17), and lan_mdns passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (21/21), and lan_mdns passed." -ForegroundColor Green
 
 Write-Host ""
-Write-Host "ALL GATES (0-9) PASSED." -ForegroundColor Green
+Write-Host "ALL GATES (0-9 + 4c) PASSED." -ForegroundColor Green
 exit 0

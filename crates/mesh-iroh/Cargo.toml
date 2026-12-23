@@ -6,6 +6,7 @@ license.workspace = true
 description = "Offline-first Iroh 1.7 + iroh-gossip + LAN mDNS transport shell over verified sim-core and sim-policy"
 
 [dependencies]
+mesh-codec.workspace = true
 sim-core.workspace = true
 sim-policy.workspace = true
 

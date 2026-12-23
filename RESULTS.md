@@ -1,84 +1,98 @@
-# Verification & Benchmark Results: Offline-First Inter-Daemon Capability, Co-Presence & Owner-Root Recovery Protocol (`v0.0.5`)
+# Verification & Benchmark Results: Offline-First Inter-Daemon Capability, Co-Presence & Owner-Root Recovery Protocol (`v0.0.6`)
 
-> **Provenance:** `seeds=42..52` (10 deterministic seeds, 30-day virtual horizon) · `lean_toolchain=leanprover/lean4:v4.36.0` (Zero Mathlib) · `cedar-policy=4.15.0` · `cedar-policy-symcc=0.9.1` · `cvc5 1.3.1` (Ubuntu/macOS/Windows CI) · Rust Workspace (`edition = "2024"`, `#![forbid(unsafe_code)]`, `clippy.toml` `HashMap`/`HashSet` ban) · `iroh=1.7.0` / `iroh-gossip=0.101` / `iroh-mdns-address-lookup=0.6.1`
+> **Provenance:** `seeds=42..52` (10 deterministic seeds, 30-day virtual horizon) · `lean_toolchain=leanprover/lean4:v4.36.0` (Zero Mathlib) · `cedar-policy=4.15.0` · `cedar-policy-symcc=0.9.1` · `cvc5 1.3.1` (Ubuntu/macOS/Windows CI) · `kani-verifier=0.69.0` / `CBMC 6.11.0` (CaDiCaL) · Rust Workspace (`edition = "2024"`, `#![forbid(unsafe_code)]`, `clippy.toml` `HashMap`/`HashSet` ban) · `iroh=1.7.0` / `iroh-gossip=0.101` / `iroh-mdns-address-lookup=0.6.1`
 
 ---
 
-## 1. Acceptance Target Scorecard (`v0.0.5`)
+## 1. Acceptance Target Scorecard (`v0.0.6`)
 
 | Acceptance Target | Requirement | Measured Result | Status |
 | :--- | :--- | :--- | :---: |
-| **Lean 4 Formal Soundness (`lean/`)** | 10 core theorems (incl. `root_rotation_soundness`), 0 `sorry`, 0 Mathlib, 0 warnings | **10 / 10** locked theorems, **0 / 10 `Classical.choice`** (100% constructive), **3 / 10 zero-axiom (`[]`)**, 6 / 10 `[propext]`, 1 / 10 `[propext, Quot.sound]`, **-71 LOC** golfed (`3,400` total LOC), 0 warnings (11 strict linters), **24.31 s** clean build; hashing treated abstractly via `UnforgeabilityInvariant` | **PASS** |
-| **Golden Vector & Crypto Bridge Parity (Gate 5a)** | `>= 620` cases (`schemaVersion: "3.0.0"`) + real Ed25519/BLAKE3 bridge, 100% parity | **632 / 632** Lean golden vectors (`103` `Permit`, `529` `Deny`, **23 / 23** `DenyReason`s, `SHA-256: 7127F6...A3CE`) verifying symbolic kernel + raw-numeric Cedar authorizer, plus **18 / 18** real Ed25519/BLAKE3 `CapabilityBundle`, `CompactCborBundle`, and signed root-recovery bridge flows at 100% parity | **PASS** |
-| **Shrunk Cedar TCB & SMT Verification (Gate 5b)** | Raw numeric & root-epoch bounds enforced directly in Cedar + exhaustive truth-table + `cvc5` SymCC proofs | **19** strictly validated rules (3 `permit` + 16 pairwise-disjoint `forbid`) enforcing raw depth, expiry, quorum, distance, witness-age, user-presence freshness, root-epoch rollback/staleness, equivocation freeze, recovery-window delay, and `Low`/`Medium` grandfathering; **10,752-case** Cartesian truth-table + 23/23 `DenyReason` parity + live `cedar-policy-symcc 0.9.1` (`cvc5`) proofs of all 3 invariants enforced on Ubuntu, macOS, and Windows CI via `SIM_POLICY_REQUIRE_CVC5=1` | **PASS** |
-| **Compact Wire Frame Budget** | `< 480 B` warm CBOR (no presence), `< 600 B` warm CBOR (+ presence), `< 1,200 B` cold DAG-CBOR (depth-2 + 2 witnesses) | **452 B** warm CID-referenced `CompactCborBundle` without presence (`<= 2` BLE 5.4 DLE PDUs; **458 B** on Iroh wire); **568 B** warm `CompactCborBundle` with signed `UserPresenceAttestation` (`+116 B`; **574 B** on Iroh wire); **1,177 B** cold self-contained DAG-CBOR with presence (**1,183 B** on Iroh wire); **214 B** `0x05` blobs-only hydration; **256 B** fixed-size encrypted `BlindedGossipEnvelope` (all 5 delta types); **4,819 B** A2A JSON-RPC | **PASS** |
+| **Lean 4 Formal Soundness & Non-Vacuity (`lean/`)** | 30 locked constructive theorems (`Soundness`, `NonVacuity`, `EnvelopeSpec`, `SessionAutomata`, `KeyRotation`), 0 `sorry`, 0 Mathlib, 0 warnings | **30 / 30** signature-locked theorems, **0 / 30 `Classical.choice`** (100% constructive), **8 / 30 zero-axiom (`[]`)**, 20 / 30 `[propext]`, 2 / 30 `[propext, Quot.sound]`; `v0.0.6` modules golfed **-50.7%** (`2,748 → 1,356 LOC`; `5,110 LOC` total across `lean/DaemonSpec/*.lean`), 0 warnings across 11 strict linters | **PASS** |
+| **Golden, Protocol & Crypto Bridge Parity (Gate 5a)** | `>= 620` golden vectors (`v3.0.0`) + `>= 28` `v0.0.6` protocol vectors (`v1.0.0`) + 18 Ed25519/BLAKE3 flows | **632 / 632** Lean golden vectors (`SHA-256: 7127F6...A3CE`, **23 / 23** `DenyReason`s, byte-identical to `v0.0.5`), **28 / 28** `v0.0.6` protocol vectors (`SHA-256: 07D33A...7DA17`: 8 envelope + 10 auth hydration + 10 witness echo), and **18 / 18** real Ed25519/BLAKE3 bridge flows at 100% parity | **PASS** |
+| **Shrunk Cedar TCB & Multi-Tier SMT (Gate 5b)** | Raw numeric & root-epoch bounds enforced directly in Cedar + exhaustive truth-table + `cvc5` SymCC proofs for Low/Med/High | **19** strictly validated rules (3 `permit` + 16 pairwise-disjoint `forbid`), **10,752-case** Cartesian truth-table + 23/23 `DenyReason` parity, and **5 / 5** live `cedar-policy-symcc 0.9.1` (`cvc5 1.3.1`) SMT suites proving exact equivalence & safety across **`InvokeLow`**, **`InvokeMedium`**, and **`InvokeHigh`** plus 16-rule minimality and 64-bit Long overflow safety on Ubuntu, macOS, and Windows CI (`SIM_POLICY_REQUIRE_CVC5=1`) | **PASS** |
+| **Kani CBMC Bit-Vector Codec Proofs (Gate 4c)** | Exhaustive SAT/SMT bit-vector proofs for canonical LEB128, `InvokeMeta`, padded cells, 256 B envelopes, gossip deltas & session automata | **11 / 11** Kani CBMC (`0.69.0` / `CBMC 6.11.0`, CaDiCaL) harnesses in zero-dependency `#![forbid(unsafe_code)]` `crates/mesh-codec` verified with **0 failures** | **PASS** |
+| **Compact Wire Budget & Uniform Length Classes** | `< 480 B` warm CBOR (no pres.), `< 600 B` warm CBOR (+ pres.), `< 1,200 B` cold DAG-CBOR; uniform QUIC warm/cold cells | Inner payloads: **452 B** warm no-presence, **568 B** warm + presence, **1,177 B** cold DAG-CBOR, **4,819 B** A2A JSON-RPC; live `DAEMON_AUTH_ALPN` padded cells: **`warm_low == warm_high == hydrate == 640 B`** (`CELL_WARM_BYTES`), **`cold == 1,280 B`** (`CELL_COLD_BYTES`), **`max == 2,048 B`**; exact **256 B** epoch-AAD `BlindedGossipEnvelope` across all 5 deltas | **PASS** |
 | **End-to-End Admission Latency (`depth <= 10`)** | `p99 < 3.0 ms` on host CPU & calibrated edge model (incl. signed user-presence + 19-rule raw-numeric Cedar) | **1.177 ms** host-CPU Criterion mean (`[1.155, 1.202] ms`) at depth 10; **2.171 ± 0.015 ms** calibrated edge-model `p99` at depth 10 | **PASS** |
-| **Memory Safety & Multi-Seed Determinism (Gate 4a/4b)** | `#![forbid(unsafe_code)]`, `HashMap`/`HashSet` ban, Miri `-Zmiri-many-seeds=0..16` | Enforced across all **5** workspace crates (`crates/clippy.toml` bans `HashMap`/`HashSet` except Cedar `Entity::new` FFI); Miri strict-isolation + 16 entropy seeds PASS on `sim-core --lib` (`5/5 × 16 = 80` runs) and `sim-channel --lib` (`8/8 × 16 = 128` runs) with pinned byte-identical digests | **PASS** |
+| **Memory Safety & Multi-Seed Determinism (Gate 4a/4b)** | `#![forbid(unsafe_code)]`, `HashMap`/`HashSet` ban, Miri `-Zmiri-many-seeds=0..16` | Enforced across all **6** workspace crates (`crates/clippy.toml` bans `HashMap`/`HashSet` except Cedar `Entity::new` FFI); Miri strict-isolation + 16 entropy seeds PASS on `sim-core --lib`, `sim-channel --lib`, and `mesh-codec --lib -- --skip prop_` with pinned byte-identical digests | **PASS** |
 | **Byte-Identical Deterministic Replay (Gate 6)** | Identical SHA-256 across repeated `--seed 42 --plots` runs | **12 / 12** CSV, JSONL, and SVG artifacts (all 6 CSVs incl. `root_recovery.csv`, `incident_traces.jsonl`, and all 5 SVGs incl. `charts/root_recovery.svg`) verified 100% byte-identical | **PASS** |
-| **Live Offline Transport & Cross-Platform CI (Gates 8–9)** | 3-OS CI + twin PS1/POSIX scripts + hygiene + live offline Iroh 1.7 (`mesh-iroh`) | `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest` + Miri + `cvc5 1.3.1`), `mesh-iroh` **31 / 31** tests (`13/13` unit, `17/17` `loopback_e2e`, `1/1` live `lan_mdns`, 0 relays, 0 AGPL deps), 0 hygiene hits | **PASS** |
+| **Live Offline Transport & Cross-Platform CI (Gates 8–9)** | 3-OS CI + Miri + Kani + twin PS1/POSIX scripts + hygiene + live offline Iroh 1.7 (`mesh-iroh`) | `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest` + Miri + Kani + `cvc5 1.3.1`), `mesh-iroh` **41 / 41** tests (`19/19` unit, `21/21` `loopback_e2e`, `1/1` live `lan_mdns`, 0 relays, 0 AGPL deps), 0 hygiene hits | **PASS** |
 
 ---
 
-## 2. Owner-Root Recovery, Rotation & Proof Hardening (`v0.0.5` Summary)
+## 2. `v0.0.6` Formal Hardening & Verification Closure Summary
 
-Wave 5 (`v0.0.5`) closes the owner-root single-point-of-failure seam while strengthening the constructive proof base, Cedar policy kernel, live offline Iroh transport, and multi-seed fault evaluation:
+Wave 6 (`v0.0.6`) closes four deductive formal-verification blind spots and two concrete wire/codec seams while preserving `v0.0.5`'s verified `sim-core` kernel, `policies/daemon.cedar`, and 632-vector `schemaVersion: "3.0.0"` baseline byte-identically:
 
-1. **10th Constructive Lean Theorem (`root_rotation_soundness`) + Zero-Axiom Proof Golfing:** Extended the zero-Mathlib Lean 4.36 specification with `RootManifest`, `RootTransition`, `GuardianClass` (`Human` | `Device`), `RecoveryVeto`, `RootFaultEvidence`, **23** canonical `DenyReason` variants, and Theorem 10 (`DaemonSpec.root_rotation_soundness`). Subsequent proof golfing reduced `lean/DaemonSpec/*.lean` by **-71 LOC** (`3,471 → 3,400`), eliminated `propext` from Theorems 4 (`equivocation_detectable`) and 6 (`causal_anchoring_required`) to reach **3/10 completely axiom-free (`[]`) theorems** and **0/10 `Classical.choice`**, while preserving bit-identical **632** golden vectors (`schemaVersion: "3.0.0"`).
-2. **Mandatory BLAKE3 Successor Commitment & Dual-Path Offline Root Recovery (`mesh-iroh` + `sim-core`):**
-   - **Mandatory Non-Zero Successor Commitment:** Every genesis and rotated `RootTrustManifest` must commit to an offline pre-generated successor root key via `blake3(b"daemon-mesh/root-successor/v1" || successor_pubkey)`. Zero commitments are rejected fail-closed.
-   - **Instant `0`-Epoch Successor Fast Path (`RootSuccessorRotation`):** Revealing the pre-committed successor public key (with optional retiring-root countersignature) advances `root_epoch -> root_epoch + 1` immediately with zero challenge delay and enforces explicit re-signed `EnrollmentRecord` carry-forward (`carry_forward_devices` / `carry_forward_guardians`), immediately dropping omitted devices from `KeyRegistry`, `trusted_witnesses`, `trusted_authenticators`, and `CidCache`.
-   - **Mixed `Human` + `Device` Guardian Quorum Recovery (`GuardianRecoveryProposal`):** When the pre-committed successor key is unavailable (e.g., lost owner key), recovery requires a threshold quorum containing **at least one `Human` guardian AND at least one `Device` guardian** (homogeneous device-only or human-only subsets are rejected fail-closed) across a checkpoint-epoch challenge window (`recovery_delay_epochs = 72`, ~3 days at 1-hour checkpoints, zero wall-clock dependency). During the window, `Tier::High` intents are deterministically frozen with `Deny(RecoveryPending)`.
-   - **Old-Root Veto Burn, Cooldown & Equivocation Freeze:** The active root can invoke `apply_recovery_veto` during the challenge window to burn the pending proposal and CID, emit `RootFaultEvidence`, and enforce `veto_cooldown_epochs = 24`. Observing two validly signed conflicting manifests at the same `root_epoch` deterministically sets `root_equivocated = true` and freezes `Tier::High` (`Deny(RootEquivocation)`), healing deterministically via `heal_partition_with_transitions` upon a valid higher-epoch transition.
-   - **Bounded Gossip Overlap & Tier-Scoped Grandfathering:** `GossipKeyRing` maintains at most `MAX_GOSSIP_OVERLAP_KEYS = 1` prior symmetric key across a bounded checkpoint-epoch window while fixed-size **256 B** `BlindedGossipEnvelope` frames carry all 5 delta types (adding `0x04 RootFaultEvidenceNotice` and `0x05 RecoveryVetoNotice`). `Tier::High` never grandfathers across root epochs (`intent_root_epoch != active_root_epoch` → `Deny(StaleRootManifest)`), whereas `Tier::Low` and `Tier::Medium` chains issued under an earlier epoch (`intent_root_epoch <= active_root_epoch`) remain grandfathered strictly until their existing capability expiry.
-3. **19-Rule Shrunk-TCB Cedar 4.15 Policies & Live `cvc5` SMT Verification:** Added 5 pairwise-disjoint `forbid` rules (`forbid-root-epoch-rollback`, `forbid-stale-root-manifest`, `forbid-high-stale-intent-root-epoch`, `forbid-high-root-equivocation`, `forbid-high-recovery-pending`) directly in `policies/daemon.cedar` (3 `permit` + 16 `forbid` = **19 rules**), verified by **632/632** Lean golden vector parity, **18/18** real Ed25519+BLAKE3 crypto-bridge flows, **10,752** Cartesian truth-table combinations, and live `cedar-policy-symcc 0.9.1` (`cvc5 1.3.1`) proofs across Ubuntu, macOS, and Windows CI.
-4. **8th Fault Scenario (`RootCompromiseRecovery`) & Honest Losing-Row Boundary Analysis:** Evaluated all 5 protocol stacks under a 24-hour WAN partition during active root-key exposure (`fault_matrix.csv`: **40 rows** = 8 scenarios × 5 stacks) plus a 7-regime × 5-partition sweep (`root_recovery.csv`: **35 rows**, `charts/root_recovery.svg`), explicitly reporting both winning regimes and hard physical/protocol losing rows (§4.2).
+1. **Antecedent Inhabitance & Guard-Minimality (`lean/DaemonSpec/NonVacuity.lean`):** Proves constructive `StepStar` & `ValidRootChain` reachability witnesses for `Tier.High` `Permit` across genesis, `0`-epoch `successorReveal`, and post-window mixed `Human`+`Device` `guardianRecovery`; constructively inhabits Theorem 5's `byzantine_quorum_isolation` hypotheses; proves homogeneous-guardian relaxation fails (`guard_minimal_homogeneous_guardians`, **`[]`**); and proves single-guard mutation minimality across all **23** `DenyReason` variants (`all_23_deny_reasons_minimally_witnessed`).
+2. **Epoch-AAD Gossip Binding & 2-Safety Projection Equivalence (`EnvelopeSpec.lean` + `mesh-iroh/src/gossip.rs`):** Binds `sealed_root_epoch.to_le_bytes()` as 8-byte Associated Authenticated Data (AAD) inside `BlindedGossipEnvelope::compute_mac` with **zero extra wire bytes** (still exact **256 B**), closing the `root_epoch_tag() == None` epoch-ceiling seam for `RevocationNotice`, `FaultEvidenceNotice`, and `KeyRotation`. Proves 2-safety relational public-header projection equivalence (`envelope_public_header_projection_equiv`), strict zero-padding round-trip (`envelope_seal_open_roundtrip`), non-zero pad rejection, epoch-AAD separation, and strictly pre-rotation bounded `GossipKeyRing` overlap (`5` locked theorems).
+3. **Uniform Frame-Length Equivalence Classes on `DAEMON_AUTH_ALPN` (`mesh-codec` + `mesh-iroh/src/wire.rs`):** Default `write_frame`/`read_frame` pads warm frames (`0x01`/`0x03`/`0x04`/`0x05`) to **`CELL_WARM_BYTES = 640 B`** and cold `0x02` frames to **`CELL_COLD_BYTES = 1,280 B`** (`CELL_MAX_BYTES = 2,048 B`), eliminating the deterministic `+116 B` `Tier::High` presence-length delta over QUIC (`warm_low == warm_high == 640 B`), while failing closed on any non-zero padding byte or non-minimal cell inflation.
+4. **Interactive Session-Automata Refinement & Device Key-Rotation Proofs (`SessionAutomata.lean`, `KeyRotation.lean` + `ExportProtocolVectors.lean`):** Models 1-RTT `DAEMON_AUTH_ALPN` `CidCache` hydration (`AuthSessionMachine`) and 2-step `DAEMON_WITNESS_ALPN` timed echo (`WitnessSessionMachine`) as pure Mealy automata in Lean (`5` locked theorems: cache non-interference on digest mismatch & `Deny`, warm-hydrated ↔ cold bisimulation, at-most-once receipt linearity `<= 1`, and strict RTT monotonicity), lifts device-level `(did, seq)` `KeyRotationLedger` into Lean (`4/4` completely zero-axiom `[]` theorems), decouples L7 admission behind abstract `SessionBinding`/`SessionBindingVerifier`, enforces live 256-bit `Cid` revocation defense-in-depth in `mesh-iroh`, and exports **28** deterministic differential protocol vectors (`vectors/v006_protocol_vectors.json`, `schemaVersion: "1.0.0"`) verified at 100% parity in Gate 5a.
+5. **Canonical Wire-Codec Bijectivity + Kani CBMC Verification (`crates/mesh-codec`, Gate 4c) & Low/Medium Cedar SMT (`sim-policy`, Gate 5b):** Enforces canonical unsigned LEB128 (`shift > 0 && byte == 0` rejected as `NonCanonical`) and non-canonical `KeyRotation` zero-retiring-signature rejection inside a zero-dependency `#![forbid(unsafe_code)]` crate (`crates/mesh-codec`) verified by **11/11** Kani CBMC bit-vector harnesses + Miri `-Zmiri-many-seeds=0..16`, and extends `crates/sim-policy/tests/symcc_invariants.rs` with live `cvc5 1.3.1` exact-equivalence and safety proofs for `InvokeLow` and `InvokeMedium` alongside `InvokeHigh` (`5/5` SMT suites).
 
 ---
 
 ## 3. Lean 4 Formal Kernel, Golfing Delta & Axiom Audit (`lean/`)
 
-All **ten** soundness theorems in `DaemonSpec.Soundness` are formalized without Mathlib (`Init` / `Std` only) under 11 strict Lean 4.36 linters (`lake clean && lake build`: **24.31 s**, **0 warnings**). Exported golden vectors (`schemaVersion: "3.0.0"`, **632** cases: `362` boundary + `270` fuzz, seed `20261214`) are deterministically byte-identical across repeated runs (`SHA-256: 7127F65D708D65013B5920F3B08CC34654FF93D64098DBC9D9728C7B94C1A3CE`).
+All **thirty** theorems across `DaemonSpec.{Soundness,NonVacuity,EnvelopeSpec,SessionAutomata,KeyRotation}` are formalized without Mathlib (`Init` / `Std` only) under 11 strict Lean 4.36 linters (**0 warnings**). Exported golden vectors (`schemaVersion: "3.0.0"`, **632** cases, `SHA-256: 7127F65D708D65013B5920F3B08CC34654FF93D64098DBC9D9728C7B94C1A3CE`) remain byte-identical to `v0.0.5`, paired with `v0.0.6` protocol vectors (`schemaVersion: "1.0.0"`, **28** cases, `SHA-256: 07D33AADEBF1CF09C65DE25394A64DECDB4C98CACAF63581EC680086ABE7DA17`).
 
-### 3.1 Symbolic Abstraction vs. Real Wire Cryptography (`sim-core`)
+### 3.1 Symbolic Abstraction vs. Real Wire Cryptography (`sim-core` & `mesh-iroh`)
 
-- **Lean 4 Symbolic Layer (`DaemonSpec/Soundness.lean`):** All 10 soundness theorems treat hashing, successor commitments (`commitFn : Did -> Hash`), and signatures abstractly through `VerifyOracle` and `UnforgeabilityInvariant`—no theorem relies on collision resistance of the deterministic 53-bit FNV-1a payload-tag helper in `DolevYao.lean` (now implemented with zero-axiom structural `xorBits 8` for golden-vector serialization).
-- **Rust Wire Layer (`crates/sim-core/src/crypto.rs`):** All wire payloads (`SignedDelegation`, `SignedWitnessReceipt`, `SignedEpochHeader`, `SignedRevocation`, `SignedUserPresenceAttestation`, `SignedRootManifest`, `SignedGuardianApproval`, `SignedRecoveryVeto`, `CapabilityBundle`, and `CompactCborBundle`) are cryptographically bound via domain-separated **BLAKE3** Content Identifiers (`Cid::from_domain_bytes`, `compute_successor_commitment`) and **Ed25519** signatures (`ed25519-dalek`).
-- **Fail-Closed Binding Bridge (`gate_5a_real_ed25519_blake3_crypto_binding_bridge`):** Exercises **18 real Ed25519 + BLAKE3 + `CompactCborBundle` flows** in [`crates/sim-eval/tests/differential_vectors.rs`](crates/sim-eval/tests/differential_vectors.rs) (including signed `SignedRootManifest`, `SignedGuardianApproval`, `SignedRecoveryVeto`, `compute_successor_commitment` / `verify_successor_commitment`, `RootEpochRollback`, `RootEquivocation`, `RecoveryPending`, old-root `Tier::High` denied `StaleRootManifest`, and old-root `Tier::Low` grandfathered `Permit`), while all **632 Lean golden vectors** verify 100% `Decision` and **23/23** `DenyReason` parity across `sim-core` and `cedar-policy 4.15.0`.
+- **Lean 4 Symbolic Layer (`DaemonSpec/*.lean`):** All soundness, non-vacuity, envelope, session-automata, and key-rotation theorems treat hashing, stream/MAC primitives (`StreamFn`, `MacFn`), successor commitments (`commitFn : Did -> Hash`), and signatures abstractly through `VerifyOracle` and `UnforgeabilityInvariant`—no theorem relies on collision resistance of the deterministic 53-bit FNV-1a payload-tag helper in `DolevYao.lean`.
+- **Rust Wire Layer (`crates/sim-core/src/crypto.rs` & `crates/mesh-iroh`):** All wire payloads are cryptographically bound via domain-separated **BLAKE3** Content Identifiers (`Cid::from_domain_bytes`, `compute_successor_commitment`) and **Ed25519** signatures (`ed25519-dalek`), with live 256-bit `Cid` revocation (`revoked_full_cids`) and parent/challenge checks enforced in `mesh-iroh` prior to symbolic projection.
+- **Fail-Closed Differential & Crypto Bridge (`crates/sim-eval/tests/differential_vectors.rs`):** Exercises **632/632** Lean golden vectors (`23/23` `DenyReason` parity), **28/28** `v0.0.6` envelope/auth/witness protocol vectors (`mesh-codec` parity), and **18/18** real Ed25519 + BLAKE3 `CapabilityBundle`, `CompactCborBundle`, and signed root-recovery flows.
 
-### 3.2 `v0.0.5` Lean Golfing Delta Table (`lean/DaemonSpec/*.lean`)
+### 3.2 `v0.0.6` Lean Golfing Delta Table (`lean/DaemonSpec/*.lean`)
 
-Replaced `Nat.xor` in `fnvMixU64` with zero-axiom structural `xorBits 8` (bit-identical), consolidated duplicate private proof helpers in `DolevYao.lean` with zero-axiom proofs, and compressed elimination lemmas across `PolicyKernel.lean`, `StateMachine.lean`, and `Soundness.lean` (**0 dead user-authored lemmas**, **0 forbidden tokens**, **0 warnings**):
+Preserving all `v0.0.5` modules byte-identically (`3,400 LOC`), the four new `v0.0.6` proof modules were golfed by **-1,392 LOC (-50.7%)** while maintaining **30/30** locked theorem signatures, **0/30 `Classical.choice`**, **8/30 zero-axiom `[]`**, and **0 warnings** across 11 strict linters:
 
-| Module | Before LOC (Stage 1) | After LOC (`v0.0.5`) | Delta | `.olean` Elaboration (Baseline → After) |
-| :--- | ---: | ---: | ---: | :---: |
-| `Capability.lean` | 223 | 212 | -11 | 1.7 s → 1.3 s |
-| `CoPresenceDAG.lean` | 219 | 204 | -15 | 1.6 s → 1.4 s |
-| `DolevYao.lean` | 242 | 290 | +48 | 1.9 s → 1.0 s |
-| `ExportVectors.lean` | 1,297 | 1,297 | 0 | 6.7 s → 6.2 s |
-| `PolicyKernel.lean` | 301 | 251 | -50 | 1.8 s → 1.6 s |
-| `Soundness.lean` | 381 | 366 | -15 | 1.2 s → 1.2 s |
-| `StateMachine.lean` | 475 | 447 | -28 | 2.1 s → 1.6 s |
-| `Types.lean` | 333 | 333 | 0 | 2.9 s → 2.9 s |
-| **Total (`lean/DaemonSpec/*.lean`)** | **3,471** | **3,400** | **-71** | Clean `lake clean && lake build`: **24.31 s** (27 jobs, **0 warnings** across 11 strict linters) |
+| Module | `v0.0.6` Initial LOC | `v0.0.6` Golfed LOC | Delta | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `v0.0.5` Core Modules (`8` files) | 3,400 | 3,400 | 0 | Byte-identical to `v0.0.5` (`-71 LOC` golfed in `v0.0.5`) |
+| `NonVacuity.lean` *(new)* | 1,166 | **422** | **-744 (-63.8%)** | Unified `admitHighNoSig` + `flipBase` across all 23 guards |
+| `EnvelopeSpec.lean` *(new)* | 699 | **395** | **-304 (-43.5%)** | Parameterized stream/MAC + zero-pad helper consolidation |
+| `SessionAutomata.lean` *(new)* | 537 | **314** | **-223 (-41.5%)** | Tightened induction proofs for `authRun` and `witnessRun` |
+| `KeyRotation.lean` *(new)* | 346 | **225** | **-121 (-35.0%)** | Eliminated all axioms (**4/4 `[]`**) via structural lemmas |
+| **Subtotal (`4` new `v0.0.6` proof modules)** | **2,748** | **1,356** | **-1,392 (-50.7%)** | **20 new locked constructive theorems** |
+| `ExportProtocolVectors.lean` *(new)* | 354 | 354 | 0 | Deterministic 28-vector JSON exporter (`schemaVersion 1.0.0`) |
+| **Total (`lean/DaemonSpec/*.lean`)** | **6,502** | **5,110** | **-1,392** | `lean/scripts/audit_axioms.lean`: **525 LOC** (30/30 locked) |
 
-*(Core specification and proof modules excluding `ExportVectors.lean`: **2,103 LOC**; `lean/scripts/audit_axioms.lean`: **264 LOC**.)*
+### 3.3 Per-Theorem Axiom Audit (`lake env lean scripts/audit_axioms.lean` — 30/30 Locked)
 
-### 3.3 Per-Theorem Axiom Delta (`lake env lean scripts/audit_axioms.lean` — 10/10 Locked)
+| # | Module / Theorem | Axioms (`v0.0.6`) | Signature Lock |
+| :---: | :--- | :--- | :---: |
+| 1 | `Soundness.attenuation_monotonic` | `[propext, Quot.sound]` | LOCKED |
+| 2 | `Soundness.revocation_irreversible` | `[propext]` | LOCKED |
+| 3 | `Soundness.quorum_co_presence_required` | `[propext]` | LOCKED |
+| 4 | `Soundness.equivocation_detectable` | **`[]` (zero axioms)** | LOCKED |
+| 5 | `Soundness.byzantine_quorum_isolation` | `[propext]` | LOCKED |
+| 6 | `Soundness.causal_anchoring_required` | **`[]` (zero axioms)** | LOCKED |
+| 7 | `Soundness.revocation_crdt_semilattice` | **`[]` (zero axioms)** | LOCKED |
+| 8 | `Soundness.decision_soundness_and_fail_closed` | `[propext]` | LOCKED |
+| 9 | `Soundness.user_presence_attested` | `[propext]` | LOCKED |
+| 10 | `Soundness.root_rotation_soundness` | `[propext]` | LOCKED |
+| 11 | `NonVacuity.high_tier_permit_reachable_genesis_stepstar` | `[propext]` | LOCKED |
+| 12 | `NonVacuity.high_tier_permit_reachable_after_successor_reveal` | `[propext]` | LOCKED |
+| 13 | `NonVacuity.high_tier_permit_reachable_after_guardian_recovery` | `[propext]` | LOCKED |
+| 14 | `NonVacuity.byzantine_quorum_isolation_hypotheses_inhabited` | `[propext]` | LOCKED |
+| 15 | `NonVacuity.guard_minimal_homogeneous_guardians` | **`[]` (zero axioms)** | LOCKED |
+| 16 | `NonVacuity.all_23_deny_reasons_minimally_witnessed` | `[propext]` | LOCKED |
+| 17 | `EnvelopeSpec.envelope_public_header_projection_equiv` | `[propext]` | LOCKED |
+| 18 | `EnvelopeSpec.envelope_seal_open_roundtrip` | `[propext, Quot.sound]` | LOCKED |
+| 19 | `EnvelopeSpec.envelope_nonzero_pad_rejected` | `[propext]` | LOCKED |
+| 20 | `EnvelopeSpec.envelope_epoch_aad_binding` | `[propext]` | LOCKED |
+| 21 | `EnvelopeSpec.keyring_overlap_strictly_pre_rotation` | `[propext]` | LOCKED |
+| 22 | `SessionAutomata.auth_hydration_cache_non_interference_mismatch` | `[propext]` | LOCKED |
+| 23 | `SessionAutomata.auth_hydration_cache_non_interference_deny` | `[propext]` | LOCKED |
+| 24 | `SessionAutomata.auth_hydrated_cold_bisimulation` | `[propext]` | LOCKED |
+| 25 | `SessionAutomata.witness_receipt_at_most_once` | `[propext]` | LOCKED |
+| 26 | `SessionAutomata.witness_receipt_temporal_monotonicity` | `[propext]` | LOCKED |
+| 27 | `KeyRotation.key_rotation_unknown_did_never_registered` | **`[]` (zero axioms)** | LOCKED |
+| 28 | `KeyRotation.key_rotation_equivocation_quarantines` | **`[]` (zero axioms)** | LOCKED |
+| 29 | `KeyRotation.key_rotation_evicts_retired_cache_entries` | **`[]` (zero axioms)** | LOCKED |
+| 30 | `KeyRotation.key_rotation_monotonic_seq` | **`[]` (zero axioms)** | LOCKED |
 
-| # | Theorem (`DaemonSpec.Soundness`) | Before Axioms (Stage 1) | After Axioms (`v0.0.5`) | Delta | Signature Lock |
-| :---: | :--- | :--- | :--- | :--- | :---: |
-| 1 | `attenuation_monotonic` | `[propext, Quot.sound]` | `[propext, Quot.sound]` | unchanged (`Nat.land` / `Nat.bitwise`) | LOCKED |
-| 2 | `revocation_irreversible` | `[propext]` | `[propext]` | unchanged (`admit` → `Scope.entrySub`) | LOCKED |
-| 3 | `quorum_co_presence_required` | `[propext]` | `[propext]` | unchanged | LOCKED |
-| 4 | `equivocation_detectable` | `[propext]` | **`[]` (zero axioms)** | **`-propext` (0 axioms)** | LOCKED |
-| 5 | `byzantine_quorum_isolation` | `[propext]` | `[propext]` | unchanged | LOCKED |
-| 6 | `causal_anchoring_required` | `[propext]` | **`[]` (zero axioms)** | **`-propext` (0 axioms)** | LOCKED |
-| 7 | `revocation_crdt_semilattice` | `[]` | **`[]` (zero axioms)** | 0 axioms | LOCKED |
-| 8 | `decision_soundness_and_fail_closed` | `[propext]` | `[propext]` | unchanged | LOCKED |
-| 9 | `user_presence_attested` | `[propext]` | `[propext]` | unchanged | LOCKED |
-| 10 | `root_rotation_soundness` *(new in `v0.0.5`)* | `[propext]` | `[propext]` | new locked theorem | LOCKED |
-
-**Axiom Audit Summary:** **10 / 10** locked theorem signatures verified, **0 / 10 `Classical.choice`** (100% constructive), **3 / 10 completely axiom-free (`[]`)** (up from 1 / 9 in `v0.0.4`).
+**Axiom Audit Summary:** **30 / 30** locked theorem signatures verified, **0 / 30 `Classical.choice`** (100% constructive), **8 / 30 completely axiom-free (`[]`)**, only 2 / 30 using `Quot.sound`.
 
 ---
 
@@ -260,7 +274,7 @@ Measured full end-to-end admission (`admission_latency.rs`: A2A JSON-RPC decode,
 | **10** | **1,176.5 µs** `[1,154.6, 1,201.9] µs` | `1,788.27` / `2,053.04` / **`2,171.36 µs`** | **1,172 B** | **1,288 B** | 3,105 B | 11,790 B | — |
 | **20** | **1,967.8 µs** `[1,930.7, 2,012.3] µs` | `3,106.73` / `3,564.88` / `3,781.05 µs` | **2,072 B** | **2,188 B** | 5,515 B | 20,486 B | — |
 
-On the live `mesh-iroh` QUIC transport (`DAEMON_AUTH_ALPN`), adding the 3 B binary frame header + 3 B `InvokeMeta` (optional root/manifest epoch fields add 0 bytes when unset) yields **458 B** (warm `0x01`, no presence), **574 B** (warm `0x01`, with signed `UserPresenceAttestation`), **1,183 B** (cold `0x02`, with signed presence), **214 B** (`0x05 HydrateBlobs` 1-RTT blobs-only follow-up), and exact **256 B** fixed-size `BlindedGossipEnvelope` frames across all 5 gossip delta variants (including `RootFaultEvidenceNotice` and `RecoveryVetoNotice`).
+On the live `mesh-iroh` QUIC transport (`DAEMON_AUTH_ALPN`), adding the 3 B binary frame header + 3 B `InvokeMeta` (optional root/manifest epoch fields add 0 bytes when unset) yields unpadded sizes of **458 B** (warm `0x01`, no presence), **574 B** (warm `0x01`, with signed `UserPresenceAttestation`), **1,183 B** (cold `0x02`, with signed presence), and **214 B** (`0x05 HydrateBlobs` 1-RTT blobs-only follow-up). In `v0.0.6`, default `write_frame` / `read_frame` pads every frame with strict zero-padding into uniform length-equivalence cells (**`CELL_WARM_BYTES = 640 B`** for all warm `0x01`/`0x03`/`0x04`/`0x05` frames across `Tier::Low`/`Medium`/`High`, **`CELL_COLD_BYTES = 1,280 B`** for cold `0x02`, **`CELL_MAX_BYTES = 2,048 B`** overflow), eliminating the deterministic `+116 B` `Tier::High` presence-length delta over QUIC while remaining inside a single Wi-Fi 6E / 802.15.4z HPRF frame, alongside exact **256 B** epoch-AAD `BlindedGossipEnvelope` frames across all 5 gossip delta variants.
 
 ### 5.2 Link-Layer PHY Framing & Fragmentation Table (Depth-2 + 2 Witnesses)
 
@@ -290,33 +304,34 @@ Across all 10 seeds (`42..52`) and all **8** fault scenarios, `sim-eval` logged 
 
 `CandidateLocalMesh` reduces total logged incidents across all 8 scenarios by **98.3%** vs. `CloudOAuthA2A`, **98.0%** vs. `SpiffeMtls`, **97.9%** vs. `SpiffeMtlsCedar`, and **86.7%** vs. `LocalFabricFido`, with residual incidents strictly bounded by physical encounter propagation lag during total WAN disconnect (`DeviceLossRevocation` and `RootCompromiseRecovery`).
 
-### 6.1 Explicit Architectural & Evaluation Boundaries (`v0.0.5`)
+### 6.1 Explicit Architectural & Evaluation Boundaries (`v0.0.6`)
 
-- **Physical UWB Radio Hardware Boundary (`RangingSensor` HAL):** Live `mesh-iroh` enforces real Ed25519 signing, QUIC channel binding, and a 2-step timed nonce-echo bound (`rtt_ns <= max_bound_rtt_ns`) over `DAEMON_WITNESS_ALPN`, while physical sub-nanosecond IEEE 802.15.4z UWB Time-of-Flight hardware measurement remains isolated behind the `RangingSensor` HAL trait. Software QUIC RTT (`~5 ms`) filters coarse WAN/proxy latency only and cannot substitute for physical UWB distance-bounding hardware (`20 ns` / `3 m`).
+- **Physical UWB Radio Hardware Boundary (`RangingSensor` HAL):** Live `mesh-iroh` enforces real Ed25519 signing, `SessionBinding` decoupling, and a linear 2-step timed nonce-echo bound (`rtt_ns <= max_bound_rtt_ns`) over `DAEMON_WITNESS_ALPN`, while physical sub-nanosecond IEEE 802.15.4z UWB Time-of-Flight hardware measurement remains isolated behind the `RangingSensor` HAL trait. Software QUIC RTT (`~5 ms`) filters coarse WAN/proxy latency only and cannot substitute for physical UWB distance-bounding hardware (`20 ns` / `3 m`).
 - **Offline Partition & Guardian-Race Boundaries:** Under hard zero-encounter isolation, offline gossip cannot deliver revocations or root rotations until encounters resume (`ByzantineRootHolder_IsolatedPartition` drops to `12.95%` containment at `168 h`; sparse-encounter revocation half-life is `26,130 ± 239 s` vs. `255 ± 63 s` dense). Likewise, without a pre-committed offline successor key, an active Byzantine holder of the current root key can veto guardian recovery attempts before `72` epochs elapse (`ByzantineRootHolder_GuardianRace_NoSuccessor`: `0.00%` heal for `0..72 h` partitions), making the mandatory BLAKE3 successor commitment essential for fast-path recovery.
-- **Insider-vs-External Metadata-Privacy Boundary (`BlindedGossipEnvelope`):** Fixed-size **256 B** authenticated-encrypted gossip envelopes conceal cleartext DIDs, epoch sequence numbers, delta types, and revocation/veto targets from passive external LAN/link observers, and reject unauthenticated traffic before acquiring any internal lock. Enrolled mesh devices holding `mesh_gossip_key` (or the bounded 1-key overlap ring during root rotation) can decrypt gossip deltas, and link-layer traffic-analysis metadata (UDP/QUIC packet timing, burst cadence, mDNS announcements) remains outside the envelope's confidentiality boundary.
-- **Curated Crypto-Bridge Flows (18) vs. Symbolic Golden Vectors (632):** `gate_5a_real_ed25519_blake3_crypto_binding_bridge` exercises **18** real Ed25519 + BLAKE3 + `CompactCborBundle` + signed root-recovery flows, while all **632 Lean golden vectors** verify 100% parity across the symbolic Lean 4 kernel, Rust `sim-core`, and 19-rule raw-numeric `cedar-policy 4.15.0`.
+- **Insider-vs-External Metadata-Privacy Boundary (`BlindedGossipEnvelope` & Padded QUIC Cells):** Fixed-size **256 B** epoch-AAD authenticated-encrypted gossip envelopes conceal cleartext DIDs, epoch sequence numbers, delta types, and revocation/veto targets from passive external LAN/link observers and reject unauthenticated or wrong-epoch traffic before acquiring any internal lock; uniform **640 B** warm / **1,280 B** cold padded `DAEMON_AUTH_ALPN` cells eliminate warm tier-length distinguishability over QUIC. Enrolled mesh devices holding `mesh_gossip_key` (or the bounded 1-key overlap ring during root rotation) can decrypt gossip deltas, and link-layer traffic-analysis metadata (UDP/QUIC packet timing, burst cadence, mDNS announcements) remains outside the envelope's confidentiality boundary.
+- **Live 256-Bit `Cid` Defense-in-Depth vs. Symbolic `schemaVersion 3.0.0` Projection:** Live `mesh-iroh` enforces full 256-bit `Cid` revocation (`revoked_full_cids`) and parent/challenge equality prior to symbolic projection, preserving `sim-core` and `vectors/lean_golden_vectors.json` (`schemaVersion: "3.0.0"`) byte-identically for `v0.0.6` while deferring full `schemaVersion 4.0.0` `[u8; 32]` kernel hash widening to `v0.0.7`.
 
 ---
 
-## 7. Verification Suite Summary (Gates 0–9)
+## 7. Verification Suite Summary (Gates 0–9 + 4c)
 
-Executed end-to-end via [`scripts/ci_gate.ps1`](scripts/ci_gate.ps1) (with POSIX parity in [`scripts/ci_gate.sh`](scripts/ci_gate.sh) and 3-OS + Miri + live `cvc5` automation in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Executed end-to-end via [`scripts/ci_gate.ps1`](scripts/ci_gate.ps1) (with POSIX parity in [`scripts/ci_gate.sh`](scripts/ci_gate.sh) and 3-OS + Miri + Kani + live `cvc5` automation in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 | Gate | Description | Result |
 | :--- | :--- | :---: |
-| **Gate 0** | Verified-core clean working-tree & `v0.0.5` tag immutability check (`lean/`, `crates/sim-core/`, `crates/sim-policy/`, `policies/`, `vectors/`) | **PASS** |
+| **Gate 0** | Verified-core clean working-tree & `v0.0.6` tag immutability check (`lean/`, `crates/sim-core/`, `crates/sim-policy/`, `crates/mesh-codec/`, `policies/`, `vectors/`) | **PASS** |
 | **Gate 1** | Lean 4 build (`leanprover/lean4:v4.36.0`, zero Mathlib, zero warnings) | **PASS** (0 warnings) |
-| **Gate 2** | Static forbidden-token scan + `audit_axioms.lean` (**10** locked constructive theorem signatures, **0/10 `Classical.choice`**, **3/10 zero-axiom `[]`**) | **PASS** |
-| **Gate 3** | `lake exe export_vectors` determinism & tracked golden vector parity (`schemaVersion: "3.0.0"`, `632` vectors) | **PASS** (`SHA256=7127F6...A3CE`) |
-| **Gate 4a** | `#![forbid(unsafe_code)]` on all 5 crates, `crates/clippy.toml` (`HashMap`/`HashSet` ban), `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` (incl. `proptest` & 10,752-case Cedar truth table) | **PASS** |
-| **Gate 4b** | `MIRIFLAGS="-Zmiri-many-seeds=0..16"` on `sim-core --lib` (`5/5 × 16`) & `sim-channel --lib` (`8/8 × 16`) | **PASS** (0 UB; pinned byte-identical digests across 16 entropy seeds) |
-| **Gate 5a** | Differential verification (`differential_vectors`): **632/632** Lean golden vectors + **18/18** real Ed25519/BLAKE3 crypto-binding & root-recovery bridge flows across `sim-core` + `cedar-policy 4.15.0` | **PASS** (23/23 `DenyReason`s) |
-| **Gate 5b** | `cedar-policy-symcc 0.9.1` SMT policy invariants (`--features symcc`) over all **19** rules (raw numeric bounds, root-epoch guards, 64-bit Long overflow safety) | **PASS** *(live `cvc5` SMT proofs of all 3 invariants enforced on Ubuntu, macOS, and Windows CI via `SIM_POLICY_REQUIRE_CVC5=1`)* |
+| **Gate 2** | Static forbidden-token scan + `audit_axioms.lean` (**30** locked constructive theorem signatures, **0/30 `Classical.choice`**, **8/30 zero-axiom `[]`**) | **PASS** |
+| **Gate 3** | `lake exe export_vectors` (`schemaVersion: "3.0.0"`, `632` golden) + `lake exe export_protocol_vectors` (`schemaVersion: "1.0.0"`, `28` protocol) determinism & tracked parity | **PASS** (`7127F6...A3CE` / `07D33A...7DA17`) |
+| **Gate 4a** | `#![forbid(unsafe_code)]` on all 6 crates, `crates/clippy.toml` (`HashMap`/`HashSet` ban), `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` (incl. `proptest` & 10,752-case Cedar truth table) | **PASS** |
+| **Gate 4b** | `MIRIFLAGS="-Zmiri-many-seeds=0..16"` on `sim-core --lib`, `sim-channel --lib`, & `mesh-codec --lib -- --skip prop_` | **PASS** (0 UB; deterministic across 16 entropy seeds) |
+| **Gate 4c** | Kani CBMC bit-vector verification (`cargo kani -p mesh-codec --output-format terse`, CaDiCaL) across all **11** codec & session-automata harnesses | **PASS** (11/11 harnesses, 0 failures) |
+| **Gate 5a** | Differential verification (`differential_vectors`): **632/632** golden + **28/28** `v0.0.6` protocol + **18/18** real Ed25519/BLAKE3 crypto-bridge flows | **PASS** (23/23 `DenyReason`s) |
+| **Gate 5b** | `cedar-policy-symcc 0.9.1` SMT policy invariants (`--features symcc`) over all **19** rules (`InvokeLow`, `InvokeMedium`, `InvokeHigh` equivalence & safety + 16-rule minimality + 64-bit overflow safety) | **PASS** *(5/5 live `cvc5 1.3.1` SMT suites enforced on Ubuntu, macOS, and Windows CI via `SIM_POLICY_REQUIRE_CVC5=1`)* |
 | **Gate 6** | Byte-identical replay (`--release --seed 42 --plots` × 2) across all **12** CSV/JSONL/SVG artifacts | **PASS** (12/12 exact SHA-256 matches) |
-| **Gate 7** | Criterion microbenchmarks (`admission_latency` + `wire_budget`, asserting exact `452 B` no-presence, `< 600 B` with presence, `< 1,200 B` cold DAG-CBOR) | **PASS** |
-| **Gate 8** | 3-OS workflow validation, twin PS1/POSIX script parity, and automated scope-terminology hygiene scan | **PASS** (0 hits) |
-| **Gate 9** | Live offline Iroh 1.7 transport & encrypted gossip verification (`mesh-iroh`: offline posture check, `clippy -D warnings`, `17/17` `loopback_e2e`, `1/1` live `lan_mdns`) | **PASS** |
+| **Gate 7** | Criterion microbenchmarks (`admission_latency` + `wire_budget`, asserting `452 B`/`568 B`/`1,177 B` inner budgets + uniform `640 B`/`1,280 B` padded length equivalence) | **PASS** |
+| **Gate 8** | 3-OS + Miri + Kani workflow validation, twin PS1/POSIX script parity, and automated scope-terminology hygiene scan | **PASS** (0 hits) |
+| **Gate 9** | Live offline Iroh 1.7 transport & encrypted epoch-AAD gossip verification (`mesh-iroh`: offline posture check, `clippy -D warnings`, `21/21` `loopback_e2e`, `1/1` live `lan_mdns`) | **PASS** |
 
 ---
 

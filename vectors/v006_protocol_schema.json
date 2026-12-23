@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daemon-mesh-verify.local/schemas/v006_protocol_vectors.schema.json",
+  "title": "DaemonSpec v0.0.6 Protocol Vectors (EnvelopeSpec & SessionAutomata)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "leanToolchain",
+    "vectorCount",
+    "envelopeVectors",
+    "authSessionVectors",
+    "witnessSessionVectors"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "leanToolchain": {
+      "type": "string",
+      "const": "leanprover/lean4:v4.36.0"
+    },
+    "vectorCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "envelopeVectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "description",
+          "plaintext",
+          "sealEpoch",
+          "openEpoch",
+          "corruptPadIndex",
+          "expectedWireLen",
+          "expectedOpenOk",
+          "expectedPlaintext"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "description": { "type": "string" },
+          "plaintext": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+          },
+          "sealEpoch": { "type": "integer", "minimum": 0 },
+          "openEpoch": { "type": "integer", "minimum": 0 },
+          "corruptPadIndex": {
+            "oneOf": [
+              { "type": "null" },
+              { "type": "integer", "minimum": 0, "maximum": 214 }
+            ]
+          },
+          "expectedWireLen": { "type": "integer", "const": 256 },
+          "expectedOpenOk": { "type": "boolean" },
+          "expectedPlaintext": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "authSessionVectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "description",
+          "initialCacheCids",
+          "events",
+          "expectedFinalState",
+          "expectedCacheCids",
+          "expectedCacheMutated",
+          "expectedPermit"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "description": { "type": "string" },
+          "initialCacheCids": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["RecvWarm", "RecvCold", "RecvHydrate", "RecvUnexpected"]
+                },
+                "requiredCids": {
+                  "type": "array",
+                  "items": { "type": "integer", "minimum": 0 }
+                },
+                "providedBlobs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["claimedCid", "actualDigest"],
+                    "properties": {
+                      "claimedCid": { "type": "integer", "minimum": 0 },
+                      "actualDigest": { "type": "integer", "minimum": 0 }
+                    }
+                  }
+                },
+                "admitPermits": { "type": "boolean" }
+              }
+            }
+          },
+          "expectedFinalState": {
+            "type": "string",
+            "enum": ["Idle", "AwaitingHydration", "TerminatedPermit", "TerminatedDeny"]
+          },
+          "expectedCacheCids": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 }
+          },
+          "expectedCacheMutated": { "type": "boolean" },
+          "expectedPermit": { "type": "boolean" }
+        }
+      }
+    },
+    "witnessSessionVectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "description",
+          "maxBoundRttNs",
+          "events",
+          "expectedFinalState",
+          "expectedReceiptCount",
+          "expectedOutcome"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "description": { "type": "string" },
+          "maxBoundRttNs": { "type": "integer", "minimum": 0 },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["RecvChallenge", "IssueEcho", "RecvEchoResponse", "RecvUnexpected"]
+                },
+                "channelBindingOk": { "type": "boolean" },
+                "subjectValid": { "type": "boolean" },
+                "echoCounter": { "type": "integer", "minimum": 0 },
+                "echoNonce": { "type": "integer", "minimum": 0 },
+                "t0": { "type": "integer", "minimum": 0 },
+                "t1": { "type": "integer", "minimum": 0 },
+                "respNonce": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "expectedFinalState": {
+            "type": "string",
+            "enum": ["Idle", "ChallengeVerified", "EchoIssued", "Terminated"]
+          },
+          "expectedReceiptCount": { "type": "integer", "minimum": 0, "maximum": 1 },
+          "expectedOutcome": {
+            "type": "string",
+            "enum": ["None", "Receipt", "RejectedChannelBinding", "RejectedPolicy", "BoundTimeout", "MalformedProtocol"]
+          }
+        }
+      }
+    }
+  }
+}

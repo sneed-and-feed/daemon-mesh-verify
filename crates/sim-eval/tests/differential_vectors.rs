@@ -14,8 +14,25 @@
 //!    `cedar-policy 4.15.0` WITHOUT skipping digest verification or re-signing tampered
 //!    payloads, asserting 100% `Decision` + `DenyReason` parity across all cases.
 
+//! 3. `gate_5a_v006_envelope_and_session_automata_differential_parity`:
+//!    Loads `vectors/v006_protocol_vectors.json` (conforming to `vectors/v006_protocol_schema.json`)
+//!    exported by Lean 4.36 `DaemonSpec.ExportProtocolVectors` and asserts 100% differential parity
+//!    against `mesh-codec` for every blinded gossip envelope, `DAEMON_AUTH_ALPN` hydration session,
+//!    and `DAEMON_WITNESS_ALPN` timed echo session vector.
+
+use std::fs;
 use std::path::PathBuf;
 
+use mesh_codec::envelope::{
+    BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_TAG_BYTES,
+    BLINDED_GOSSIP_WIRE_BYTES, open_with_primitives, seal_padded_with_primitives,
+    seal_with_primitives,
+};
+use mesh_codec::session::{
+    AuthSessionEvent, AuthSessionMachine, AuthSessionState, WitnessOutcome, WitnessSessionEvent,
+    WitnessSessionMachine, WitnessSessionState,
+};
+use serde::Deserialize;
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DOMAIN_USER_PRESENCE, DaemonKeypair,
     DecisionKind, DelegationBody, DenyReason, EpochHeader, GuardianApprovalBody, GuardianClass,
@@ -789,5 +806,472 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         "Gate 5a Crypto Bridge PASS: 18/18 real Ed25519 + BLAKE3 + CompactCborBundle ({} B no-presence / {} B with-presence) + Owner-Root flows achieved 100% Decision & DenyReason parity across sim-core and cedar-policy 4.15.0",
         compact_bytes.len(),
         compact_with_presence_bytes.len()
+    );
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V006ProtocolVectorSuite {
+    schema_version: String,
+    lean_toolchain: String,
+    vector_count: usize,
+    envelope_vectors: Vec<EnvelopeVector>,
+    auth_session_vectors: Vec<AuthSessionVector>,
+    witness_session_vectors: Vec<WitnessSessionVector>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnvelopeVector {
+    id: String,
+    description: String,
+    plaintext: Vec<u8>,
+    seal_epoch: u64,
+    open_epoch: u64,
+    corrupt_pad_index: Option<usize>,
+    expected_wire_len: usize,
+    expected_open_ok: bool,
+    expected_plaintext: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProvidedBlobJson {
+    claimed_cid: u64,
+    actual_digest: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum AuthEventJson {
+    #[serde(rename = "RecvWarm")]
+    Warm {
+        #[serde(rename = "requiredCids")]
+        required_cids: Vec<u64>,
+        #[serde(rename = "admitPermits")]
+        admit_permits: bool,
+    },
+    #[serde(rename = "RecvCold")]
+    Cold {
+        #[serde(rename = "requiredCids")]
+        required_cids: Vec<u64>,
+        #[serde(rename = "admitPermits")]
+        admit_permits: bool,
+    },
+    #[serde(rename = "RecvHydrate")]
+    Hydrate {
+        #[serde(rename = "providedBlobs")]
+        provided_blobs: Vec<ProvidedBlobJson>,
+    },
+    #[serde(rename = "RecvUnexpected")]
+    Unexpected,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AuthSessionVector {
+    id: String,
+    description: String,
+    initial_cache_cids: Vec<u64>,
+    events: Vec<AuthEventJson>,
+    expected_final_state: String,
+    expected_cache_cids: Vec<u64>,
+    expected_cache_mutated: bool,
+    expected_permit: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum WitnessEventJson {
+    RecvChallenge {
+        #[serde(rename = "channelBindingOk")]
+        channel_binding_ok: bool,
+        #[serde(rename = "subjectValid")]
+        subject_valid: bool,
+    },
+    IssueEcho {
+        #[serde(rename = "echoCounter")]
+        echo_counter: u64,
+        #[serde(rename = "echoNonce")]
+        echo_nonce: u64,
+        t0: u64,
+    },
+    RecvEchoResponse {
+        #[serde(rename = "respNonce")]
+        resp_nonce: u64,
+        t1: u64,
+    },
+    RecvUnexpected,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WitnessSessionVector {
+    id: String,
+    description: String,
+    max_bound_rtt_ns: u64,
+    events: Vec<WitnessEventJson>,
+    expected_final_state: String,
+    expected_receipt_count: u8,
+    expected_outcome: String,
+}
+
+fn resolve_v006_protocol_vectors_path() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        manifest_dir.join("../../vectors/v006_protocol_vectors.json"),
+        PathBuf::from("../vectors/v006_protocol_vectors.json"),
+        PathBuf::from("vectors/v006_protocol_vectors.json"),
+    ];
+    for p in &candidates {
+        if p.exists() {
+            return p.clone();
+        }
+    }
+    candidates[0].clone()
+}
+
+/// Exact mirror of `DaemonSpec.ExportProtocolVectors.refKey`.
+const LEAN_REF_KEY: u64 = 77;
+
+/// Exact mirror of `DaemonSpec.ExportProtocolVectors.refNonce`.
+fn lean_ref_nonce() -> [u8; BLINDED_GOSSIP_NONCE_BYTES] {
+    let mut nonce = [0u8; BLINDED_GOSSIP_NONCE_BYTES];
+    for (i, slot) in nonce.iter_mut().enumerate() {
+        *slot = ((i * 11 + 3) % 256) as u8;
+    }
+    nonce
+}
+
+/// Exact byte-for-byte mirror of `DaemonSpec.refStreamFn` (`EnvelopeSpec.lean` lines 124-126).
+fn lean_ref_stream_fn(
+    version: u8,
+    nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+) -> [u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES] {
+    let key = u128::from(LEAN_REF_KEY);
+    let ver = u128::from(version);
+    let mut nonce_mix = key * 131 + ver * 17 + 1;
+    for &b in nonce {
+        nonce_mix = (nonce_mix * 31 + u128::from(b) + 17) % 65_521;
+    }
+    let mut out = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let idx = i as u128;
+        *slot = ((nonce_mix + idx * 37 + key * 13 + ver * 7) % 256) as u8;
+    }
+    out
+}
+
+/// Exact byte-for-byte mirror of `DaemonSpec.refMacFn` (`EnvelopeSpec.lean` lines 128-132).
+fn lean_ref_mac_fn(
+    version: u8,
+    nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+    aad: &[u8; 8],
+    ciphertext: &[u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES],
+) -> [u8; BLINDED_GOSSIP_TAG_BYTES] {
+    let key = u128::from(LEAN_REF_KEY);
+    let sealed_root_epoch = u128::from(u64::from_le_bytes(*aad));
+    let ver = u128::from(version);
+    let h0 = (key * 131 + sealed_root_epoch * 257 + ver * 17 + 3) % 65_521;
+    let mut h1 = h0;
+    for &b in nonce {
+        h1 = (h1 * 31 + u128::from(b) + 1) % 65_521;
+    }
+    let mut h2 = h1;
+    for &b in ciphertext {
+        h2 = (h2 * 37 + u128::from(b) + 5) % 65_521;
+    }
+    let mut tag = [0u8; BLINDED_GOSSIP_TAG_BYTES];
+    for (i, slot) in tag.iter_mut().enumerate() {
+        let idx = i as u128;
+        *slot = ((h2 + sealed_root_epoch * (idx + 1) + key * (idx + 3) + idx * 29) % 256) as u8;
+    }
+    tag
+}
+
+fn auth_state_canonical<C>(state: &AuthSessionState<C>) -> &'static str {
+    match state {
+        AuthSessionState::Idle => "Idle",
+        AuthSessionState::AwaitingHydration { .. } => "AwaitingHydration",
+        AuthSessionState::Terminated { permit: true } => "TerminatedPermit",
+        AuthSessionState::Terminated { permit: false } => "TerminatedDeny",
+    }
+}
+
+fn witness_state_canonical(state: WitnessSessionState) -> &'static str {
+    match state {
+        WitnessSessionState::Idle => "Idle",
+        WitnessSessionState::ChallengeVerified => "ChallengeVerified",
+        WitnessSessionState::EchoIssued { .. } => "EchoIssued",
+        WitnessSessionState::Terminated(_) => "Terminated",
+    }
+}
+
+fn witness_outcome_canonical(outcome: WitnessOutcome) -> &'static str {
+    match outcome {
+        WitnessOutcome::None => "None",
+        WitnessOutcome::Receipt => "Receipt",
+        WitnessOutcome::RejectedChannelBinding => "RejectedChannelBinding",
+        WitnessOutcome::RejectedPolicy => "RejectedPolicy",
+        WitnessOutcome::BoundTimeout => "BoundTimeout",
+        WitnessOutcome::MalformedProtocol => "MalformedProtocol",
+    }
+}
+
+#[test]
+fn gate_5a_v006_envelope_and_session_automata_differential_parity() {
+    let vectors_path = resolve_v006_protocol_vectors_path();
+    let raw_json = fs::read_to_string(&vectors_path).unwrap_or_else(|err| {
+        panic!(
+            "Gate 5a failed to read v0.0.6 protocol vectors from `{}`: {err}",
+            vectors_path.display()
+        )
+    });
+    let suite: V006ProtocolVectorSuite = serde_json::from_str(&raw_json).unwrap_or_else(|err| {
+        panic!(
+            "Gate 5a failed to parse v0.0.6 protocol vectors from `{}`: {err}",
+            vectors_path.display()
+        )
+    });
+
+    assert_eq!(
+        suite.schema_version, "1.0.0",
+        "unexpected v0.0.6 protocol vector schemaVersion"
+    );
+    assert_eq!(
+        suite.lean_toolchain, "leanprover/lean4:v4.36.0",
+        "unexpected v0.0.6 protocol vector leanToolchain"
+    );
+    let computed_count = suite.envelope_vectors.len()
+        + suite.auth_session_vectors.len()
+        + suite.witness_session_vectors.len();
+    assert_eq!(
+        suite.vector_count, computed_count,
+        "vectorCount header must match sum of envelope + authSession + witnessSession vectors"
+    );
+    assert!(
+        suite.vector_count >= 28,
+        "expected >= 28 v0.0.6 protocol vectors, got {}",
+        suite.vector_count
+    );
+
+    // 1. Blinded Gossip Envelope Vectors (256 B fixed-size, epoch-AAD binding, zero-padding)
+    let nonce = lean_ref_nonce();
+    for v in &suite.envelope_vectors {
+        assert!(
+            !v.description.is_empty(),
+            "[{}] envelope vector description must be non-empty",
+            v.id
+        );
+        let env = seal_with_primitives(
+            nonce,
+            v.seal_epoch,
+            &v.plaintext,
+            lean_ref_stream_fn,
+            lean_ref_mac_fn,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "[{}] ({}) seal_with_primitives failed: {err}",
+                v.id, v.description
+            )
+        });
+
+        let env_to_open = if let Some(pad_idx) = v.corrupt_pad_index {
+            let stream = lean_ref_stream_fn(env.version, &env.nonce);
+            let mut padded = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
+            for i in 0..BLINDED_GOSSIP_CIPHERTEXT_BYTES {
+                padded[i] = env.ciphertext[i] ^ stream[i];
+            }
+            padded[pad_idx] = 0xFF;
+            seal_padded_with_primitives(
+                env.nonce,
+                v.seal_epoch,
+                &padded,
+                lean_ref_stream_fn,
+                lean_ref_mac_fn,
+            )
+        } else {
+            env
+        };
+
+        let wire = env_to_open.to_bytes();
+        assert_eq!(
+            wire.len(),
+            BLINDED_GOSSIP_WIRE_BYTES,
+            "[{}] envelope wire length must equal 256 B",
+            v.id
+        );
+        assert_eq!(
+            wire.len(),
+            v.expected_wire_len,
+            "[{}] ({}) wire length mismatch",
+            v.id,
+            v.description
+        );
+
+        let open_res =
+            open_with_primitives(&wire, v.open_epoch, lean_ref_stream_fn, lean_ref_mac_fn).ok();
+        assert_eq!(
+            open_res.is_some(),
+            v.expected_open_ok,
+            "[{}] ({}) open_res.is_some() parity mismatch",
+            v.id,
+            v.description
+        );
+        assert_eq!(
+            open_res, v.expected_plaintext,
+            "[{}] ({}) opened plaintext parity mismatch",
+            v.id, v.description
+        );
+    }
+
+    // 2. DAEMON_AUTH_ALPN Session Automaton Vectors
+    for v in &suite.auth_session_vectors {
+        assert!(
+            !v.description.is_empty(),
+            "[{}] auth session vector description must be non-empty",
+            v.id
+        );
+        let mut machine: AuthSessionMachine<u64> =
+            AuthSessionMachine::new(v.initial_cache_cids.iter().copied());
+
+        for ev in &v.events {
+            let mapped = match ev {
+                AuthEventJson::Warm {
+                    required_cids,
+                    admit_permits,
+                } => AuthSessionEvent::RecvWarm {
+                    required_cids: required_cids.clone(),
+                    admit_permits: *admit_permits,
+                },
+                AuthEventJson::Cold {
+                    required_cids,
+                    admit_permits,
+                } => AuthSessionEvent::RecvCold {
+                    required_cids: required_cids.clone(),
+                    admit_permits: *admit_permits,
+                },
+                AuthEventJson::Hydrate { provided_blobs } => AuthSessionEvent::RecvHydrate {
+                    provided_blobs: provided_blobs
+                        .iter()
+                        .map(|b| (b.claimed_cid, b.actual_digest))
+                        .collect(),
+                },
+                AuthEventJson::Unexpected => AuthSessionEvent::RecvUnexpected,
+            };
+            let _ = machine.step(mapped);
+        }
+
+        assert_eq!(
+            auth_state_canonical(machine.state()),
+            v.expected_final_state,
+            "[{}] ({}) auth final state mismatch",
+            v.id,
+            v.description
+        );
+        assert_eq!(
+            machine.cache(),
+            v.expected_cache_cids.as_slice(),
+            "[{}] ({}) auth cache CID list mismatch",
+            v.id,
+            v.description
+        );
+        assert_eq!(
+            machine.cache_mutated(),
+            v.expected_cache_mutated,
+            "[{}] ({}) auth cache_mutated flag mismatch",
+            v.id,
+            v.description
+        );
+        assert_eq!(
+            machine.is_permitted(),
+            v.expected_permit,
+            "[{}] ({}) auth permit outcome mismatch",
+            v.id,
+            v.description
+        );
+    }
+
+    // 3. DAEMON_WITNESS_ALPN Session Automaton Vectors
+    for v in &suite.witness_session_vectors {
+        assert!(
+            !v.description.is_empty(),
+            "[{}] witness session vector description must be non-empty",
+            v.id
+        );
+        let mut machine = WitnessSessionMachine::new(v.max_bound_rtt_ns);
+
+        for ev in &v.events {
+            let mapped = match ev {
+                WitnessEventJson::RecvChallenge {
+                    channel_binding_ok,
+                    subject_valid,
+                } => WitnessSessionEvent::RecvChallenge {
+                    channel_binding_ok: *channel_binding_ok,
+                    subject_valid: *subject_valid,
+                },
+                WitnessEventJson::IssueEcho {
+                    echo_counter,
+                    echo_nonce,
+                    t0,
+                } => WitnessSessionEvent::IssueEcho {
+                    echo_counter: *echo_counter,
+                    echo_nonce: *echo_nonce,
+                    t0: *t0,
+                },
+                WitnessEventJson::RecvEchoResponse { resp_nonce, t1 } => {
+                    WitnessSessionEvent::RecvEchoResponse {
+                        resp_nonce: *resp_nonce,
+                        t1: *t1,
+                    }
+                }
+                WitnessEventJson::RecvUnexpected => WitnessSessionEvent::RecvUnexpected,
+            };
+            let _ = machine.step(mapped);
+            assert!(
+                machine.receipt_count() <= 1,
+                "[{}] witness receipt_count invariant violated: {}",
+                v.id,
+                machine.receipt_count()
+            );
+        }
+
+        assert_eq!(
+            witness_state_canonical(machine.state()),
+            v.expected_final_state,
+            "[{}] ({}) witness final state mismatch",
+            v.id,
+            v.description
+        );
+        assert!(
+            machine.receipt_count() <= 1,
+            "[{}] witness receipt_count exceeded 1: {}",
+            v.id,
+            machine.receipt_count()
+        );
+        assert_eq!(
+            machine.receipt_count(),
+            v.expected_receipt_count,
+            "[{}] ({}) witness receipt_count mismatch",
+            v.id,
+            v.description
+        );
+        assert_eq!(
+            witness_outcome_canonical(machine.outcome()),
+            v.expected_outcome,
+            "[{}] ({}) witness outcome mismatch",
+            v.id,
+            v.description
+        );
+    }
+
+    println!(
+        "Gate 5a v0.0.6 Protocol Parity PASS: verified {}/{} Lean 4.36 protocol vectors (envelope={}, auth_session={}, witness_session={}) with 100% parity against mesh-codec",
+        computed_count,
+        suite.vector_count,
+        suite.envelope_vectors.len(),
+        suite.auth_session_vectors.len(),
+        suite.witness_session_vectors.len(),
     );
 }

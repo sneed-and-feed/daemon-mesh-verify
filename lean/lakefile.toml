@@ -1,6 +1,6 @@
 name = "daemon_spec"
 version = "0.1.0"
-defaultTargets = ["DaemonSpec", "export_vectors"]
+defaultTargets = ["DaemonSpec", "export_vectors", "export_protocol_vectors"]
 
 [leanOptions]
 autoImplicit = false
@@ -26,3 +26,7 @@ moreLeanArgs = [
 [[lean_exe]]
 name = "export_vectors"
 root = "DaemonSpec.ExportVectors"
+
+[[lean_exe]]
+name = "export_protocol_vectors"
+root = "DaemonSpec.ExportProtocolVectors"

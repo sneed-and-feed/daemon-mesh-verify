@@ -23,6 +23,7 @@ pub use differential::{
     DifferentialError, DifferentialReport, build_policy_summary, build_synthetic_fixture_suite,
     load_vector_suite, verify_single_vector, verify_vector_suite,
 };
+pub use mesh_codec;
 pub use outputs::{EvalMetadata, OutputError, write_all_outputs};
 pub use plots::{PlotError, generate_all_charts};
 pub use scenarios::{

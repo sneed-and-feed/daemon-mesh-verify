@@ -16,6 +16,7 @@ bench = false
 sim-core.workspace = true
 sim-policy.workspace = true
 sim-channel.workspace = true
+mesh-codec.workspace = true
 blake3.workspace = true
 ciborium.workspace = true
 clap.workspace = true

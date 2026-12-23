@@ -1,11 +1,20 @@
 //! Bounded binary wire framing for `DAEMON_AUTH_ALPN` and `DAEMON_WITNESS_ALPN`
 //! bidirectional QUIC streams.
 //!
-//! Every frame on the wire uses a 3-byte header (`[tag: u8][payload_len: u16 BE]`)
-//! followed by `payload_len` bytes, strictly enforcing `MAX_FRAME_BYTES = 2048`
-//! BEFORE allocating payload buffers or decoding CBOR.
+//! - `DAEMON_AUTH_ALPN` frames (`WireFrame::{encode, decode}`, `write_frame`,
+//!   `read_frame`) use uniform zero-padded fixed-cell framing (`CELL_WARM_BYTES = 640`,
+//!   `CELL_COLD_BYTES = 1280`, `CELL_MAX_BYTES = 2048`) via `mesh_codec::wire_cell`
+//!   so warm invocations across security tiers occupy identical 640-byte wire cells.
+//! - `DAEMON_WITNESS_ALPN` frames (`0x10..=0x13`) use unpadded raw tagged framing
+//!   (`encode_raw_tagged_frame`, `split_raw_tagged_frame`, `write_raw_tagged_frame`,
+//!   `read_raw_tagged_frame`) bounded by `MAX_FRAME_BYTES = 2048`.
 
 use iroh::endpoint::{RecvStream, SendStream};
+use mesh_codec::wire_cell::{
+    InvokeMetaWire, TierTag, WireCodecError, encode_padded_tagged_frame,
+    encode_raw_tagged_frame as codec_encode_raw_tagged_frame, expected_padded_frame_len,
+    split_padded_tagged_frame, split_raw_tagged_frame as codec_split_raw_tagged_frame,
+};
 use serde::{Deserialize, Serialize};
 use sim_core::{
     Cid, Decision, DecisionKind, DenyReason, Did, Scope, ScopeEntry, Tier, WireError, blake3_cid,
@@ -14,36 +23,17 @@ use sim_core::{
 use sim_policy::CedarPolicyReceipt;
 use thiserror::Error;
 
+pub use mesh_codec::wire_cell::{
+    CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_WARM_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
+    TAG_COLD_BUNDLE, TAG_HYDRATE_BLOBS, TAG_NEED_CID_RESPONSE, TAG_POLICY_RECEIPT, TAG_WARM_BUNDLE,
+};
+
 /// ALPN identifier for offline-first daemon capability admission over Iroh QUIC.
 pub const DAEMON_AUTH_ALPN: &[u8] = b"/sneed-daemon/auth-cbor/1";
 
 /// Domain separation prefix for deterministic intent challenge CIDs bound by
 /// `SignedUserPresenceAttestation`.
 pub const DOMAIN_INTENT_CHALLENGE: &[u8] = b"daemon-mesh/intent-challenge/v1";
-
-/// Hard upper bound on any single wire frame (header + payload), enforced prior
-/// to CBOR deserialization.
-pub const MAX_FRAME_BYTES: usize = 2048;
-
-/// Frame header byte length (`1-byte tag + 2-byte big-endian payload length`).
-pub const FRAME_HEADER_BYTES: usize = 3;
-
-/// Leading 1-byte tag for a warm `CompactCborBundle` invocation (~452 B payload).
-pub const TAG_WARM_BUNDLE: u8 = 0x01;
-/// Leading 1-byte tag for a cold self-contained `CapabilityBundle` invocation (~944 B payload).
-pub const TAG_COLD_BUNDLE: u8 = 0x02;
-/// Leading 1-byte tag for a 1-RTT `NeedCidResponse` cache-miss reply.
-pub const TAG_NEED_CID_RESPONSE: u8 = 0x03;
-/// Leading 1-byte tag for a terminal `PolicyReceiptFrame` reply.
-pub const TAG_POLICY_RECEIPT: u8 = 0x04;
-/// Leading 1-byte tag for a 1-RTT blobs-only `HydrateBlobs` follow-up carrying ONLY missing blobs.
-pub const TAG_HYDRATE_BLOBS: u8 = 0x05;
-
-const FLAG_TIER_MASK: u8 = 0b0000_0011;
-const FLAG_POLICY_FORBID: u8 = 0b0000_1000;
-const FLAG_EXPLICIT_SCOPE: u8 = 0b0001_0000;
-const FLAG_MANIFEST_EPOCH: u8 = 0b0010_0000;
-const FLAG_INTENT_ROOT_EPOCH: u8 = 0b0100_0000;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +77,10 @@ pub enum WireFrameError {
     FrameTooShort { len: usize, min: usize },
     #[error("declared payload length {declared} does not match remaining buffer length {actual}")]
     LengthMismatch { declared: usize, actual: usize },
+    #[error("padded cell size {actual} does not match minimal required cell {expected}")]
+    CellSizeMismatch { expected: usize, actual: usize },
+    #[error("non-zero padding byte 0x{byte:02x} at offset {offset}")]
+    NonZeroPadding { offset: usize, byte: u8 },
     #[error("unknown wire frame tag 0x{0:02x}")]
     UnknownTag(u8),
     #[error("malformed invocation metadata header: {0}")]
@@ -97,6 +91,41 @@ pub enum WireFrameError {
     StreamRead(String),
     #[error("QUIC stream write error: {0}")]
     StreamWrite(String),
+}
+
+impl From<WireCodecError> for WireFrameError {
+    fn from(err: WireCodecError) -> Self {
+        match err {
+            WireCodecError::FrameTooLarge { size } => Self::FrameTooLarge { size },
+            WireCodecError::FrameTooShort { len, min } => Self::FrameTooShort { len, min },
+            WireCodecError::LengthMismatch { declared, actual } => {
+                Self::LengthMismatch { declared, actual }
+            }
+            WireCodecError::CellSizeMismatch { expected, actual } => {
+                Self::CellSizeMismatch { expected, actual }
+            }
+            WireCodecError::NonZeroPadding { offset, byte } => {
+                Self::NonZeroPadding { offset, byte }
+            }
+            other => Self::MalformedMeta(other.to_string()),
+        }
+    }
+}
+
+const fn tier_to_tag(tier: Tier) -> TierTag {
+    match tier {
+        Tier::Low => TierTag::Low,
+        Tier::Medium => TierTag::Medium,
+        Tier::High => TierTag::High,
+    }
+}
+
+const fn tag_to_tier(tag: TierTag) -> Tier {
+    match tag {
+        TierTag::Low => Tier::Low,
+        TierTag::Medium => Tier::Medium,
+        TierTag::High => Tier::High,
+    }
 }
 
 /// Compact invocation metadata accompanying `0x01` Warm and `0x02` Cold frames.
@@ -129,123 +158,45 @@ impl InvokeMeta {
         }
     }
 
-    /// Encode metadata into a compact deterministic byte prefix (3 B for typical small IDs).
+    /// Encode metadata into a compact deterministic byte prefix (3 B for typical small IDs)
+    /// using canonical LEB128 via `mesh_codec::wire_cell::InvokeMetaWire`.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireFrameError> {
-        let tier_bits: u8 = match self.tier {
-            Tier::Low => 0,
-            Tier::Medium => 1,
-            Tier::High => 2,
+        let required_scope_cbor = match &self.required_scope {
+            Some(scope) => Some(to_dag_cbor(scope)?),
+            None => None,
         };
-        let mut flags = tier_bits;
-        if self.policy_forbid_flag {
-            flags |= FLAG_POLICY_FORBID;
-        }
-        if self.required_scope.is_some() {
-            flags |= FLAG_EXPLICIT_SCOPE;
-        }
-        if self.manifest_epoch.is_some() {
-            flags |= FLAG_MANIFEST_EPOCH;
-        }
-        if self.intent_root_epoch.is_some() {
-            flags |= FLAG_INTENT_ROOT_EPOCH;
-        }
-        out.push(flags);
-        encode_u64_leb128(self.request_id, out);
-        encode_u64_leb128(self.target_resource_id, out);
-        if let Some(scope) = &self.required_scope {
-            let scope_cbor = to_dag_cbor(scope)?;
-            let len_u16 = u16::try_from(scope_cbor.len()).map_err(|_| {
-                WireFrameError::MalformedMeta("required_scope exceeds u16 length".to_owned())
-            })?;
-            out.extend_from_slice(&len_u16.to_be_bytes());
-            out.extend_from_slice(&scope_cbor);
-        }
-        if let Some(manifest_epoch) = self.manifest_epoch {
-            encode_u64_leb128(manifest_epoch, out);
-        }
-        if let Some(intent_root_epoch) = self.intent_root_epoch {
-            encode_u64_leb128(intent_root_epoch, out);
-        }
+        let wire = InvokeMetaWire {
+            request_id: self.request_id,
+            target_resource_id: self.target_resource_id,
+            tier: tier_to_tag(self.tier),
+            policy_forbid_flag: self.policy_forbid_flag,
+            required_scope_cbor,
+            manifest_epoch: self.manifest_epoch,
+            intent_root_epoch: self.intent_root_epoch,
+        };
+        wire.encode_into(out)?;
         Ok(())
     }
 
-    /// Decode metadata from the beginning of `bytes`, returning `(meta, remaining_slice)`.
+    /// Decode metadata from the beginning of `bytes`, strictly enforcing canonical LEB128
+    /// via `mesh_codec::wire_cell::InvokeMetaWire` and returning `(meta, remaining_slice)`.
     pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), WireFrameError> {
-        if bytes.is_empty() {
-            return Err(WireFrameError::MalformedMeta(
-                "empty metadata prefix".to_owned(),
-            ));
-        }
-        let flags = bytes[0];
-        let tier = match flags & FLAG_TIER_MASK {
-            0 => Tier::Low,
-            1 => Tier::Medium,
-            2 => Tier::High,
-            other => {
-                return Err(WireFrameError::MalformedMeta(format!(
-                    "invalid tier bits {other}"
-                )));
-            }
+        let (wire, rest) = InvokeMetaWire::decode_prefix(bytes)?;
+        let required_scope = match wire.required_scope_cbor {
+            Some(scope_cbor) => Some(from_dag_cbor(&scope_cbor)?),
+            None => None,
         };
-        let allowed_flags = FLAG_TIER_MASK
-            | FLAG_POLICY_FORBID
-            | FLAG_EXPLICIT_SCOPE
-            | FLAG_MANIFEST_EPOCH
-            | FLAG_INTENT_ROOT_EPOCH;
-        if (flags & !allowed_flags) != 0 {
-            return Err(WireFrameError::MalformedMeta(format!(
-                "reserved flag bits set: 0x{flags:02x}"
-            )));
-        }
-        let policy_forbid_flag = (flags & FLAG_POLICY_FORBID) != 0;
-        let has_scope = (flags & FLAG_EXPLICIT_SCOPE) != 0;
-        let has_manifest_epoch = (flags & FLAG_MANIFEST_EPOCH) != 0;
-        let has_intent_root_epoch = (flags & FLAG_INTENT_ROOT_EPOCH) != 0;
-
-        let mut cursor = &bytes[1..];
-        let request_id = decode_u64_leb128(&mut cursor)?;
-        let target_resource_id = decode_u64_leb128(&mut cursor)?;
-        let required_scope = if has_scope {
-            if cursor.len() < 2 {
-                return Err(WireFrameError::MalformedMeta(
-                    "truncated explicit scope length".to_owned(),
-                ));
-            }
-            let scope_len = u16::from_be_bytes([cursor[0], cursor[1]]) as usize;
-            cursor = &cursor[2..];
-            if cursor.len() < scope_len {
-                return Err(WireFrameError::MalformedMeta(
-                    "truncated explicit scope payload".to_owned(),
-                ));
-            }
-            let scope: Scope = from_dag_cbor(&cursor[..scope_len])?;
-            cursor = &cursor[scope_len..];
-            Some(scope)
-        } else {
-            None
-        };
-        let manifest_epoch = if has_manifest_epoch {
-            Some(decode_u64_leb128(&mut cursor)?)
-        } else {
-            None
-        };
-        let intent_root_epoch = if has_intent_root_epoch {
-            Some(decode_u64_leb128(&mut cursor)?)
-        } else {
-            None
-        };
-
         Ok((
             Self {
-                request_id,
-                target_resource_id,
-                tier,
-                policy_forbid_flag,
+                request_id: wire.request_id,
+                target_resource_id: wire.target_resource_id,
+                tier: tag_to_tier(wire.tier),
+                policy_forbid_flag: wire.policy_forbid_flag,
                 required_scope,
-                manifest_epoch,
-                intent_root_epoch,
+                manifest_epoch: wire.manifest_epoch,
+                intent_root_epoch: wire.intent_root_epoch,
             },
-            cursor,
+            rest,
         ))
     }
 }
@@ -298,7 +249,7 @@ impl PolicyReceiptFrame {
 /// requested by `0x03 NeedCidResponse`.
 ///
 /// The responder already holds the initial `0x01` warm `CompactCborBundle` and `InvokeMeta`
-/// in memory on the same bidirectional QUIC stream, eliminating both duplicate ~458 B wire
+/// in memory on the same bidirectional QUIC stream, eliminating both duplicate wire
 /// transmission and mid-hydration bundle swapping by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HydrateBlobs {
@@ -314,21 +265,21 @@ struct HydrateBlobsWire {
 /// Tagged bidirectional QUIC stream frame for `DAEMON_AUTH_ALPN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireFrame {
-    /// `0x01`: Warm CID-referenced `CompactCborBundle` invocation (~452 B payload).
+    /// `0x01`: Warm CID-referenced `CompactCborBundle` invocation (~452 B inner payload, padded to 640 B cell).
     WarmBundle {
         meta: InvokeMeta,
         compact_bundle_bytes: Vec<u8>,
     },
-    /// `0x02`: Cold self-contained `CapabilityBundle` invocation (~944 B payload).
+    /// `0x02`: Cold self-contained `CapabilityBundle` invocation (~944 B inner payload, padded to 1280 B cell).
     ColdBundle {
         meta: InvokeMeta,
         bundle_bytes: Vec<u8>,
     },
-    /// `0x03`: Server request for missing content-addressed CBOR blobs.
+    /// `0x03`: Server request for missing content-addressed CBOR blobs (padded to 640 B cell).
     NeedCidResponse(NeedCidResponse),
-    /// `0x04`: Terminal `CedarPolicyReceipt` + canonical `DecisionKind` / `DenyReason`.
+    /// `0x04`: Terminal `CedarPolicyReceipt` + canonical `DecisionKind` / `DenyReason` (padded to fixed cell).
     PolicyReceipt(PolicyReceiptFrame),
-    /// `0x05`: Client blobs-only 1-RTT hydration response carrying ONLY requested CID blobs.
+    /// `0x05`: Client blobs-only 1-RTT hydration response carrying ONLY requested CID blobs (padded to 640 B cell).
     HydrateBlobs(HydrateBlobs),
 }
 
@@ -345,7 +296,8 @@ impl WireFrame {
         }
     }
 
-    /// Encode this frame into `[tag: u8][payload_len: u16 BE][payload]`, enforcing `MAX_FRAME_BYTES`.
+    /// Encode this frame into a uniform zero-padded fixed wire cell (`640 B`, `1280 B`, or `2048 B`),
+    /// enforcing `MAX_FRAME_BYTES`.
     pub fn encode(&self) -> Result<Vec<u8>, WireFrameError> {
         let mut payload = Vec::new();
         match self {
@@ -385,12 +337,13 @@ impl WireFrame {
             }
         }
 
-        encode_raw_tagged_frame(self.tag(), &payload)
+        encode_padded_tagged_frame(self.tag(), &payload).map_err(Into::into)
     }
 
-    /// Decode a complete wire frame, strictly enforcing `MAX_FRAME_BYTES` BEFORE any CBOR decode.
+    /// Decode a complete padded fixed-cell wire frame, strictly enforcing `MAX_FRAME_BYTES`,
+    /// minimal cell sizing, and all-zero padding BEFORE any CBOR decode.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireFrameError> {
-        let (tag, payload) = split_raw_tagged_frame(bytes)?;
+        let (tag, payload) = split_padded_tagged_frame(bytes)?;
         Self::decode_payload(tag, payload)
     }
 
@@ -447,46 +400,18 @@ impl WireFrame {
     }
 }
 
-/// Encode a tagged payload into `[tag: u8][payload_len: u16 BE][payload]`, enforcing `MAX_FRAME_BYTES`.
+/// Encode an unpadded tagged payload into `[tag: u8][payload_len: u16 BE][payload]`,
+/// enforcing `MAX_FRAME_BYTES` (used by `DAEMON_WITNESS_ALPN` `0x10..=0x13` frames).
 pub fn encode_raw_tagged_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, WireFrameError> {
-    let total_len = FRAME_HEADER_BYTES + payload.len();
-    if total_len > MAX_FRAME_BYTES {
-        return Err(WireFrameError::FrameTooLarge { size: total_len });
-    }
-    let payload_len_u16 = u16::try_from(payload.len())
-        .map_err(|_| WireFrameError::FrameTooLarge { size: total_len })?;
-
-    let mut frame = Vec::with_capacity(total_len);
-    frame.push(tag);
-    frame.extend_from_slice(&payload_len_u16.to_be_bytes());
-    frame.extend_from_slice(payload);
-    Ok(frame)
+    codec_encode_raw_tagged_frame(tag, payload).map_err(Into::into)
 }
 
-/// Validate frame bounds and split `[tag: u8][payload_len: u16 BE][payload]` before CBOR decode.
+/// Validate unpadded frame bounds and split `[tag: u8][payload_len: u16 BE][payload]` before CBOR decode.
 pub fn split_raw_tagged_frame(bytes: &[u8]) -> Result<(u8, &[u8]), WireFrameError> {
-    if bytes.len() > MAX_FRAME_BYTES {
-        return Err(WireFrameError::FrameTooLarge { size: bytes.len() });
-    }
-    if bytes.len() < FRAME_HEADER_BYTES {
-        return Err(WireFrameError::FrameTooShort {
-            len: bytes.len(),
-            min: FRAME_HEADER_BYTES,
-        });
-    }
-    let tag = bytes[0];
-    let declared_len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
-    let payload = &bytes[FRAME_HEADER_BYTES..];
-    if payload.len() != declared_len {
-        return Err(WireFrameError::LengthMismatch {
-            declared: declared_len,
-            actual: payload.len(),
-        });
-    }
-    Ok((tag, payload))
+    codec_split_raw_tagged_frame(bytes).map_err(Into::into)
 }
 
-/// Write a raw tagged frame bounded by `MAX_FRAME_BYTES` to a QUIC `SendStream`.
+/// Write an unpadded raw tagged frame bounded by `MAX_FRAME_BYTES` to a QUIC `SendStream`.
 pub async fn write_raw_tagged_frame(
     send: &mut SendStream,
     tag: u8,
@@ -500,7 +425,7 @@ pub async fn write_raw_tagged_frame(
     Ok(len)
 }
 
-/// Read a raw tagged frame from a QUIC `RecvStream`, enforcing `MAX_FRAME_BYTES` BEFORE allocation.
+/// Read an unpadded raw tagged frame from a QUIC `RecvStream`, enforcing `MAX_FRAME_BYTES` BEFORE allocation.
 pub async fn read_raw_tagged_frame(
     recv: &mut RecvStream,
 ) -> Result<(u8, Vec<u8>, usize), WireFrameError> {
@@ -525,7 +450,8 @@ pub async fn read_raw_tagged_frame(
     Ok((tag, payload, total_len))
 }
 
-/// Write a bounded `WireFrame` to a QUIC `SendStream`, returning the exact byte count written.
+/// Write a uniform padded fixed-cell `WireFrame` to a QUIC `SendStream`, returning the exact
+/// padded cell byte count written (`640`, `1280`, or `2048`).
 pub async fn write_frame(
     send: &mut SendStream,
     frame: &WireFrame,
@@ -538,53 +464,33 @@ pub async fn write_frame(
     Ok(len)
 }
 
-/// Read a single bounded `WireFrame` from a QUIC `RecvStream`, enforcing `MAX_FRAME_BYTES`
-/// BEFORE allocating the payload buffer or decoding CBOR.
+/// Read a single uniform padded fixed-cell `WireFrame` from a QUIC `RecvStream`, enforcing
+/// `expected_padded_frame_len(header)` and `MAX_FRAME_BYTES` BEFORE allocating, then validating
+/// all-zero cell padding via `split_padded_tagged_frame` before decoding CBOR.
 pub async fn read_frame(recv: &mut RecvStream) -> Result<(WireFrame, usize), WireFrameError> {
-    let (tag, payload, total_len) = read_raw_tagged_frame(recv).await?;
-    let frame = WireFrame::decode_payload(tag, &payload)?;
-    Ok((frame, total_len))
-}
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(|e| WireFrameError::StreamRead(e.to_string()))?;
 
-fn encode_u64_leb128(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
+    let (_tag, _payload_len, total_cell_len) = expected_padded_frame_len(header)?;
+    if total_cell_len > MAX_FRAME_BYTES {
+        return Err(WireFrameError::FrameTooLarge {
+            size: total_cell_len,
+        });
     }
-}
 
-fn decode_u64_leb128(cursor: &mut &[u8]) -> Result<u64, WireFrameError> {
-    let mut result: u64 = 0;
-    let mut shift: u32 = 0;
-    for i in 0..10 {
-        if cursor.is_empty() {
-            return Err(WireFrameError::MalformedMeta(
-                "truncated LEB128 integer".to_owned(),
-            ));
-        }
-        let byte = cursor[0];
-        *cursor = &cursor[1..];
-        if i == 9 && (byte & 0xFE) != 0 {
-            return Err(WireFrameError::MalformedMeta(
-                "LEB128 u64 overflow".to_owned(),
-            ));
-        }
-        result |= u64::from(byte & 0x7F) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(result);
-        }
-        shift += 7;
+    let mut cell = vec![0u8; total_cell_len];
+    cell[..FRAME_HEADER_BYTES].copy_from_slice(&header);
+    if total_cell_len > FRAME_HEADER_BYTES {
+        recv.read_exact(&mut cell[FRAME_HEADER_BYTES..])
+            .await
+            .map_err(|e| WireFrameError::StreamRead(e.to_string()))?;
     }
-    Err(WireFrameError::MalformedMeta(
-        "unterminated LEB128 integer".to_owned(),
-    ))
+
+    let (tag, payload) = split_padded_tagged_frame(&cell)?;
+    let frame = WireFrame::decode_payload(tag, payload)?;
+    Ok((frame, total_cell_len))
 }
 
 #[cfg(test)]
@@ -607,7 +513,7 @@ mod tests {
             missing_cids: vec![cid_a, cid_b],
         });
         let encoded = frame.encode().expect("encode");
-        assert!(encoded.len() <= MAX_FRAME_BYTES);
+        assert_eq!(encoded.len(), CELL_WARM_BYTES);
         let decoded = WireFrame::decode(&encoded).expect("decode");
         assert_eq!(frame, decoded);
 
@@ -615,8 +521,99 @@ mod tests {
             blobs: vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8, 9]],
         });
         let h_encoded = hydrate.encode().expect("encode hydrate");
-        assert!(h_encoded.len() <= MAX_FRAME_BYTES);
+        assert_eq!(h_encoded.len(), CELL_WARM_BYTES);
         let h_decoded = WireFrame::decode(&h_encoded).expect("decode hydrate");
         assert_eq!(hydrate, h_decoded);
+    }
+
+    #[test]
+    fn warm_low_and_warm_high_encode_to_identical_640b_cells() {
+        let warm_low = WireFrame::WarmBundle {
+            meta: InvokeMeta::new(10, 1, Tier::Low),
+            compact_bundle_bytes: vec![0x11u8; 452],
+        };
+        let warm_high = WireFrame::WarmBundle {
+            meta: InvokeMeta::new(11, 1, Tier::High),
+            compact_bundle_bytes: vec![0x22u8; 568],
+        };
+
+        let low_wire = warm_low.encode().expect("encode warm_low");
+        let high_wire = warm_high.encode().expect("encode warm_high");
+
+        assert_eq!(low_wire.len(), CELL_WARM_BYTES);
+        assert_eq!(high_wire.len(), CELL_WARM_BYTES);
+        assert_eq!(low_wire.len(), 640);
+        assert_eq!(low_wire.len(), high_wire.len());
+
+        assert_eq!(WireFrame::decode(&low_wire).expect("decode low"), warm_low);
+        assert_eq!(
+            WireFrame::decode(&high_wire).expect("decode high"),
+            warm_high
+        );
+    }
+
+    #[test]
+    fn cold_depth2_encodes_to_1280b_cell() {
+        let cold_depth2 = WireFrame::ColdBundle {
+            meta: InvokeMeta::new(20, 1, Tier::High),
+            bundle_bytes: vec![0x33u8; 1170],
+        };
+        let cold_wire = cold_depth2.encode().expect("encode cold_depth2");
+        assert_eq!(cold_wire.len(), CELL_COLD_BYTES);
+        assert_eq!(cold_wire.len(), 1280);
+        assert_eq!(
+            WireFrame::decode(&cold_wire).expect("decode cold"),
+            cold_depth2
+        );
+    }
+
+    #[test]
+    fn rejects_non_canonical_leb128_in_invoke_meta() {
+        // Non-canonical 0 ([0x80, 0x00]) in request_id.
+        let bad_zero = [0x00u8, 0x80, 0x00, 0x01];
+        assert!(matches!(
+            InvokeMeta::decode_prefix(&bad_zero),
+            Err(WireFrameError::MalformedMeta(_))
+        ));
+
+        // Non-canonical 1 ([0x81, 0x00]) in target_resource_id.
+        let bad_one = [0x00u8, 0x01, 0x81, 0x00];
+        assert!(matches!(
+            InvokeMeta::decode_prefix(&bad_one),
+            Err(WireFrameError::MalformedMeta(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_tampered_zero_padding_and_non_minimal_cell_inflation() {
+        let warm = WireFrame::WarmBundle {
+            meta: InvokeMeta::new(1, 2, Tier::Medium),
+            compact_bundle_bytes: vec![0xABu8; 128],
+        };
+        let mut cell = warm.encode().expect("encode warm");
+        assert_eq!(cell.len(), CELL_WARM_BYTES);
+
+        // Flip a trailing zero-padding byte.
+        let tamper_offset = CELL_WARM_BYTES - 1;
+        cell[tamper_offset] = 0x42;
+        assert!(matches!(
+            WireFrame::decode(&cell),
+            Err(WireFrameError::NonZeroPadding {
+                offset,
+                byte: 0x42
+            }) if offset == tamper_offset
+        ));
+
+        // Inflate a warm frame that fits in 640 B into a 1280 B zero-padded buffer.
+        let valid_cell = warm.encode().expect("encode warm");
+        let mut inflated = vec![0u8; CELL_COLD_BYTES];
+        inflated[..CELL_WARM_BYTES].copy_from_slice(&valid_cell);
+        assert!(matches!(
+            WireFrame::decode(&inflated),
+            Err(WireFrameError::CellSizeMismatch {
+                expected: CELL_WARM_BYTES,
+                actual: CELL_COLD_BYTES
+            })
+        ));
     }
 }

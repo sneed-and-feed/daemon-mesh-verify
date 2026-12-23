@@ -129,7 +129,7 @@ jobs:
         with:
           components: miri, rust-src
 
-      - name: Run Miri on sim-core and sim-channel (strict isolation + 16 entropy seeds)
+      - name: Run Miri on sim-core, sim-channel, and mesh-codec (strict isolation + 16 entropy seeds)
         working-directory: crates
         env:
           MIRIFLAGS: "-Zmiri-many-seeds=0..16"
@@ -138,3 +138,28 @@ jobs:
           cargo +nightly miri setup
           cargo +nightly miri test -p sim-core --lib
           cargo +nightly miri test -p sim-channel --lib
+          cargo +nightly miri test -p mesh-codec --lib -- --skip prop_
+
+  kani-codec-verify:
+    name: Gate 4c Kani Bit-Vector Verification (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Kani Rust Verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+          cargo kani --version
+
+      - name: Verify mesh-codec canonical codecs and session automata with Kani
+        working-directory: crates
+        run: |
+          cargo kani -p mesh-codec --output-format terse

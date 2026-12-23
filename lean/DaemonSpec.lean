@@ -5,4 +5,8 @@ import DaemonSpec.CoPresenceDAG
 import DaemonSpec.PolicyKernel
 import DaemonSpec.StateMachine
 import DaemonSpec.Soundness
+import DaemonSpec.NonVacuity
+import DaemonSpec.EnvelopeSpec
+import DaemonSpec.SessionAutomata
+import DaemonSpec.KeyRotation
 import DaemonSpec.ExportVectors

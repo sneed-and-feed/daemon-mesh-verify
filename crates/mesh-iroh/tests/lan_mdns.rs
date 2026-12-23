@@ -22,7 +22,7 @@ use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest};
 use mesh_iroh::transport::TransportMode;
 use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{LoopbackWitnessProvider, VirtualClock, WitnessProvider};
-use mesh_iroh::{DaemonNode, DaemonNodeConfig};
+use mesh_iroh::{CELL_COLD_BYTES, CELL_WARM_BYTES, DaemonNode, DaemonNodeConfig};
 use n0_future::StreamExt;
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
@@ -410,7 +410,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     .await
     .expect("cold invoke over mDNS timed out")
     .expect("cold invoke over mDNS");
-    assert!(cold_out.initial_wire_bytes <= 1250);
+    assert_eq!(cold_out.initial_wire_bytes, CELL_COLD_BYTES);
     assert_eq!(cold_out.receipt.decision, DecisionKind::Permit);
     assert_eq!(responder.cid_cache_len(), 2);
 
@@ -426,7 +426,7 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
     .await
     .expect("warm invoke over mDNS timed out")
     .expect("warm invoke over mDNS");
-    assert!(warm_out.initial_wire_bytes <= 600);
+    assert_eq!(warm_out.initial_wire_bytes, CELL_WARM_BYTES);
     assert_eq!(warm_out.receipt.decision, DecisionKind::Permit);
     assert!(warm_out.hydrated_cids.is_empty());
 

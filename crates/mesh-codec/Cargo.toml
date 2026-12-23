@@ -1,0 +1,14 @@
+[package]
+name = "mesh-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency canonical wire codecs, fixed-cell length framing, blinded gossip framing, and verified session automata (Kani & Miri verified)"
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

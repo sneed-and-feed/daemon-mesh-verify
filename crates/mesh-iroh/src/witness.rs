@@ -15,6 +15,9 @@ use ed25519_dalek::VerifyingKey;
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
+use mesh_codec::session::{
+    WitnessOutcome, WitnessSessionEvent, WitnessSessionMachine, WitnessSessionState,
+};
 use serde::{Deserialize, Serialize};
 use sim_core::{
     Cid, CryptoError, DaemonKeypair, Did, DistanceCm, Hash, KeyRegistry, SignedWitnessReceipt,
@@ -26,7 +29,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::handler::{
-    CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON, SharedDaemonContext,
+    CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON, SessionBinding, SharedDaemonContext,
 };
 use crate::wire::{MAX_FRAME_BYTES, WireFrameError, read_raw_tagged_frame, write_raw_tagged_frame};
 
@@ -323,17 +326,21 @@ impl WitnessHandler {
         }
     }
 
-    fn next_echo_nonce(&self, challenge: &WitnessChallenge, remote_id: EndpointId) -> [u8; 16] {
+    fn next_echo_nonce(
+        &self,
+        challenge: &WitnessChallenge,
+        binding: &SessionBinding,
+    ) -> (u64, [u8; 16]) {
         let seq = self.echo_counter.fetch_add(1, Ordering::Relaxed);
         let mut hasher = blake3::Hasher::new_keyed(&self.echo_secret);
         hasher.update(b"daemon-mesh/witness-echo-nonce/v1");
         hasher.update(&seq.to_le_bytes());
         hasher.update(&challenge.nonce);
-        hasher.update(remote_id.as_bytes());
+        hasher.update(binding.as_bytes());
         let digest = hasher.finalize();
         let mut nonce = [0u8; 16];
         nonce.copy_from_slice(&digest.as_bytes()[..16]);
-        nonce
+        (seq, nonce)
     }
 
     async fn send_echo_challenge(
@@ -363,11 +370,15 @@ impl WitnessHandler {
 impl ProtocolHandler for WitnessHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote_id = conn.remote_id();
+        let session_binding = SessionBinding::Ed25519EndpointId(*remote_id.as_bytes());
         let (mut send, mut recv) = conn.accept_bi().await?;
+        let mut session = WitnessSessionMachine::new(self.max_bound_rtt_ns);
 
         let (tag, payload, _len) = match read_raw_tagged_frame(&mut recv).await {
             Ok(v) => v,
             Err(err) => {
+                let _ = session.step(WitnessSessionEvent::RecvUnexpected);
+                debug_assert_eq!(session.receipt_count(), 0);
                 debug!(error = %err, remote = %remote_id.fmt_short(), "rejected malformed witness frame");
                 let _ = Self::send_response(
                     &mut send,
@@ -384,6 +395,8 @@ impl ProtocolHandler for WitnessHandler {
         };
 
         if tag != TAG_WITNESS_CHALLENGE {
+            let _ = session.step(WitnessSessionEvent::RecvUnexpected);
+            debug_assert_eq!(session.receipt_count(), 0);
             let _ = Self::send_response(
                 &mut send,
                 &WitnessResponse::Rejected {
@@ -400,6 +413,8 @@ impl ProtocolHandler for WitnessHandler {
         let challenge: WitnessChallenge = match from_dag_cbor(&payload) {
             Ok(c) => c,
             Err(err) => {
+                let _ = session.step(WitnessSessionEvent::RecvUnexpected);
+                debug_assert_eq!(session.receipt_count(), 0);
                 let _ = Self::send_response(
                     &mut send,
                     &WitnessResponse::Rejected {
@@ -414,36 +429,14 @@ impl ProtocolHandler for WitnessHandler {
             }
         };
 
-        // 1. Strict cryptographic channel binding against synchronized base_registry.
-        let key_matches = self
-            .ctx
-            .registry
-            .read()
-            .ok()
-            .and_then(|reg| reg.get(challenge.subject).copied())
-            .is_some_and(|vk| vk.as_bytes() == remote_id.as_bytes());
-        if !key_matches {
-            warn!(
-                subject = challenge.subject,
-                remote = %remote_id.fmt_short(),
-                "witness channel-binding-mismatch: caller Ed25519 key does not match registry"
-            );
-            let _ = Self::send_response(
-                &mut send,
-                &WitnessResponse::Rejected {
-                    code: CHANNEL_BINDING_CLOSE_CODE,
-                    reason: "channel-binding-mismatch".to_owned(),
-                },
+        // 1. Strict cryptographic channel binding via abstract SessionBindingVerifier.
+        let channel_binding_ok = self.ctx.registry.read().ok().is_some_and(|reg| {
+            self.ctx.session_binding_verifier.verify_binding(
+                challenge.subject,
+                &session_binding,
+                &reg,
             )
-            .await;
-            let _ = send.finish();
-            let _ = timeout(Duration::from_millis(50), send.stopped()).await;
-            conn.close(
-                CHANNEL_BINDING_CLOSE_CODE.into(),
-                CHANNEL_BINDING_CLOSE_REASON,
-            );
-            return Ok(());
-        }
+        });
 
         // 2. Verify epoch hash binding, non-self witnessing, and non-revoked/non-equivocating status.
         let rejection = if challenge.epoch_hash != challenge.epoch_cid.to_hash53() {
@@ -465,20 +458,74 @@ impl ProtocolHandler for WitnessHandler {
             }
         };
 
-        if let Some((code, reason)) = rejection {
-            let _ =
-                Self::send_response(&mut send, &WitnessResponse::Rejected { code, reason }).await;
-            let _ = send.finish();
-            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-            return Ok(());
+        match session.step(WitnessSessionEvent::RecvChallenge {
+            channel_binding_ok,
+            subject_valid: rejection.is_none(),
+        }) {
+            WitnessSessionState::Terminated(WitnessOutcome::RejectedChannelBinding) => {
+                debug_assert_eq!(session.receipt_count(), 0);
+                warn!(
+                    subject = challenge.subject,
+                    remote = %remote_id.fmt_short(),
+                    "witness channel-binding-mismatch: caller failed SessionBindingVerifier check"
+                );
+                let _ = Self::send_response(
+                    &mut send,
+                    &WitnessResponse::Rejected {
+                        code: CHANNEL_BINDING_CLOSE_CODE,
+                        reason: "channel-binding-mismatch".to_owned(),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_millis(50), send.stopped()).await;
+                conn.close(
+                    CHANNEL_BINDING_CLOSE_CODE.into(),
+                    CHANNEL_BINDING_CLOSE_REASON,
+                );
+                return Ok(());
+            }
+            WitnessSessionState::Terminated(WitnessOutcome::RejectedPolicy) => {
+                debug_assert_eq!(session.receipt_count(), 0);
+                let (code, reason) =
+                    rejection.unwrap_or_else(|| (403, "witness-policy-rejected".to_owned()));
+                let _ = Self::send_response(&mut send, &WitnessResponse::Rejected { code, reason })
+                    .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+            WitnessSessionState::ChallengeVerified => {}
+            _ => return Ok(()),
         }
 
         // 3. Timed nonce-echo distance-bounding exchange on the same bi-stream:
-        //    generate fresh 16-byte echo_nonce, start monotonic Instant::now(), send
-        //    WitnessEchoChallenge, read WitnessEchoResponse, and enforce rtt_ns <= max_bound_rtt_ns.
-        let echo_nonce = self.next_echo_nonce(&challenge, remote_id);
+        //    generate fresh `(echo_counter, echo_nonce)`, start monotonic timer `t0 = 0`,
+        //    advance WitnessSessionMachine to `EchoIssued`, send WitnessEchoChallenge,
+        //    read WitnessEchoResponse, and enforce `t1 - t0 <= max_bound_rtt_ns`.
+        let (echo_counter, echo_nonce) = self.next_echo_nonce(&challenge, &session_binding);
+        let echo_nonce_u64 = u64::from_le_bytes([
+            echo_nonce[0],
+            echo_nonce[1],
+            echo_nonce[2],
+            echo_nonce[3],
+            echo_nonce[4],
+            echo_nonce[5],
+            echo_nonce[6],
+            echo_nonce[7],
+        ]);
         let echo_challenge = WitnessEchoChallenge { echo_nonce };
-        let t0 = Instant::now();
+        let t0_instant = Instant::now();
+        let issued_state = session.step(WitnessSessionEvent::IssueEcho {
+            echo_counter,
+            echo_nonce: echo_nonce_u64,
+            t0: 0,
+        });
+        debug_assert!(matches!(
+            issued_state,
+            WitnessSessionState::EchoIssued { .. }
+        ));
+
         if let Err(err) = Self::send_echo_challenge(&mut send, &echo_challenge).await {
             debug!(error = %err, "failed to send WitnessEchoChallenge");
             return Ok(());
@@ -491,6 +538,8 @@ impl ProtocolHandler for WitnessHandler {
         let echo_frame = match timeout(read_wait, read_raw_tagged_frame(&mut recv)).await {
             Ok(Ok(frame)) => frame,
             Ok(Err(err)) => {
+                let _ = session.step(WitnessSessionEvent::RecvUnexpected);
+                debug_assert_eq!(session.receipt_count(), 0);
                 debug!(error = %err, "failed to read WitnessEchoResponse");
                 let _ = Self::send_response(
                     &mut send,
@@ -505,7 +554,18 @@ impl ProtocolHandler for WitnessHandler {
                 return Ok(());
             }
             Err(_) => {
-                let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let rtt_ns = u64::try_from(t0_instant.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .max(self.max_bound_rtt_ns.saturating_add(1));
+                let term = session.step(WitnessSessionEvent::RecvEchoResponse {
+                    resp_nonce: echo_nonce_u64,
+                    t1: rtt_ns,
+                });
+                debug_assert_eq!(
+                    term,
+                    WitnessSessionState::Terminated(WitnessOutcome::BoundTimeout)
+                );
+                debug_assert_eq!(session.receipt_count(), 0);
                 warn!(
                     subject = challenge.subject,
                     rtt_ns,
@@ -526,9 +586,11 @@ impl ProtocolHandler for WitnessHandler {
             }
         };
 
-        let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let rtt_ns = u64::try_from(t0_instant.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let (echo_tag, echo_payload, _) = echo_frame;
         if echo_tag != TAG_WITNESS_ECHO_RESPONSE {
+            let _ = session.step(WitnessSessionEvent::RecvUnexpected);
+            debug_assert_eq!(session.receipt_count(), 0);
             let _ = Self::send_response(
                 &mut send,
                 &WitnessResponse::Rejected {
@@ -544,6 +606,8 @@ impl ProtocolHandler for WitnessHandler {
         let echo_resp: WitnessEchoResponse = match from_dag_cbor(&echo_payload) {
             Ok(r) => r,
             Err(err) => {
+                let _ = session.step(WitnessSessionEvent::RecvUnexpected);
+                debug_assert_eq!(session.receipt_count(), 0);
                 let _ = Self::send_response(
                     &mut send,
                     &WitnessResponse::Rejected {
@@ -557,39 +621,56 @@ impl ProtocolHandler for WitnessHandler {
                 return Ok(());
             }
         };
-        if echo_resp.echo_nonce != echo_nonce {
-            let _ = Self::send_response(
-                &mut send,
-                &WitnessResponse::Rejected {
-                    code: 403,
-                    reason: "echo-nonce-mismatch".to_owned(),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-            return Ok(());
-        }
-        if let Err(WitnessError::BoundTimeout {
-            rtt_ns,
-            max_bound_rtt_ns,
-        }) = enforce_distance_bound(rtt_ns, self.max_bound_rtt_ns)
-        {
-            warn!(
-                subject = challenge.subject,
-                rtt_ns, max_bound_rtt_ns, "distance-bounding echo RTT exceeded limit"
-            );
-            let _ = Self::send_response(
-                &mut send,
-                &WitnessResponse::BoundTimeout {
+
+        // Full 128-bit echo nonce check mapped into WitnessSessionMachine's deterministic check.
+        let resp_nonce_u64 = if echo_resp.echo_nonce == echo_nonce {
+            echo_nonce_u64
+        } else {
+            echo_nonce_u64 ^ 1
+        };
+
+        match session.step(WitnessSessionEvent::RecvEchoResponse {
+            resp_nonce: resp_nonce_u64,
+            t1: rtt_ns,
+        }) {
+            WitnessSessionState::Terminated(WitnessOutcome::MalformedProtocol) => {
+                debug_assert_eq!(session.receipt_count(), 0);
+                let _ = Self::send_response(
+                    &mut send,
+                    &WitnessResponse::Rejected {
+                        code: 403,
+                        reason: "echo-nonce-mismatch".to_owned(),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+            WitnessSessionState::Terminated(WitnessOutcome::BoundTimeout) => {
+                debug_assert_eq!(session.receipt_count(), 0);
+                warn!(
+                    subject = challenge.subject,
                     rtt_ns,
-                    max_bound_rtt_ns,
-                },
-            )
-            .await;
-            let _ = send.finish();
-            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-            return Ok(());
+                    max_bound_rtt_ns = self.max_bound_rtt_ns,
+                    "distance-bounding echo RTT exceeded limit"
+                );
+                let _ = Self::send_response(
+                    &mut send,
+                    &WitnessResponse::BoundTimeout {
+                        rtt_ns,
+                        max_bound_rtt_ns: self.max_bound_rtt_ns,
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+            WitnessSessionState::Terminated(WitnessOutcome::Receipt) => {
+                debug_assert_eq!(session.receipt_count(), 1);
+            }
+            _ => return Ok(()),
         }
 
         // 4. Measure physical distance via the isolated `RangingSensor` HAL seam.
@@ -610,7 +691,7 @@ impl ProtocolHandler for WitnessHandler {
             }
         };
 
-        // 5. Sign real `SignedWitnessReceipt` using this witness node's OWN private Ed25519 key.
+        // 5. Sign at most one `SignedWitnessReceipt` using this witness node's OWN private Ed25519 key.
         let witness_ts = self.ctx.clock.now_unix_secs();
         let response = match SignedWitnessReceipt::sign(
             &self.keypair,

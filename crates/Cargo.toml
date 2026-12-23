@@ -4,6 +4,7 @@ members = [
     "sim-policy",
     "sim-channel",
     "sim-eval",
+    "mesh-codec",
     "mesh-iroh",
 ]
 resolver = "2"
@@ -17,6 +18,7 @@ license = "CC0-1.0"
 sim-core = { path = "sim-core" }
 sim-policy = { path = "sim-policy" }
 sim-channel = { path = "sim-channel" }
+mesh-codec = { path = "mesh-codec" }
 
 cedar-policy = "4.15.0"
 cedar-policy-symcc = "0.9.1"

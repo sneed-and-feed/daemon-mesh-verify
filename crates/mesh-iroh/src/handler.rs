@@ -1,25 +1,30 @@
 //! `iroh::protocol::ProtocolHandler` for `DAEMON_AUTH_ALPN`.
 //!
 //! Enforces:
-//! - Strict cryptographic channel binding (`presenter_pubkey == conn.remote_id().as_bytes()`);
-//!   mismatch fails closed, emits a rejection receipt, and closes with `403` +
-//!   `b"channel-binding-mismatch"`.
-//! - Bounded reads (`MAX_FRAME_BYTES = 2048` enforced before CBOR decode).
-//! - True 1-RTT blobs-only cache-miss hydration (`0x01` -> `0x03 NeedCidResponse` -> `0x05 HydrateBlobs`
-//!   on the SAME bidirectional QUIC stream, holding the original `0x01` frame in memory) with
-//!   `blake3::hash(raw_blob) == requested_cid` verification and zero cache poisoning on any failure.
+//! - Transport-agnostic L7 cryptographic channel binding via [`SessionBinding`] and
+//!   [`SessionBindingVerifier`] (defaulting to [`Ed25519SessionBindingVerifier`] over
+//!   `SessionBinding::Ed25519EndpointId(*conn.remote_id().as_bytes())`); mismatch fails
+//!   closed, emits a rejection receipt, and closes with `403` + `b"channel-binding-mismatch"`.
+//! - Bounded fixed-cell reads (`MAX_FRAME_BYTES = 2048` enforced before CBOR decode).
+//! - Deterministic 1-RTT blobs-only cache-miss hydration driven by
+//!   `mesh_codec::session::AuthSessionMachine<[u8; 32]>` (`0x01` -> `0x03 NeedCidResponse`
+//!   -> `0x05 HydrateBlobs` on the SAME bidirectional QUIC stream) with
+//!   `blake3::hash(raw_blob) == requested_cid` verification and zero cache mutation on any failure.
+//! - Full 256-bit `Cid` defense-in-depth checks (`revoked_full_cids`, `parent_cid` chain linkage,
+//!   and `intent_challenge_cid` equality) prior to symbolic evaluation.
 //! - Synchronous execution of unmodified `sim-core` + `sim-policy` under short locks.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use mesh_codec::session::{AuthSessionEvent, AuthSessionMachine, AuthSessionOutput};
 use sim_core::{
-    CapabilityBundle, Cid, CompactCborBundle, DecisionKind, DenyReason, IntentRequest, KeyRegistry,
-    NodeState, PolicyReceipt,
+    CapabilityBundle, Cid, CompactCborBundle, DecisionKind, DenyReason, Did, IntentRequest,
+    KeyRegistry, NodeState, PolicyReceipt,
 };
 use sim_policy::{CedarPolicyReceipt, PolicyEngine};
 use tokio::time::timeout;
@@ -35,11 +40,67 @@ use crate::wire::{
 };
 use crate::witness::Clock;
 
-/// Application close error code used when presenter Ed25519 key does not match QUIC `remote_id`.
+/// Application close error code used when presenter binding fails L7 channel-binding verification.
 pub const CHANNEL_BINDING_CLOSE_CODE: u32 = 403;
 
 /// Application close reason bytes for channel-binding mismatch.
 pub const CHANNEL_BINDING_CLOSE_REASON: &[u8] = b"channel-binding-mismatch";
+
+/// Transport-agnostic L7 presenter session binding token.
+///
+/// Decouples L7 capability admission and witness authentication from Iroh's static
+/// Ed25519 QUIC `EndpointId`, allowing future PQ-KEM or TLS exporter bindings to
+/// verify presenter identity without modifying admission logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionBinding {
+    /// Standard Iroh QUIC static Ed25519 `EndpointId` public key bytes.
+    Ed25519EndpointId([u8; 32]),
+    /// Transport-agnostic 32-byte exported channel-binding token (e.g., TLS exporter / KEM).
+    AbstractToken([u8; 32]),
+}
+
+impl SessionBinding {
+    /// Return the underlying 32-byte binding identifier.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        match self {
+            Self::Ed25519EndpointId(bytes) | Self::AbstractToken(bytes) => bytes,
+        }
+    }
+}
+
+/// Pluggable L7 channel-binding verifier decoupling presenter `Did` authentication from
+/// transport-specific identity types.
+pub trait SessionBindingVerifier: Send + Sync + fmt::Debug {
+    /// Return `true` iff `presenter_did` is cryptographically bound to `binding` under `registry`.
+    fn verify_binding(
+        &self,
+        presenter_did: Did,
+        binding: &SessionBinding,
+        registry: &KeyRegistry,
+    ) -> bool;
+}
+
+/// Default [`SessionBindingVerifier`] matching `SessionBinding::Ed25519EndpointId` against
+/// `KeyRegistry` and failing closed on unrecognized abstract tokens.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Ed25519SessionBindingVerifier;
+
+impl SessionBindingVerifier for Ed25519SessionBindingVerifier {
+    fn verify_binding(
+        &self,
+        presenter_did: Did,
+        binding: &SessionBinding,
+        registry: &KeyRegistry,
+    ) -> bool {
+        match binding {
+            SessionBinding::Ed25519EndpointId(remote_pk) => registry
+                .get(presenter_did)
+                .is_some_and(|vk| vk.as_bytes() == remote_pk),
+            SessionBinding::AbstractToken(_) => false,
+        }
+    }
+}
 
 /// Shared node state accessed by `DaemonAuthHandler`, `WitnessHandler`, and `GossipHandle`.
 #[derive(Debug, Clone)]
@@ -53,6 +114,11 @@ pub struct SharedDaemonContext {
     pub policy_engine: Arc<PolicyEngine>,
     pub clock: Arc<dyn Clock>,
     pub permitted_epochs: Arc<RwLock<BTreeSet<Cid>>>,
+    /// Full 256-bit revoked delegation CIDs populated by verified gossip revocations
+    /// for defense-in-depth alongside `NodeState.revoked_cids` (53-bit symbolic mirror).
+    pub revoked_full_cids: Arc<RwLock<BTreeSet<Cid>>>,
+    /// Pluggable L7 channel-binding verifier used by `DaemonAuthHandler` and `WitnessHandler`.
+    pub session_binding_verifier: Arc<dyn SessionBindingVerifier>,
 }
 
 impl SharedDaemonContext {
@@ -66,6 +132,15 @@ impl SharedDaemonContext {
     #[must_use]
     pub fn cid_cache_len(&self) -> usize {
         self.cache.read().expect("cache lock").len()
+    }
+
+    /// Snapshot the full 256-bit revoked delegation CIDs currently enforced by this node.
+    #[must_use]
+    pub fn revoked_full_cids_snapshot(&self) -> BTreeSet<Cid> {
+        self.revoked_full_cids
+            .read()
+            .expect("revoked_full_cids lock")
+            .clone()
     }
 }
 
@@ -107,13 +182,14 @@ impl DaemonAuthHandler {
         }
     }
 
-    /// Evaluate a decoded `CapabilityBundle` through channel binding, unmodified `sim-core`,
-    /// and unmodified `sim-policy` synchronously under short locks.
+    /// Evaluate a decoded `CapabilityBundle` through abstract [`SessionBinding`], full 256-bit
+    /// CID defense-in-depth checks, unmodified `sim-core`, and unmodified `sim-policy`
+    /// synchronously under short locks.
     ///
     /// Returns `(PolicyReceiptFrame, is_channel_binding_mismatch, permitted_epoch_cid)`.
-    fn evaluate_bundle_sync(
+    pub fn evaluate_bundle_with_binding(
         &self,
-        remote_id: EndpointId,
+        session_binding: &SessionBinding,
         meta: &InvokeMeta,
         bundle: &CapabilityBundle,
         hydrated_artifacts: &[CachedArtifact],
@@ -154,9 +230,8 @@ impl DaemonAuthHandler {
             }
         }
 
-        // Strict cryptographic channel binding:
-        // The leaf delegation audience (presenter DID) MUST map to an Ed25519 verifying key
-        // whose 32 bytes equal `conn.remote_id().as_bytes()`.
+        // Strict cryptographic channel binding via abstract SessionBindingVerifier:
+        // The leaf delegation audience (presenter DID) MUST verify against `session_binding`.
         let Some(leaf) = bundle.chain.last() else {
             return (
                 Self::deny_receipt(
@@ -170,14 +245,15 @@ impl DaemonAuthHandler {
             );
         };
         let invoker = leaf.body.audience;
-        let presenter_key_matches = base_registry
-            .get(invoker)
-            .is_some_and(|vk| vk.as_bytes() == remote_id.as_bytes());
-        if !presenter_key_matches {
+        let presenter_binding_ok = self.ctx.session_binding_verifier.verify_binding(
+            invoker,
+            session_binding,
+            &base_registry,
+        );
+        if !presenter_binding_ok {
             warn!(
                 invoker,
-                remote = %remote_id.fmt_short(),
-                "channel-binding-mismatch: presenter Ed25519 key does not match QUIC remote_id"
+                "channel-binding-mismatch: presenter DID failed SessionBindingVerifier check"
             );
             return (
                 Self::deny_receipt(
@@ -187,6 +263,58 @@ impl DaemonAuthHandler {
                     "channel-binding-mismatch",
                 ),
                 true,
+                None,
+            );
+        }
+
+        // Full 256-bit defense-in-depth check 1: exact 32-byte `parent_cid` chain linkage
+        // prior to symbolic 53-bit projection.
+        let full_cid_chain_linked = bundle
+            .chain
+            .first()
+            .is_some_and(|root| root.body.parent_cid.is_none())
+            && bundle.chain.windows(2).all(|w| {
+                w[1].body.parent_cid == Some(w[0].cid) && w[1].body.issuer == w[0].body.audience
+            });
+        if !full_cid_chain_linked {
+            return (
+                Self::deny_receipt(
+                    meta.request_id,
+                    now,
+                    DenyReason::EmptyOrMalformedChain,
+                    "full-256bit-parent-cid-linkage-mismatch",
+                ),
+                false,
+                None,
+            );
+        }
+
+        // Full 256-bit defense-in-depth check 2: exact 32-byte `Cid` revocation membership
+        // on every delegation CID in the chain (closing 53-bit birthday collision seams).
+        let revoked_full_hit = match self.ctx.revoked_full_cids.read() {
+            Ok(revoked_full) => bundle.chain.iter().any(|d| revoked_full.contains(&d.cid)),
+            Err(_) => {
+                return (
+                    Self::deny_receipt(
+                        meta.request_id,
+                        now,
+                        DenyReason::PolicyForbid,
+                        "revoked-full-cids-lock-poisoned",
+                    ),
+                    false,
+                    None,
+                );
+            }
+        };
+        if revoked_full_hit {
+            return (
+                Self::deny_receipt(
+                    meta.request_id,
+                    now,
+                    DenyReason::RevokedCid,
+                    "revoked-full-256bit-cid",
+                ),
+                false,
                 None,
             );
         }
@@ -286,6 +414,23 @@ impl DaemonAuthHandler {
             }
         };
 
+        // Full 256-bit defense-in-depth check 3: exact 32-byte `intent_challenge_cid` equality
+        // on any attached user-presence attestation prior to symbolic evaluation.
+        if let Some(presence) = &bundle.presence
+            && presence.body.challenge_cid != expected_challenge_cid
+        {
+            return (
+                Self::deny_receipt(
+                    meta.request_id,
+                    now,
+                    DenyReason::InvalidUserPresence,
+                    "full-256bit-intent-challenge-cid-mismatch",
+                ),
+                false,
+                None,
+            );
+        }
+
         // Snapshot NodeState under a short read lock (monotonically reflecting the node's clock),
         // then run unmodified sim-policy Cedar engine.
         let mut state_snapshot = match self.ctx.state.read() {
@@ -369,7 +514,8 @@ impl DaemonAuthHandler {
     }
 
     /// Record permitted epoch and insert verified `(cid, raw_blob)` pairs into `CidCache`.
-    /// Called strictly AFTER full `sim-core` crypto verification AND Cedar `Permit`.
+    /// Called strictly AFTER full `sim-core` crypto verification, `AuthSessionMachine` permit,
+    /// AND Cedar `Permit`.
     fn commit_permit_effects(
         &self,
         permitted_epoch: Option<Cid>,
@@ -408,12 +554,16 @@ impl DaemonAuthHandler {
 impl ProtocolHandler for DaemonAuthHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote_id = conn.remote_id();
+        let session_binding = SessionBinding::Ed25519EndpointId(*remote_id.as_bytes());
         let (mut send, mut recv) = conn.accept_bi().await?;
         let now = self.ctx.clock.now_unix_secs();
 
         let (first_frame, _bytes_read) = match read_frame(&mut recv).await {
             Ok(f) => f,
             Err(err) => {
+                let mut session = AuthSessionMachine::<[u8; 32]>::new(BTreeSet::new());
+                let _ = session.step(AuthSessionEvent::RecvUnexpected);
+                debug_assert!(session.is_terminated() && !session.cache_mutated());
                 debug!(error = %err, remote = %remote_id.fmt_short(), "rejected malformed or oversize initial frame");
                 let receipt = Self::deny_receipt(
                     0,
@@ -430,34 +580,58 @@ impl ProtocolHandler for DaemonAuthHandler {
 
         let (receipt, channel_binding_mismatch) = match first_frame {
             WireFrame::ColdBundle { meta, bundle_bytes } => {
+                let mut session = AuthSessionMachine::<[u8; 32]>::new(BTreeSet::new());
                 match CapabilityBundle::decode_dag_cbor(&bundle_bytes) {
                     Ok(bundle) => {
-                        let (receipt, mismatch, permitted_epoch) =
-                            self.evaluate_bundle_sync(remote_id, &meta, &bundle, &[]);
-                        if receipt.decision == DecisionKind::Permit {
+                        let (receipt, mismatch, permitted_epoch) = self
+                            .evaluate_bundle_with_binding(&session_binding, &meta, &bundle, &[]);
+                        let admit_permits = receipt.decision == DecisionKind::Permit;
+                        let blobs_to_warm = if admit_permits {
                             // On Cold Permit, deterministically compute canonical warm-cache blobs
-                            // from trusted KeyRegistry so subsequent 452 B Warm calls hit cache.
-                            let blobs_to_warm = self
-                                .ctx
+                            // from trusted KeyRegistry so subsequent Warm calls hit cache.
+                            self.ctx
                                 .registry
                                 .read()
                                 .ok()
                                 .and_then(|reg| build_warm_cache_artifacts(&bundle, &reg).ok())
                                 .map(|art| art.blobs.into_iter().collect::<Vec<_>>())
-                                .unwrap_or_default();
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let warm_cids: Vec<[u8; 32]> =
+                            blobs_to_warm.iter().map(|(cid, _)| *cid).collect();
+                        let out = session.step(AuthSessionEvent::RecvCold {
+                            required_cids: warm_cids,
+                            admit_permits,
+                        });
+                        debug_assert_eq!(
+                            out,
+                            AuthSessionOutput::Receipt {
+                                permit: admit_permits
+                            }
+                        );
+                        debug_assert!(session.is_terminated());
+                        if session.is_permitted() {
                             self.commit_permit_effects(permitted_epoch, blobs_to_warm);
+                        } else {
+                            debug_assert!(!session.cache_mutated());
                         }
                         (receipt, mismatch)
                     }
-                    Err(err) => (
-                        Self::deny_receipt(
-                            meta.request_id,
-                            now,
-                            DenyReason::EmptyOrMalformedChain,
-                            format!("cold-cbor-decode-error: {err}"),
-                        ),
-                        false,
-                    ),
+                    Err(err) => {
+                        let _ = session.step(AuthSessionEvent::RecvUnexpected);
+                        debug_assert!(session.is_terminated() && !session.cache_mutated());
+                        (
+                            Self::deny_receipt(
+                                meta.request_id,
+                                now,
+                                DenyReason::EmptyOrMalformedChain,
+                                format!("cold-cbor-decode-error: {err}"),
+                            ),
+                            false,
+                        )
+                    }
                 }
             }
 
@@ -468,6 +642,9 @@ impl ProtocolHandler for DaemonAuthHandler {
                 let compact = match CompactCborBundle::decode_compact_cbor(&compact_bundle_bytes) {
                     Ok(c) => c,
                     Err(err) => {
+                        let mut session = AuthSessionMachine::<[u8; 32]>::new(BTreeSet::new());
+                        let _ = session.step(AuthSessionEvent::RecvUnexpected);
+                        debug_assert!(session.is_terminated() && !session.cache_mutated());
                         let receipt = Self::deny_receipt(
                             meta.request_id,
                             now,
@@ -482,26 +659,103 @@ impl ProtocolHandler for DaemonAuthHandler {
                 };
 
                 let required_cids = Self::collect_required_cids(&compact);
-                let (mut cached_blobs, missing_cids) = {
+                let (mut cached_blobs, present_cids) = {
                     let mut cache = self.ctx.cache.write().expect("cache lock");
-                    let mut present = BTreeMap::new();
-                    let mut missing = Vec::new();
+                    let mut present_map = BTreeMap::new();
+                    let mut present_set = BTreeSet::new();
                     for cid in &required_cids {
                         if let Some(raw) = cache.get(cid) {
-                            present.insert(*cid, raw.to_vec());
-                        } else {
-                            missing.push(*cid);
+                            present_map.insert(*cid, raw.to_vec());
+                            present_set.insert(*cid);
                         }
                     }
-                    (present, missing)
+                    (present_map, present_set)
                 };
 
-                let mut newly_hydrated: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+                let mut session = AuthSessionMachine::new(present_cids);
+                let all_cached = required_cids.iter().all(|c| session.cache().contains(c));
 
-                if !missing_cids.is_empty() {
-                    // 1-RTT blobs-only cache-miss recovery on the SAME bidirectional QUIC stream.
-                    // The server retains the original `0x01` `compact` + `meta` in memory,
-                    // eliminating duplicate ~458 B wire transmission and mid-hydration swaps.
+                if all_cached {
+                    // Warm cache HIT: decode cached artifacts and evaluate immediately.
+                    let mut artifacts = Vec::with_capacity(cached_blobs.len());
+                    let mut decode_failed: Option<String> = None;
+                    for (cid, raw_blob) in &cached_blobs {
+                        match CachedArtifact::verify_and_decode(cid, raw_blob) {
+                            Ok(art) => artifacts.push(art),
+                            Err(err) => {
+                                decode_failed = Some(format!("cached-artifact-invalid: {err}"));
+                                break;
+                            }
+                        }
+                    }
+
+                    let (receipt, mismatch, permitted_epoch) = if let Some(err_msg) = decode_failed
+                    {
+                        (
+                            Self::deny_receipt(
+                                meta.request_id,
+                                now,
+                                DenyReason::InvalidSignature,
+                                err_msg,
+                            ),
+                            false,
+                            None,
+                        )
+                    } else {
+                        match compact.to_capability_bundle() {
+                            Ok(bundle) => self.evaluate_bundle_with_binding(
+                                &session_binding,
+                                &meta,
+                                &bundle,
+                                &artifacts,
+                            ),
+                            Err(err) => (
+                                Self::deny_receipt(
+                                    meta.request_id,
+                                    now,
+                                    DenyReason::EmptyOrMalformedChain,
+                                    format!("compact-expand-error: {err}"),
+                                ),
+                                false,
+                                None,
+                            ),
+                        }
+                    };
+
+                    let admit_permits = receipt.decision == DecisionKind::Permit;
+                    let out = session.step(AuthSessionEvent::RecvWarm {
+                        required_cids,
+                        admit_permits,
+                    });
+                    debug_assert_eq!(
+                        out,
+                        AuthSessionOutput::Receipt {
+                            permit: admit_permits
+                        }
+                    );
+                    debug_assert!(session.is_terminated() && !session.cache_mutated());
+                    if session.is_permitted() {
+                        self.commit_permit_effects(permitted_epoch, Vec::new());
+                    }
+                    (receipt, mismatch)
+                } else {
+                    // Warm cache MISS: drive 1-RTT blobs-only hydration on the SAME bi-stream
+                    // via `AuthSessionMachine` (`Idle -> AwaitingHydration -> Terminated`).
+                    let missing_cids = match session.step(AuthSessionEvent::RecvWarm {
+                        required_cids,
+                        admit_permits: true,
+                    }) {
+                        AuthSessionOutput::NeedCids(missing) => missing,
+                        other => {
+                            debug_assert!(
+                                false,
+                                "unexpected AuthSessionOutput on cache miss: {other:?}"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    debug_assert!(!session.cache_mutated());
+
                     let need_frame = WireFrame::NeedCidResponse(NeedCidResponse {
                         missing_cids: missing_cids.clone(),
                     });
@@ -513,7 +767,8 @@ impl ProtocolHandler for DaemonAuthHandler {
                     let follow_up = match read_frame(&mut recv).await {
                         Ok((frame, _)) => frame,
                         Err(err) => {
-                            // Fail closed on stream close / oversize / malformed hydration frame.
+                            let _ = session.step(AuthSessionEvent::RecvUnexpected);
+                            debug_assert!(session.is_terminated() && !session.cache_mutated());
                             debug!(error = %err, "peer failed to hydrate missing CIDs");
                             let receipt = Self::deny_receipt(
                                 meta.request_id,
@@ -529,15 +784,26 @@ impl ProtocolHandler for DaemonAuthHandler {
                         }
                     };
 
+                    let mut newly_hydrated: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+                    let mut provided_blobs: Vec<([u8; 32], [u8; 32])> = Vec::new();
+
                     match follow_up {
                         WireFrame::HydrateBlobs(hydrate) => {
-                            // Enforce exact requested blob count and BLAKE3 digest match
-                            // (`blake3::hash(raw_blob) == requested_cid`) BEFORE CBOR decode!
+                            // Verify exact requested blob count and BLAKE3 digests
+                            // (`blake3::hash(raw_blob) == requested_cid`) BEFORE CBOR decode.
                             let mut digest_err: Option<String> = None;
                             if hydrate.blobs.len() < missing_cids.len() {
                                 digest_err = Some("hydration-missing-requested-cid".to_owned());
+                                for raw_blob in &hydrate.blobs {
+                                    let computed = *blake3::hash(raw_blob).as_bytes();
+                                    provided_blobs.push((computed, computed));
+                                }
                             } else if hydrate.blobs.len() > missing_cids.len() {
                                 digest_err = Some("hydration-unexpected-extra-blob".to_owned());
+                                for raw_blob in &hydrate.blobs {
+                                    let computed = *blake3::hash(raw_blob).as_bytes();
+                                    provided_blobs.push((computed, computed));
+                                }
                             } else {
                                 let mut supplied_by_digest: BTreeMap<[u8; 32], Vec<u8>> =
                                     BTreeMap::new();
@@ -551,10 +817,22 @@ impl ProtocolHandler for DaemonAuthHandler {
                                             debug_assert!(CidCache::verify_digest(
                                                 req_cid, &raw_blob
                                             ));
+                                            provided_blobs.push((*req_cid, *req_cid));
                                             cached_blobs.insert(*req_cid, raw_blob.clone());
                                             newly_hydrated.push((*req_cid, raw_blob));
                                         }
                                         None => {
+                                            // Record an explicit digest mismatch for AuthSessionMachine.
+                                            let mismatched_digest = supplied_by_digest
+                                                .keys()
+                                                .next()
+                                                .copied()
+                                                .unwrap_or_else(|| {
+                                                    let mut alt = *req_cid;
+                                                    alt[0] ^= 0xFF;
+                                                    alt
+                                                });
+                                            provided_blobs.push((*req_cid, mismatched_digest));
                                             digest_err =
                                                 Some("hydration-blake3-digest-mismatch".to_owned());
                                             break;
@@ -564,6 +842,10 @@ impl ProtocolHandler for DaemonAuthHandler {
                             }
 
                             if let Some(reason_msg) = digest_err {
+                                let out =
+                                    session.step(AuthSessionEvent::RecvHydrate { provided_blobs });
+                                debug_assert_eq!(out, AuthSessionOutput::Receipt { permit: false });
+                                debug_assert!(session.is_terminated() && !session.cache_mutated());
                                 // Fail closed with ZERO cache writes!
                                 let receipt = Self::deny_receipt(
                                     meta.request_id,
@@ -579,6 +861,8 @@ impl ProtocolHandler for DaemonAuthHandler {
                             }
                         }
                         _ => {
+                            let _ = session.step(AuthSessionEvent::RecvUnexpected);
+                            debug_assert!(session.is_terminated() && !session.cache_mutated());
                             let receipt = Self::deny_receipt(
                                 meta.request_id,
                                 now,
@@ -592,64 +876,86 @@ impl ProtocolHandler for DaemonAuthHandler {
                             return Ok(());
                         }
                     }
-                }
 
-                // Decode verified blobs into `CachedArtifact`s (checking BLAKE3 digest again).
-                let mut artifacts = Vec::with_capacity(cached_blobs.len());
-                let mut decode_failed: Option<String> = None;
-                for (cid, raw_blob) in &cached_blobs {
-                    match CachedArtifact::verify_and_decode(cid, raw_blob) {
-                        Ok(art) => artifacts.push(art),
-                        Err(err) => {
-                            decode_failed = Some(format!("cached-artifact-invalid: {err}"));
-                            break;
+                    // Decode verified blobs into `CachedArtifact`s (checking BLAKE3 digest again).
+                    let mut artifacts = Vec::with_capacity(cached_blobs.len());
+                    let mut decode_failed: Option<String> = None;
+                    for (cid, raw_blob) in &cached_blobs {
+                        match CachedArtifact::verify_and_decode(cid, raw_blob) {
+                            Ok(art) => artifacts.push(art),
+                            Err(err) => {
+                                decode_failed = Some(format!("cached-artifact-invalid: {err}"));
+                                break;
+                            }
                         }
                     }
-                }
 
-                if let Some(err_msg) = decode_failed {
-                    (
-                        Self::deny_receipt(
-                            meta.request_id,
-                            now,
-                            DenyReason::InvalidSignature,
-                            err_msg,
-                        ),
-                        false,
-                    )
-                } else {
-                    match compact.to_capability_bundle() {
-                        Ok(bundle) => {
-                            let (receipt, mismatch, permitted_epoch) =
-                                self.evaluate_bundle_sync(remote_id, &meta, &bundle, &artifacts);
-                            // Insert hydrated blobs into CidCache STRICTLY on Cedar Permit!
-                            if receipt.decision == DecisionKind::Permit {
-                                self.commit_permit_effects(permitted_epoch, newly_hydrated);
-                            }
-                            (receipt, mismatch)
-                        }
-                        Err(err) => (
+                    let (receipt, mismatch, permitted_epoch) = if let Some(err_msg) = decode_failed
+                    {
+                        (
                             Self::deny_receipt(
                                 meta.request_id,
                                 now,
-                                DenyReason::EmptyOrMalformedChain,
-                                format!("compact-expand-error: {err}"),
+                                DenyReason::InvalidSignature,
+                                err_msg,
                             ),
                             false,
-                        ),
+                            None,
+                        )
+                    } else {
+                        match compact.to_capability_bundle() {
+                            Ok(bundle) => self.evaluate_bundle_with_binding(
+                                &session_binding,
+                                &meta,
+                                &bundle,
+                                &artifacts,
+                            ),
+                            Err(err) => (
+                                Self::deny_receipt(
+                                    meta.request_id,
+                                    now,
+                                    DenyReason::EmptyOrMalformedChain,
+                                    format!("compact-expand-error: {err}"),
+                                ),
+                                false,
+                                None,
+                            ),
+                        }
+                    };
+
+                    // Commit hydrated blobs to CidCache STRICTLY when AuthSessionMachine AND Cedar Permit!
+                    if receipt.decision == DecisionKind::Permit {
+                        let out = session.step(AuthSessionEvent::RecvHydrate { provided_blobs });
+                        debug_assert_eq!(out, AuthSessionOutput::Receipt { permit: true });
+                        debug_assert!(session.is_terminated() && session.is_permitted());
+                        if session.is_permitted() {
+                            self.commit_permit_effects(permitted_epoch, newly_hydrated);
+                        }
+                    } else {
+                        // Cedar Deny or decode failure: transition to Terminated { permit: false }
+                        // with ZERO cache mutation!
+                        let out = session.step(AuthSessionEvent::RecvUnexpected);
+                        debug_assert_eq!(out, AuthSessionOutput::Receipt { permit: false });
+                        debug_assert!(session.is_terminated() && !session.cache_mutated());
                     }
+                    (receipt, mismatch)
                 }
             }
 
-            other => (
-                Self::deny_receipt(
-                    0,
-                    now,
-                    DenyReason::EmptyOrMalformedChain,
-                    format!("unexpected-initial-tag-0x{:02x}", other.tag()),
-                ),
-                false,
-            ),
+            other => {
+                let mut session = AuthSessionMachine::<[u8; 32]>::new(BTreeSet::new());
+                let _ = session.step(AuthSessionEvent::RecvUnexpected);
+                debug_assert!(session.is_terminated() && !session.cache_mutated());
+                (
+                    Self::deny_receipt(
+                        0,
+                        now,
+                        DenyReason::EmptyOrMalformedChain,
+                        format!("unexpected-initial-tag-0x{:02x}", other.tag()),
+                    ),
+                    false,
+                )
+            }
         };
 
         let _ = write_frame(&mut send, &WireFrame::PolicyReceipt(receipt)).await;

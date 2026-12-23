@@ -16,6 +16,7 @@
 //! pre-rotation envelopes during overlap. Envelopes failing authentication are rejected BEFORE
 //! acquiring any state, registry, ledger, or cache write lock.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +25,11 @@ use bytes::Bytes;
 use iroh::EndpointId;
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::{Gossip, TopicId};
+use mesh_codec::envelope::{
+    BlindedEnvelopeFrame, EnvelopeCodecError, epoch_aad_bytes, open_with_primitives,
+    seal_with_primitives,
+};
+use mesh_codec::gossip_codec::{CompactGossipDelta, GossipCodecError};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use sim_core::{
@@ -40,6 +46,12 @@ use crate::cache::CidCache;
 use crate::root_recovery::{RootTrustLedger, apply_recovery_veto};
 use crate::rotation::{KeyRotationLedger, KeyRotationRecord, RotationOutcome, apply_key_rotation};
 use crate::wire::MAX_FRAME_BYTES;
+
+pub use mesh_codec::envelope::{
+    BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
+    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES,
+};
 
 /// Domain prefix for deterministic per-mesh revocation/equivocation gossip `TopicId` derivation.
 pub const REVOCATION_TOPIC_DOMAIN: &[u8] = b"daemon-mesh-revocations/v1";
@@ -59,38 +71,12 @@ const DOMAIN_GOSSIP_MAC: &str = "daemon-mesh/gossip-mac/v1";
 /// Domain separation context for per-node unique 24-byte gossip nonces.
 const DOMAIN_GOSSIP_NONCE: &str = "daemon-mesh/gossip-nonce/v1";
 
-/// Current wire version byte for `BlindedGossipEnvelope`.
-pub const BLINDED_GOSSIP_VERSION: u8 = 0x01;
-
-/// Nonce byte length in `BlindedGossipEnvelope`.
-pub const BLINDED_GOSSIP_NONCE_BYTES: usize = 24;
-
-/// Fixed padded ciphertext length in `BlindedGossipEnvelope`.
-pub const BLINDED_GOSSIP_CIPHERTEXT_BYTES: usize = 215;
-
-/// Truncated keyed BLAKE3-MAC tag length in `BlindedGossipEnvelope` (128-bit security).
-pub const BLINDED_GOSSIP_TAG_BYTES: usize = 16;
-
-/// Exact fixed on-wire byte length of every `BlindedGossipEnvelope`:
-/// `1 B version + 24 B nonce + 215 B padded ciphertext + 16 B MAC tag = 256 B`.
-pub const BLINDED_GOSSIP_WIRE_BYTES: usize =
-    1 + BLINDED_GOSSIP_NONCE_BYTES + BLINDED_GOSSIP_CIPHERTEXT_BYTES + BLINDED_GOSSIP_TAG_BYTES;
-
-/// Maximum compact plaintext bytes carried inside the 215 B padded block (`1 B len + <= 214 B`).
-pub const BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES: usize = BLINDED_GOSSIP_CIPHERTEXT_BYTES - 1;
-
 /// Strict upper bound on retained previous `mesh_gossip_key`s in `GossipKeyRing`
 /// (active key + at most 1 previous overlap key).
 pub const MAX_GOSSIP_OVERLAP_KEYS: usize = 1;
 
 /// Default checkpoint-epoch overlap window for decrypting pre-rotation gossip envelopes.
 pub const DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS: u64 = 2;
-
-const DELTA_TAG_REVOCATION: u8 = 0x01;
-const DELTA_TAG_FAULT: u8 = 0x02;
-const DELTA_TAG_ROTATION: u8 = 0x03;
-const DELTA_TAG_ROOT_FAULT: u8 = 0x04;
-const DELTA_TAG_RECOVERY_VETO: u8 = 0x05;
 
 /// Derive the deterministic 32-byte `TopicId` for a mesh rooted at `root_did_bytes`:
 /// `blake3::hash(b"daemon-mesh-revocations/v1" || root_did_bytes)`.
@@ -121,7 +107,9 @@ pub enum GossipError {
     InvalidEnvelopeLength { len: usize },
     #[error("unsupported blinded gossip envelope version 0x{0:02x}")]
     UnsupportedEnvelopeVersion(u8),
-    #[error("blinded gossip envelope MAC authentication failed (wrong key or tampered frame)")]
+    #[error(
+        "blinded gossip envelope MAC authentication failed (wrong key, epoch AAD, or tampered frame)"
+    )]
     AuthenticationFailed,
     #[error(
         "previous overlap key may only decrypt pre-rotation envelopes (delta epoch {delta_epoch} >= active epoch {active_epoch})"
@@ -129,6 +117,34 @@ pub enum GossipError {
     PreRotationOverlapViolation { delta_epoch: u64, active_epoch: u64 },
     #[error("malformed blinded gossip plaintext: {0}")]
     MalformedPlaintext(String),
+}
+
+impl From<EnvelopeCodecError> for GossipError {
+    fn from(err: EnvelopeCodecError) -> Self {
+        match err {
+            EnvelopeCodecError::InvalidEnvelopeLength { len } => {
+                Self::InvalidEnvelopeLength { len }
+            }
+            EnvelopeCodecError::UnsupportedVersion(v) => Self::UnsupportedEnvelopeVersion(v),
+            EnvelopeCodecError::PlaintextTooLarge { len } => Self::PayloadTooLarge {
+                size: len,
+                limit: BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
+            },
+            EnvelopeCodecError::AuthenticationFailed => Self::AuthenticationFailed,
+            other => Self::MalformedPlaintext(other.to_string()),
+        }
+    }
+}
+
+impl From<GossipCodecError> for GossipError {
+    fn from(err: GossipCodecError) -> Self {
+        match err {
+            GossipCodecError::PayloadTooLarge { size, limit } => {
+                Self::PayloadTooLarge { size, limit }
+            }
+            other => Self::MalformedPlaintext(other.to_string()),
+        }
+    }
 }
 
 /// Entry retained in the bounded gossip key overlap ring after an owner-root rotation.
@@ -143,10 +159,11 @@ pub struct OverlapKeyEntry {
 
 /// Bounded ring of symmetric `mesh_gossip_key`s supporting seamless owner-root rotation.
 ///
-/// Outgoing envelopes are ALWAYS sealed under `active_key`. Incoming envelopes try
-/// `active_key` first, then any non-expired previous key(s) in `overlap_keys` (bounded to
-/// `MAX_GOSSIP_OVERLAP_KEYS`) strictly for pre-rotation deltas. Once expired or evicted by a
-/// subsequent rotation, retired keys fail authentication fail-closed.
+/// Outgoing envelopes are ALWAYS sealed under `(active_epoch, active_key)` with `active_epoch`
+/// bound as Associated Data inside the keyed BLAKE3-MAC. Incoming envelopes try
+/// `(active_epoch, active_key)` first, then any non-expired previous `(root_epoch, key)` entry
+/// in `overlap_keys` (bounded to `MAX_GOSSIP_OVERLAP_KEYS`) strictly for pre-rotation deltas.
+/// Once expired or evicted by a subsequent rotation, retired keys fail authentication fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GossipKeyRing {
     active_epoch: u64,
@@ -206,10 +223,11 @@ impl GossipKeyRing {
         self.overlap_window_epochs
     }
 
-    /// Rotate to `(new_epoch, new_key)`, moving the previous active key into the bounded
-    /// overlap ring valid through `current_checkpoint_epoch + overlap_window_epochs`.
+    /// Rotate to `(new_epoch, new_key)`, moving the previous `(active_epoch, active_key)` into
+    /// the bounded overlap ring valid through `current_checkpoint_epoch + overlap_window_epochs`
+    /// whenever either the key or the epoch advances.
     pub fn rotate(&mut self, new_epoch: u64, new_key: [u8; 32], current_checkpoint_epoch: u64) {
-        if new_key != self.active_key {
+        if new_key != self.active_key || new_epoch != self.active_epoch {
             let entry = OverlapKeyEntry {
                 root_epoch: self.active_epoch,
                 key: self.active_key,
@@ -229,31 +247,34 @@ impl GossipKeyRing {
             .retain(|entry| current_checkpoint_epoch <= entry.valid_until_checkpoint_epoch);
     }
 
-    /// Authenticate and decrypt `raw` using the active key or a non-expired pre-rotation
-    /// overlap key. Returns `(delta, matched_root_epoch, used_overlap_key)`.
+    /// Authenticate and decrypt `raw` using `(active_epoch, active_key)` or a non-expired
+    /// pre-rotation `(entry.root_epoch, entry.key)` overlap entry.
+    /// Returns `(delta, matched_root_epoch, used_overlap_key)`.
     pub fn open_envelope(
         &self,
         raw: &[u8],
         current_checkpoint_epoch: u64,
     ) -> Result<(GossipDelta, u64, bool), GossipError> {
-        // 1. Try current active key first.
-        match BlindedGossipEnvelope::open(&self.active_key, raw) {
+        // 1. Try current active key with active_epoch AAD first.
+        match BlindedGossipEnvelope::open(&self.active_key, self.active_epoch, raw) {
             Ok(delta) => return Ok((delta, self.active_epoch, false)),
             Err(GossipError::AuthenticationFailed) => {}
             Err(other) => return Err(other),
         }
 
-        // 2. Try non-expired pre-rotation keys in the bounded overlap ring.
+        // 2. Try non-expired pre-rotation entries in the bounded overlap ring.
         for entry in &self.overlap_keys {
-            if current_checkpoint_epoch > entry.valid_until_checkpoint_epoch {
+            if entry.root_epoch >= self.active_epoch
+                || current_checkpoint_epoch > entry.valid_until_checkpoint_epoch
+            {
                 continue;
             }
-            match BlindedGossipEnvelope::open(&entry.key, raw) {
+            match BlindedGossipEnvelope::open(&entry.key, entry.root_epoch, raw) {
                 Ok(delta) => {
-                    // Enforce pre-rotation scope: a previous overlap key MUST NOT carry
-                    // post-rotation root deltas claiming epoch >= active_epoch.
+                    // Enforce strict pre-rotation scope: a previous overlap key MUST NOT carry
+                    // root deltas claiming an epoch above its own sealed epoch or >= active_epoch.
                     if let Some(delta_epoch) = delta.root_epoch_tag()
-                        && delta_epoch >= self.active_epoch
+                        && (delta_epoch > entry.root_epoch || delta_epoch >= self.active_epoch)
                     {
                         return Err(GossipError::PreRotationOverlapViolation {
                             delta_epoch,
@@ -499,258 +520,176 @@ impl GossipDelta {
         Ok(from_dag_cbor(bytes)?)
     }
 
-    /// Compact deterministic binary encoding tailored to fit inside the 214 B plaintext budget
-    /// of a fixed 256-byte `BlindedGossipEnvelope`.
-    pub fn encode_compact(&self) -> Result<Vec<u8>, GossipError> {
-        let mut out = Vec::with_capacity(160);
+    /// Convert this `GossipDelta` into its canonical zero-dependency `CompactGossipDelta` wire form.
+    #[must_use]
+    pub fn to_compact_wire(&self) -> CompactGossipDelta {
         match self {
-            Self::RevocationNotice(rev) => {
-                out.push(DELTA_TAG_REVOCATION);
-                out.extend_from_slice(rev.cid.as_bytes());
-                let mut flags = 0u8;
-                if rev.body.target_cid.is_some() {
-                    flags |= 0x01;
-                }
-                if rev.body.target_did.is_some() {
-                    flags |= 0x02;
-                }
-                out.push(flags);
-                if let Some(cid) = rev.body.target_cid {
-                    out.extend_from_slice(cid.as_bytes());
-                }
-                if let Some(did) = rev.body.target_did {
-                    encode_leb128(did, &mut out);
-                }
-                encode_leb128(rev.body.issuer, &mut out);
-                encode_leb128(rev.body.timestamp, &mut out);
-                out.extend_from_slice(&rev.signature);
-            }
-            Self::FaultEvidenceNotice(fault) => {
-                out.push(DELTA_TAG_FAULT);
-                out.extend_from_slice(fault.cid.as_bytes());
-                encode_leb128(fault.body.reporter, &mut out);
-                encode_leb128(fault.body.evidence.actor, &mut out);
-                encode_leb128(fault.body.evidence.seq, &mut out);
-                encode_leb128(fault.body.evidence.root_hash1, &mut out);
-                encode_leb128(fault.body.evidence.root_hash2, &mut out);
-                encode_leb128(fault.body.timestamp, &mut out);
-                out.extend_from_slice(&fault.signature.0);
-            }
-            Self::KeyRotation(rec) => {
-                out.push(DELTA_TAG_ROTATION);
-                let has_retiring_sig = rec.sig_by_retiring != [0u8; 64];
-                let has_root_sig = rec.sig_by_root.is_some();
-                let mut flags = 0u8;
-                if has_retiring_sig {
-                    flags |= 0x01;
-                }
-                if has_root_sig {
-                    flags |= 0x02;
-                }
-                out.push(flags);
-                encode_leb128(rec.did, &mut out);
-                encode_leb128(rec.seq, &mut out);
-                out.extend_from_slice(&rec.old_pubkey);
-                out.extend_from_slice(&rec.new_pubkey);
-                encode_leb128(rec.timestamp, &mut out);
-                if has_retiring_sig {
-                    out.extend_from_slice(&rec.sig_by_retiring);
-                }
-                if let Some(root_sig) = rec.sig_by_root {
-                    out.extend_from_slice(&root_sig);
-                }
-            }
-            Self::RootFaultEvidenceNotice(rf) => {
-                out.push(DELTA_TAG_ROOT_FAULT);
-                out.extend_from_slice(rf.cid.as_bytes());
-                out.push(u8::from(rf.body.is_equivocation));
-                encode_leb128(rf.body.reporter, &mut out);
-                encode_leb128(rf.body.evidence.epoch, &mut out);
-                encode_leb128(rf.body.evidence.manifest_hash1, &mut out);
-                encode_leb128(rf.body.evidence.manifest_hash2, &mut out);
-                encode_leb128(rf.body.evidence.root_did, &mut out);
-                encode_leb128(rf.body.timestamp, &mut out);
-                out.extend_from_slice(&rf.signature.0);
-            }
-            Self::RecoveryVetoNotice(veto) => {
-                out.push(DELTA_TAG_RECOVERY_VETO);
-                out.extend_from_slice(veto.cid.as_bytes());
-                encode_leb128(veto.body.root_did, &mut out);
-                encode_leb128(veto.body.epoch, &mut out);
-                out.extend_from_slice(veto.body.target_manifest_cid.as_bytes());
-                encode_leb128(veto.body.veto_checkpoint_epoch, &mut out);
-                out.extend_from_slice(&veto.signature);
-            }
+            Self::RevocationNotice(rev) => CompactGossipDelta::Revocation {
+                cid: rev.cid.0,
+                target_cid: rev.body.target_cid.map(|c| c.0),
+                target_did: rev.body.target_did,
+                issuer: rev.body.issuer,
+                timestamp: rev.body.timestamp,
+                signature: rev.signature,
+            },
+            Self::FaultEvidenceNotice(fault) => CompactGossipDelta::Fault {
+                cid: fault.cid.0,
+                reporter: fault.body.reporter,
+                actor: fault.body.evidence.actor,
+                seq: fault.body.evidence.seq,
+                root_hash1: fault.body.evidence.root_hash1,
+                root_hash2: fault.body.evidence.root_hash2,
+                timestamp: fault.body.timestamp,
+                signature: fault.signature.0,
+            },
+            Self::KeyRotation(rec) => CompactGossipDelta::KeyRotation {
+                did: rec.did,
+                seq: rec.seq,
+                old_pubkey: rec.old_pubkey,
+                new_pubkey: rec.new_pubkey,
+                timestamp: rec.timestamp,
+                sig_by_retiring: rec.sig_by_retiring,
+                sig_by_root: rec.sig_by_root,
+            },
+            Self::RootFaultEvidenceNotice(rf) => CompactGossipDelta::RootFault {
+                cid: rf.cid.0,
+                is_equivocation: rf.body.is_equivocation,
+                reporter: rf.body.reporter,
+                epoch: rf.body.evidence.epoch,
+                manifest_hash1: rf.body.evidence.manifest_hash1,
+                manifest_hash2: rf.body.evidence.manifest_hash2,
+                root_did: rf.body.evidence.root_did,
+                timestamp: rf.body.timestamp,
+                signature: rf.signature.0,
+            },
+            Self::RecoveryVetoNotice(veto) => CompactGossipDelta::RecoveryVeto {
+                cid: veto.cid.0,
+                root_did: veto.body.root_did,
+                epoch: veto.body.epoch,
+                target_manifest_cid: veto.body.target_manifest_cid.0,
+                veto_checkpoint_epoch: veto.body.veto_checkpoint_epoch,
+                signature: veto.signature,
+            },
         }
-        if out.len() > BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES {
-            return Err(GossipError::PayloadTooLarge {
-                size: out.len(),
-                limit: BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
-            });
-        }
-        Ok(out)
     }
 
-    /// Decode a compact binary `GossipDelta` produced by [`GossipDelta::encode_compact`].
-    pub fn decode_compact(bytes: &[u8]) -> Result<Self, GossipError> {
-        let mut cursor = bytes;
-        let tag = take_u8(&mut cursor)?;
-        let delta = match tag {
-            DELTA_TAG_REVOCATION => {
-                let cid = Cid(take_fixed::<32>(&mut cursor)?);
-                let flags = take_u8(&mut cursor)?;
-                if (flags & !0x03) != 0 {
-                    return Err(GossipError::MalformedPlaintext(format!(
-                        "invalid revocation flags 0x{flags:02x}"
-                    )));
-                }
-                let target_cid = if (flags & 0x01) != 0 {
-                    Some(Cid(take_fixed::<32>(&mut cursor)?))
-                } else {
-                    None
-                };
-                let target_did = if (flags & 0x02) != 0 {
-                    Some(decode_leb128(&mut cursor)?)
-                } else {
-                    None
-                };
-                let issuer = decode_leb128(&mut cursor)?;
-                let timestamp = decode_leb128(&mut cursor)?;
-                let signature = take_fixed::<64>(&mut cursor)?;
-                Self::RevocationNotice(SignedRevocation {
-                    cid,
-                    body: RevocationBody {
-                        target_cid,
-                        target_did,
-                        issuer,
-                        timestamp,
-                    },
-                    signature,
-                })
-            }
-            DELTA_TAG_FAULT => {
-                let cid = Cid(take_fixed::<32>(&mut cursor)?);
-                let reporter = decode_leb128(&mut cursor)?;
-                let actor = decode_leb128(&mut cursor)?;
-                let seq = decode_leb128(&mut cursor)?;
-                let root_hash1 = decode_leb128(&mut cursor)?;
-                let root_hash2 = decode_leb128(&mut cursor)?;
-                let timestamp = decode_leb128(&mut cursor)?;
-                let signature = serde_bytes_64::SigBytes(take_fixed::<64>(&mut cursor)?);
-                Self::FaultEvidenceNotice(SignedFaultEvidence {
-                    cid,
-                    body: FaultEvidenceBody {
-                        reporter,
-                        evidence: FaultEvidence {
-                            actor,
-                            seq,
-                            root_hash1,
-                            root_hash2,
-                        },
-                        timestamp,
-                    },
-                    signature,
-                })
-            }
-            DELTA_TAG_ROTATION => {
-                let flags = take_u8(&mut cursor)?;
-                if (flags & !0x03) != 0 {
-                    return Err(GossipError::MalformedPlaintext(format!(
-                        "invalid rotation flags 0x{flags:02x}"
-                    )));
-                }
-                let did = decode_leb128(&mut cursor)?;
-                let seq = decode_leb128(&mut cursor)?;
-                let old_pubkey = take_fixed::<32>(&mut cursor)?;
-                let new_pubkey = take_fixed::<32>(&mut cursor)?;
-                let timestamp = decode_leb128(&mut cursor)?;
-                let sig_by_retiring = if (flags & 0x01) != 0 {
-                    take_fixed::<64>(&mut cursor)?
-                } else {
-                    [0u8; 64]
-                };
-                let sig_by_root = if (flags & 0x02) != 0 {
-                    Some(take_fixed::<64>(&mut cursor)?)
-                } else {
-                    None
-                };
-                Self::KeyRotation(KeyRotationRecord {
-                    did,
-                    seq,
-                    old_pubkey,
-                    new_pubkey,
+    /// Reconstruct a `GossipDelta` from its canonical `CompactGossipDelta` wire form.
+    #[must_use]
+    pub fn from_compact_wire(wire: CompactGossipDelta) -> Self {
+        match wire {
+            CompactGossipDelta::Revocation {
+                cid,
+                target_cid,
+                target_did,
+                issuer,
+                timestamp,
+                signature,
+            } => Self::RevocationNotice(SignedRevocation {
+                cid: Cid(cid),
+                body: RevocationBody {
+                    target_cid: target_cid.map(Cid),
+                    target_did,
+                    issuer,
                     timestamp,
-                    sig_by_retiring,
-                    sig_by_root,
-                })
-            }
-            DELTA_TAG_ROOT_FAULT => {
-                let cid = Cid(take_fixed::<32>(&mut cursor)?);
-                let is_eq_byte = take_u8(&mut cursor)?;
-                let is_equivocation = match is_eq_byte {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(GossipError::MalformedPlaintext(format!(
-                            "invalid root fault flag 0x{other:02x}"
-                        )));
-                    }
-                };
-                let reporter = decode_leb128(&mut cursor)?;
-                let epoch = decode_leb128(&mut cursor)?;
-                let manifest_hash1 = decode_leb128(&mut cursor)?;
-                let manifest_hash2 = decode_leb128(&mut cursor)?;
-                let root_did = decode_leb128(&mut cursor)?;
-                let timestamp = decode_leb128(&mut cursor)?;
-                let signature = serde_bytes_64::SigBytes(take_fixed::<64>(&mut cursor)?);
-                Self::RootFaultEvidenceNotice(SignedRootFaultEvidence {
-                    cid,
-                    body: RootFaultEvidenceBody {
-                        reporter,
-                        evidence: RootFaultEvidence {
-                            epoch,
-                            manifest_hash1,
-                            manifest_hash2,
-                            root_did,
-                        },
-                        is_equivocation,
-                        timestamp,
+                },
+                signature,
+            }),
+            CompactGossipDelta::Fault {
+                cid,
+                reporter,
+                actor,
+                seq,
+                root_hash1,
+                root_hash2,
+                timestamp,
+                signature,
+            } => Self::FaultEvidenceNotice(SignedFaultEvidence {
+                cid: Cid(cid),
+                body: FaultEvidenceBody {
+                    reporter,
+                    evidence: FaultEvidence {
+                        actor,
+                        seq,
+                        root_hash1,
+                        root_hash2,
                     },
-                    signature,
-                })
-            }
-            DELTA_TAG_RECOVERY_VETO => {
-                let cid = Cid(take_fixed::<32>(&mut cursor)?);
-                let root_did = decode_leb128(&mut cursor)?;
-                let epoch = decode_leb128(&mut cursor)?;
-                let target_manifest_cid = Cid(take_fixed::<32>(&mut cursor)?);
-                let veto_checkpoint_epoch = decode_leb128(&mut cursor)?;
-                let signature = take_fixed::<64>(&mut cursor)?;
-                Self::RecoveryVetoNotice(SignedRecoveryVeto {
-                    cid,
-                    body: RecoveryVetoBody {
-                        root_did,
+                    timestamp,
+                },
+                signature: serde_bytes_64::SigBytes(signature),
+            }),
+            CompactGossipDelta::KeyRotation {
+                did,
+                seq,
+                old_pubkey,
+                new_pubkey,
+                timestamp,
+                sig_by_retiring,
+                sig_by_root,
+            } => Self::KeyRotation(KeyRotationRecord {
+                did,
+                seq,
+                old_pubkey,
+                new_pubkey,
+                timestamp,
+                sig_by_retiring,
+                sig_by_root,
+            }),
+            CompactGossipDelta::RootFault {
+                cid,
+                is_equivocation,
+                reporter,
+                epoch,
+                manifest_hash1,
+                manifest_hash2,
+                root_did,
+                timestamp,
+                signature,
+            } => Self::RootFaultEvidenceNotice(SignedRootFaultEvidence {
+                cid: Cid(cid),
+                body: RootFaultEvidenceBody {
+                    reporter,
+                    evidence: RootFaultEvidence {
                         epoch,
-                        target_manifest_cid,
-                        veto_checkpoint_epoch,
+                        manifest_hash1,
+                        manifest_hash2,
+                        root_did,
                     },
-                    signature,
-                })
-            }
-            other => {
-                return Err(GossipError::MalformedPlaintext(format!(
-                    "unknown compact gossip delta tag 0x{other:02x}"
-                )));
-            }
-        };
-
-        if !cursor.is_empty() {
-            return Err(GossipError::MalformedPlaintext(format!(
-                "trailing {} bytes in compact gossip delta",
-                cursor.len()
-            )));
+                    is_equivocation,
+                    timestamp,
+                },
+                signature: serde_bytes_64::SigBytes(signature),
+            }),
+            CompactGossipDelta::RecoveryVeto {
+                cid,
+                root_did,
+                epoch,
+                target_manifest_cid,
+                veto_checkpoint_epoch,
+                signature,
+            } => Self::RecoveryVetoNotice(SignedRecoveryVeto {
+                cid: Cid(cid),
+                body: RecoveryVetoBody {
+                    root_did,
+                    epoch,
+                    target_manifest_cid: Cid(target_manifest_cid),
+                    veto_checkpoint_epoch,
+                },
+                signature,
+            }),
         }
-        Ok(delta)
+    }
+
+    /// Compact canonical binary encoding tailored to fit inside the 214 B plaintext budget
+    /// of a fixed 256-byte `BlindedGossipEnvelope` (delegated to `mesh_codec::gossip_codec`).
+    pub fn encode_compact(&self) -> Result<Vec<u8>, GossipError> {
+        self.to_compact_wire().encode_compact().map_err(Into::into)
+    }
+
+    /// Decode a canonical compact binary `GossipDelta` via `mesh_codec::gossip_codec`,
+    /// rejecting non-canonical LEB128, all-zero retiring signatures with flag `0x01`, and trailing bytes.
+    pub fn decode_compact(bytes: &[u8]) -> Result<Self, GossipError> {
+        let wire = CompactGossipDelta::decode_compact(bytes)?;
+        Ok(Self::from_compact_wire(wire))
     }
 }
 
@@ -758,7 +697,8 @@ impl GossipDelta {
 /// `[version: 1 B][nonce: 24 B][padded_ciphertext: 215 B][mac_tag: 16 B]`.
 ///
 /// Uses `blake3::derive_key` for domain-separated encryption and MAC subkeys,
-/// keyed BLAKE3 XOF stream encryption, and Encrypt-then-MAC with keyed BLAKE3-MAC.
+/// keyed BLAKE3 XOF stream encryption, and Encrypt-then-MAC with keyed BLAKE3-MAC
+/// binding `sealed_root_epoch` as 8-byte little-endian Associated Data (0 extra wire bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlindedGossipEnvelope {
     pub version: u8,
@@ -791,11 +731,13 @@ impl BlindedGossipEnvelope {
         mac_key: &[u8; 32],
         version: u8,
         nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+        sealed_root_epoch: u64,
         ciphertext: &[u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES],
     ) -> [u8; BLINDED_GOSSIP_TAG_BYTES] {
         let mut hasher = blake3::Hasher::new_keyed(mac_key);
         hasher.update(&[version]);
         hasher.update(nonce);
+        hasher.update(&epoch_aad_bytes(sealed_root_epoch));
         hasher.update(ciphertext);
         let digest = hasher.finalize();
         let mut tag = [0u8; BLINDED_GOSSIP_TAG_BYTES];
@@ -803,168 +745,77 @@ impl BlindedGossipEnvelope {
         tag
     }
 
-    /// Seal `delta` into a fixed-size 256-byte authenticated encrypted envelope under `mesh_gossip_key`.
+    /// Seal `delta` into a fixed-size 256-byte authenticated encrypted envelope under
+    /// `mesh_gossip_key`, cryptographically binding `sealed_root_epoch` as MAC Associated Data.
     pub fn seal(
         mesh_gossip_key: &[u8; 32],
+        sealed_root_epoch: u64,
         nonce: [u8; BLINDED_GOSSIP_NONCE_BYTES],
         delta: &GossipDelta,
     ) -> Result<Self, GossipError> {
         let plain = delta.encode_compact()?;
-        debug_assert!(plain.len() <= BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES);
-
-        let mut padded = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
-        padded[0] = plain.len() as u8;
-        padded[1..1 + plain.len()].copy_from_slice(&plain);
-
         let (enc_key, mac_key) = Self::derive_subkeys(mesh_gossip_key);
-        let stream = Self::keystream(&enc_key, BLINDED_GOSSIP_VERSION, &nonce);
-
-        let mut ciphertext = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
-        for i in 0..BLINDED_GOSSIP_CIPHERTEXT_BYTES {
-            ciphertext[i] = padded[i] ^ stream[i];
-        }
-
-        let tag = Self::compute_mac(&mac_key, BLINDED_GOSSIP_VERSION, &nonce, &ciphertext);
-        Ok(Self {
-            version: BLINDED_GOSSIP_VERSION,
+        let frame = seal_with_primitives(
             nonce,
-            ciphertext,
-            tag,
+            sealed_root_epoch,
+            &plain,
+            |version, nonce| Self::keystream(&enc_key, version, nonce),
+            |version, nonce, aad, ciphertext| {
+                debug_assert_eq!(aad, &epoch_aad_bytes(sealed_root_epoch));
+                Self::compute_mac(&mac_key, version, nonce, sealed_root_epoch, ciphertext)
+            },
+        )?;
+        Ok(Self {
+            version: frame.version,
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            tag: frame.tag,
         })
     }
 
-    /// Serialize to exact 256-byte on-wire representation.
+    /// Serialize to exact 256-byte on-wire representation via `mesh_codec::envelope`.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; BLINDED_GOSSIP_WIRE_BYTES] {
-        let mut out = [0u8; BLINDED_GOSSIP_WIRE_BYTES];
-        out[0] = self.version;
-        out[1..1 + BLINDED_GOSSIP_NONCE_BYTES].copy_from_slice(&self.nonce);
-        let ct_start = 1 + BLINDED_GOSSIP_NONCE_BYTES;
-        let tag_start = ct_start + BLINDED_GOSSIP_CIPHERTEXT_BYTES;
-        out[ct_start..tag_start].copy_from_slice(&self.ciphertext);
-        out[tag_start..].copy_from_slice(&self.tag);
-        out
+        BlindedEnvelopeFrame {
+            version: self.version,
+            nonce: self.nonce,
+            ciphertext: self.ciphertext,
+            tag: self.tag,
+        }
+        .to_bytes()
     }
 
     /// Parse a raw 256-byte wire buffer into structural fields without authenticating.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, GossipError> {
-        if raw.len() != BLINDED_GOSSIP_WIRE_BYTES {
-            return Err(GossipError::InvalidEnvelopeLength { len: raw.len() });
-        }
-        let version = raw[0];
-        if version != BLINDED_GOSSIP_VERSION {
-            return Err(GossipError::UnsupportedEnvelopeVersion(version));
-        }
-        let mut nonce = [0u8; BLINDED_GOSSIP_NONCE_BYTES];
-        let mut ciphertext = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
-        let mut tag = [0u8; BLINDED_GOSSIP_TAG_BYTES];
-        let ct_start = 1 + BLINDED_GOSSIP_NONCE_BYTES;
-        let tag_start = ct_start + BLINDED_GOSSIP_CIPHERTEXT_BYTES;
-        nonce.copy_from_slice(&raw[1..ct_start]);
-        ciphertext.copy_from_slice(&raw[ct_start..tag_start]);
-        tag.copy_from_slice(&raw[tag_start..]);
+        let frame = BlindedEnvelopeFrame::from_bytes(raw)?;
         Ok(Self {
-            version,
-            nonce,
-            ciphertext,
-            tag,
+            version: frame.version,
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            tag: frame.tag,
         })
     }
 
-    /// Verify the 16-byte keyed BLAKE3-MAC in constant time, decrypt the 215-byte padded block,
-    /// validate zero padding, and decode the inner `GossipDelta`.
-    pub fn open(mesh_gossip_key: &[u8; 32], raw: &[u8]) -> Result<GossipDelta, GossipError> {
-        let env = Self::from_bytes(raw)?;
+    /// Verify the 16-byte keyed BLAKE3-MAC (binding `expected_root_epoch` as AAD) in constant
+    /// time, decrypt the 215-byte padded block, validate canonical zero padding, and decode
+    /// the inner `GossipDelta`.
+    pub fn open(
+        mesh_gossip_key: &[u8; 32],
+        expected_root_epoch: u64,
+        raw: &[u8],
+    ) -> Result<GossipDelta, GossipError> {
         let (enc_key, mac_key) = Self::derive_subkeys(mesh_gossip_key);
-        let expected_tag = Self::compute_mac(&mac_key, env.version, &env.nonce, &env.ciphertext);
-        if !ct_eq_16(&expected_tag, &env.tag) {
-            return Err(GossipError::AuthenticationFailed);
-        }
-
-        let stream = Self::keystream(&enc_key, env.version, &env.nonce);
-        let mut padded = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
-        for i in 0..BLINDED_GOSSIP_CIPHERTEXT_BYTES {
-            padded[i] = env.ciphertext[i] ^ stream[i];
-        }
-
-        let plain_len = usize::from(padded[0]);
-        if plain_len == 0 || plain_len > BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES {
-            return Err(GossipError::MalformedPlaintext(format!(
-                "invalid padded plaintext length {plain_len}"
-            )));
-        }
-        if padded[1 + plain_len..].iter().any(|&b| b != 0) {
-            return Err(GossipError::MalformedPlaintext(
-                "non-zero padding bytes detected".to_owned(),
-            ));
-        }
-
-        GossipDelta::decode_compact(&padded[1..1 + plain_len])
+        let plain = open_with_primitives(
+            raw,
+            expected_root_epoch,
+            |version, nonce| Self::keystream(&enc_key, version, nonce),
+            |version, nonce, aad, ciphertext| {
+                debug_assert_eq!(aad, &epoch_aad_bytes(expected_root_epoch));
+                Self::compute_mac(&mac_key, version, nonce, expected_root_epoch, ciphertext)
+            },
+        )?;
+        GossipDelta::decode_compact(&plain)
     }
-}
-
-fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
-
-fn encode_leb128(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-fn decode_leb128(cursor: &mut &[u8]) -> Result<u64, GossipError> {
-    let mut result: u64 = 0;
-    let mut shift: u32 = 0;
-    for i in 0..10 {
-        let byte = take_u8(cursor)?;
-        if i == 9 && (byte & 0xFE) != 0 {
-            return Err(GossipError::MalformedPlaintext(
-                "LEB128 u64 overflow".to_owned(),
-            ));
-        }
-        result |= u64::from(byte & 0x7F) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(result);
-        }
-        shift += 7;
-    }
-    Err(GossipError::MalformedPlaintext(
-        "unterminated LEB128 integer".to_owned(),
-    ))
-}
-
-fn take_u8(cursor: &mut &[u8]) -> Result<u8, GossipError> {
-    let (&first, rest) = cursor
-        .split_first()
-        .ok_or_else(|| GossipError::MalformedPlaintext("unexpected EOF".to_owned()))?;
-    *cursor = rest;
-    Ok(first)
-}
-
-fn take_fixed<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], GossipError> {
-    if cursor.len() < N {
-        return Err(GossipError::MalformedPlaintext(format!(
-            "expected {N} bytes, got {}",
-            cursor.len()
-        )));
-    }
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(&cursor[..N]);
-    *cursor = &cursor[N..];
-    Ok(arr)
 }
 
 /// Convergence and verification telemetry tracked by the gossip ingestion worker.
@@ -1013,6 +864,7 @@ impl GossipHandle {
         rotation_ledger: Arc<RwLock<KeyRotationLedger>>,
         root_ledger: Arc<RwLock<RootTrustLedger>>,
         cache: Arc<RwLock<CidCache>>,
+        revoked_full_cids: Arc<RwLock<BTreeSet<Cid>>>,
     ) -> Result<Self, GossipError> {
         let topic = gossip
             .subscribe(topic_id, bootstrap)
@@ -1110,6 +962,16 @@ impl GossipHandle {
                                 };
                                 match rev.verify_with_registry(&reg_snapshot) {
                                     Ok(()) => {
+                                        // Record full 256-bit target_cid BEFORE updating NodeState
+                                        // so any observer seeing the revocation already has full
+                                        // 256-bit collision resistance active.
+                                        if let Some(full_cid) = rev.body.target_cid {
+                                            if let Ok(mut full_set) = revoked_full_cids.write() {
+                                                full_set.insert(full_cid);
+                                            } else {
+                                                return;
+                                            }
+                                        }
                                         let cids: Vec<u64> = rev
                                             .body
                                             .target_cid
@@ -1285,22 +1147,28 @@ impl GossipHandle {
         self.key_ring.read().expect("key_ring lock").clone()
     }
 
-    /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope` using this node's active `mesh_gossip_key`.
+    /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope` using this node's active
+    /// `(active_epoch, active_key)` read atomically under the key-ring lock.
     pub fn seal_delta(&self, delta: &GossipDelta) -> Result<BlindedGossipEnvelope, GossipError> {
-        let active_key = *self.key_ring.read().expect("key_ring lock").active_key();
+        let (active_epoch, active_key) = {
+            let kr = self.key_ring.read().expect("key_ring lock");
+            (kr.active_epoch(), *kr.active_key())
+        };
         let nonce = self.next_nonce();
-        BlindedGossipEnvelope::seal(&active_key, nonce, delta)
+        BlindedGossipEnvelope::seal(&active_key, active_epoch, nonce, delta)
     }
 
     /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope` using an explicit 32-byte key
-    /// (e.g., to test pre-rotation overlap delivery or wrong-key rejection).
+    /// and explicit `sealed_root_epoch` AAD (e.g., to test pre-rotation overlap delivery or
+    /// cross-epoch / wrong-key rejection).
     pub fn seal_delta_with_key(
         &self,
         key: &[u8; 32],
+        sealed_root_epoch: u64,
         delta: &GossipDelta,
     ) -> Result<BlindedGossipEnvelope, GossipError> {
         let nonce = self.next_nonce();
-        BlindedGossipEnvelope::seal(key, nonce, delta)
+        BlindedGossipEnvelope::seal(key, sealed_root_epoch, nonce, delta)
     }
 
     /// Return the underlying `iroh_gossip::Gossip` protocol handle.
@@ -1420,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn blinded_envelope_is_exact_256b_for_all_deltas_and_hides_cleartext() {
+    fn blinded_envelope_is_exact_256b_for_all_deltas_hides_cleartext_and_enforces_epoch_aad() {
         let key = blake3::derive_key("test/gossip-key", b"mesh-1");
         let wrong_key = blake3::derive_key("test/gossip-key", b"mesh-2");
 
@@ -1494,7 +1362,9 @@ mod tests {
         for (idx, delta) in deltas.iter().enumerate() {
             let mut nonce = [0u8; BLINDED_GOSSIP_NONCE_BYTES];
             nonce[0] = (idx as u8) + 1;
-            let env = BlindedGossipEnvelope::seal(&key, nonce, delta).expect("seal delta");
+            let sealed_epoch = 4u64;
+            let env =
+                BlindedGossipEnvelope::seal(&key, sealed_epoch, nonce, delta).expect("seal delta");
             let wire = env.to_bytes();
             assert_eq!(wire.len(), BLINDED_GOSSIP_WIRE_BYTES);
             assert_eq!(wire.len(), 256);
@@ -1515,13 +1385,24 @@ mod tests {
                 "wire envelope must not contain cleartext rotated pubkey"
             );
 
-            // Roundtrip under valid key succeeds.
-            let opened = BlindedGossipEnvelope::open(&key, &wire).expect("open valid");
+            // Roundtrip under valid key + matching epoch AAD succeeds.
+            let opened =
+                BlindedGossipEnvelope::open(&key, sealed_epoch, &wire).expect("open valid");
             assert_eq!(&opened, delta);
+
+            // Cross-epoch AAD mismatch rejected for ALL 5 delta variants (including untagged variants!).
+            assert!(matches!(
+                BlindedGossipEnvelope::open(&key, sealed_epoch + 1, &wire),
+                Err(GossipError::AuthenticationFailed)
+            ));
+            assert!(matches!(
+                BlindedGossipEnvelope::open(&key, sealed_epoch - 1, &wire),
+                Err(GossipError::AuthenticationFailed)
+            ));
 
             // Wrong key rejected.
             assert!(matches!(
-                BlindedGossipEnvelope::open(&wrong_key, &wire),
+                BlindedGossipEnvelope::open(&wrong_key, sealed_epoch, &wire),
                 Err(GossipError::AuthenticationFailed)
             ));
 
@@ -1529,13 +1410,13 @@ mod tests {
             let mut tampered = wire;
             tampered[100] ^= 0x01;
             assert!(matches!(
-                BlindedGossipEnvelope::open(&key, &tampered),
+                BlindedGossipEnvelope::open(&key, sealed_epoch, &tampered),
                 Err(GossipError::AuthenticationFailed)
             ));
             let mut tampered_tag = wire;
             tampered_tag[255] ^= 0x80;
             assert!(matches!(
-                BlindedGossipEnvelope::open(&key, &tampered_tag),
+                BlindedGossipEnvelope::open(&key, sealed_epoch, &tampered_tag),
                 Err(GossipError::AuthenticationFailed)
             ));
         }
@@ -1560,6 +1441,7 @@ mod tests {
         .expect("sign rev");
         let env_e0 = BlindedGossipEnvelope::seal(
             &key_e0,
+            0,
             [1u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::RevocationNotice(rev),
         )
@@ -1580,6 +1462,7 @@ mod tests {
         .expect("sign post-rot fault");
         let env_e0_claiming_e1 = BlindedGossipEnvelope::seal(
             &key_e0,
+            0,
             [2u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::RootFaultEvidenceNotice(post_rot_fault),
         )
@@ -1619,6 +1502,68 @@ mod tests {
         assert!(matches!(
             ring.open_envelope(&env_e0, 11),
             Err(GossipError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn same_key_epoch_rotation_retains_overlap_and_enforces_epoch_aad() {
+        let shared_key = blake3::derive_key("test/gossip-key", b"same-key-epoch-rotation");
+        let kp_root = DaemonKeypair::from_seed(1, test_seed(1, 9));
+
+        let rev = SignedRevocation::sign(
+            &kp_root,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(88),
+                issuer: 1,
+                timestamp: 200,
+            },
+        )
+        .expect("sign rev");
+        let env_e0 = BlindedGossipEnvelope::seal(
+            &shared_key,
+            0,
+            [9u8; BLINDED_GOSSIP_NONCE_BYTES],
+            &GossipDelta::RevocationNotice(rev),
+        )
+        .expect("seal e0")
+        .to_bytes();
+
+        let mut ring = GossipKeyRing::with_overlap_window(0, shared_key, 2);
+        // Rotate epoch 0 -> 1 keeping the same symmetric key.
+        ring.rotate(1, shared_key, 20);
+        assert_eq!(ring.active_epoch(), 1);
+        assert_eq!(ring.overlap_keys().len(), 1);
+        assert_eq!(ring.overlap_keys()[0].root_epoch, 0);
+
+        // During overlap window (cp 20..=22), epoch-0 envelope opens via overlap entry (NOT active epoch 1).
+        let (opened, matched_ep, used_overlap) =
+            ring.open_envelope(&env_e0, 22).expect("same-key overlap");
+        assert_eq!(matched_ep, 0);
+        assert!(used_overlap);
+        assert_eq!(opened, GossipDelta::RevocationNotice(rev));
+
+        // Once overlap expires (cp 23 > 22), even with identical symmetric key bytes,
+        // epoch-0 envelope MUST fail MAC under active epoch 1 AAD!
+        assert!(matches!(
+            ring.open_envelope(&env_e0, 23),
+            Err(GossipError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn compact_gossip_codec_rejects_non_canonical_leb128() {
+        // Construct a RevocationNotice payload with non-canonical issuer = [0x81, 0x00].
+        let mut raw = Vec::new();
+        raw.push(mesh_codec::gossip_codec::DELTA_TAG_REVOCATION);
+        raw.extend_from_slice(&[0x11; 32]); // cid
+        raw.push(0x00); // flags: neither target_cid nor target_did
+        raw.extend_from_slice(&[0x81, 0x00]); // non-canonical LEB128 for 1
+        raw.push(0x05); // timestamp = 5
+        raw.extend_from_slice(&[0x22; 64]); // signature
+        assert!(matches!(
+            GossipDelta::decode_compact(&raw),
+            Err(GossipError::MalformedPlaintext(_))
         ));
     }
 }

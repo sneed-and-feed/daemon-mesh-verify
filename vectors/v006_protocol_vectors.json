@@ -1,0 +1,289 @@
+{
+  "schemaVersion": "1.0.0",
+  "leanToolchain": "leanprover/lean4:v4.36.0",
+  "vectorCount": 28,
+  "envelopeVectors": [
+    {
+      "id": "env-01-min-1b-epoch0",
+      "description": "1-byte plaintext sealed and opened at epoch 0",
+      "plaintext": [42],
+      "sealEpoch": 0,
+      "openEpoch": 0,
+      "corruptPadIndex": null,
+      "expectedWireLen": 256,
+      "expectedOpenOk": true,
+      "expectedPlaintext": [42]
+    },
+    {
+      "id": "env-02-revocation-compact-epoch0",
+      "description": "Compact revocation-sized plaintext at epoch 0",
+      "plaintext": [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110],
+      "sealEpoch": 0,
+      "openEpoch": 0,
+      "corruptPadIndex": null,
+      "expectedWireLen": 256,
+      "expectedOpenOk": true,
+      "expectedPlaintext": [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]
+    },
+    {
+      "id": "env-03-max-214b-epoch3",
+      "description": "Maximum 214-byte plaintext sealed and opened at epoch 3",
+      "plaintext": [5, 12, 19, 26, 33, 40, 47, 54, 61, 68, 75, 82, 89, 96, 103, 110, 117, 124, 131, 138, 145, 152, 159, 166, 173, 180, 187, 194, 201, 208, 215, 222, 229, 236, 243, 250, 1, 8, 15, 22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 92, 99, 106, 113, 120, 127, 134, 141, 148, 155, 162, 169, 176, 183, 190, 197, 204, 211, 218, 225, 232, 239, 246, 253, 4, 11, 18, 25, 32, 39, 46, 53, 60, 67, 74, 81, 88, 95, 102, 109, 116, 123, 130, 137, 144, 151, 158, 165, 172, 179, 186, 193, 200, 207, 214, 221, 228, 235, 242, 249, 0, 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119, 126, 133, 140, 147, 154, 161, 168, 175, 182, 189, 196, 203, 210, 217, 224, 231, 238, 245, 252, 3, 10, 17, 24, 31, 38, 45, 52, 59, 66, 73, 80, 87, 94, 101, 108, 115, 122, 129, 136, 143, 150, 157, 164, 171, 178, 185, 192, 199, 206, 213, 220, 227, 234, 241, 248, 255, 6, 13, 20, 27, 34, 41, 48, 55, 62, 69, 76, 83, 90, 97, 104, 111, 118, 125, 132, 139, 146, 153, 160, 167, 174, 181, 188, 195, 202, 209, 216],
+      "sealEpoch": 3,
+      "openEpoch": 3,
+      "corruptPadIndex": null,
+      "expectedWireLen": 256,
+      "expectedOpenOk": true,
+      "expectedPlaintext": [5, 12, 19, 26, 33, 40, 47, 54, 61, 68, 75, 82, 89, 96, 103, 110, 117, 124, 131, 138, 145, 152, 159, 166, 173, 180, 187, 194, 201, 208, 215, 222, 229, 236, 243, 250, 1, 8, 15, 22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 92, 99, 106, 113, 120, 127, 134, 141, 148, 155, 162, 169, 176, 183, 190, 197, 204, 211, 218, 225, 232, 239, 246, 253, 4, 11, 18, 25, 32, 39, 46, 53, 60, 67, 74, 81, 88, 95, 102, 109, 116, 123, 130, 137, 144, 151, 158, 165, 172, 179, 186, 193, 200, 207, 214, 221, 228, 235, 242, 249, 0, 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119, 126, 133, 140, 147, 154, 161, 168, 175, 182, 189, 196, 203, 210, 217, 224, 231, 238, 245, 252, 3, 10, 17, 24, 31, 38, 45, 52, 59, 66, 73, 80, 87, 94, 101, 108, 115, 122, 129, 136, 143, 150, 157, 164, 171, 178, 185, 192, 199, 206, 213, 220, 227, 234, 241, 248, 255, 6, 13, 20, 27, 34, 41, 48, 55, 62, 69, 76, 83, 90, 97, 104, 111, 118, 125, 132, 139, 146, 153, 160, 167, 174, 181, 188, 195, 202, 209, 216]
+    },
+    {
+      "id": "env-04-epoch-aad-mismatch-0-vs-1",
+      "description": "Epoch-AAD mismatch: sealed at epoch 0, opened at epoch 1 must fail",
+      "plaintext": [1, 2, 3, 4, 5, 6, 7, 8],
+      "sealEpoch": 0,
+      "openEpoch": 1,
+      "corruptPadIndex": null,
+      "expectedWireLen": 256,
+      "expectedOpenOk": false,
+      "expectedPlaintext": null
+    },
+    {
+      "id": "env-05-epoch-aad-mismatch-2-vs-1",
+      "description": "Epoch-AAD mismatch: sealed at epoch 2, opened at epoch 1 must fail",
+      "plaintext": [5, 99, 100, 101, 102, 103],
+      "sealEpoch": 2,
+      "openEpoch": 1,
+      "corruptPadIndex": null,
+      "expectedWireLen": 256,
+      "expectedOpenOk": false,
+      "expectedPlaintext": null
+    },
+    {
+      "id": "env-06-corrupt-pad-first-byte",
+      "description": "Corrupted first zero-padding byte after plaintext must fail unpad",
+      "plaintext": [11, 22, 33, 44],
+      "sealEpoch": 1,
+      "openEpoch": 1,
+      "corruptPadIndex": 5,
+      "expectedWireLen": 256,
+      "expectedOpenOk": false,
+      "expectedPlaintext": null
+    },
+    {
+      "id": "env-07-corrupt-pad-last-byte",
+      "description": "Corrupted final zero-padding byte (index 214) must fail unpad",
+      "plaintext": [7, 8, 9],
+      "sealEpoch": 4,
+      "openEpoch": 4,
+      "corruptPadIndex": 214,
+      "expectedWireLen": 256,
+      "expectedOpenOk": false,
+      "expectedPlaintext": null
+    },
+    {
+      "id": "env-08-equal-length-class-short-vs-long",
+      "description": "Long 180-byte plaintext projects to identical 256 B wire class",
+      "plaintext": [1, 14, 27, 40, 53, 66, 79, 92, 105, 118, 131, 144, 157, 170, 183, 196, 209, 222, 235, 248, 5, 18, 31, 44, 57, 70, 83, 96, 109, 122, 135, 148, 161, 174, 187, 200, 213, 226, 239, 252, 9, 22, 35, 48, 61, 74, 87, 100, 113, 126, 139, 152, 165, 178, 191, 204, 217, 230, 243, 0, 13, 26, 39, 52, 65, 78, 91, 104, 117, 130, 143, 156, 169, 182, 195, 208, 221, 234, 247, 4, 17, 30, 43, 56, 69, 82, 95, 108, 121, 134, 147, 160, 173, 186, 199, 212, 225, 238, 251, 8, 21, 34, 47, 60, 73, 86, 99, 112, 125, 138, 151, 164, 177, 190, 203, 216, 229, 242, 255, 12, 25, 38, 51, 64, 77, 90, 103, 116, 129, 142, 155, 168, 181, 194, 207, 220, 233, 246, 3, 16, 29, 42, 55, 68, 81, 94, 107, 120, 133, 146, 159, 172, 185, 198, 211, 224, 237, 250, 7, 20, 33, 46, 59, 72, 85, 98, 111, 124, 137, 150, 163, 176, 189, 202, 215, 228, 241, 254, 11, 24],
+      "sealEpoch": 5,
+      "openEpoch": 5,
+      "corruptPadIndex": null,
+      "expectedWireLen": 256,
+      "expectedOpenOk": true,
+      "expectedPlaintext": [1, 14, 27, 40, 53, 66, 79, 92, 105, 118, 131, 144, 157, 170, 183, 196, 209, 222, 235, 248, 5, 18, 31, 44, 57, 70, 83, 96, 109, 122, 135, 148, 161, 174, 187, 200, 213, 226, 239, 252, 9, 22, 35, 48, 61, 74, 87, 100, 113, 126, 139, 152, 165, 178, 191, 204, 217, 230, 243, 0, 13, 26, 39, 52, 65, 78, 91, 104, 117, 130, 143, 156, 169, 182, 195, 208, 221, 234, 247, 4, 17, 30, 43, 56, 69, 82, 95, 108, 121, 134, 147, 160, 173, 186, 199, 212, 225, 238, 251, 8, 21, 34, 47, 60, 73, 86, 99, 112, 125, 138, 151, 164, 177, 190, 203, 216, 229, 242, 255, 12, 25, 38, 51, 64, 77, 90, 103, 116, 129, 142, 155, 168, 181, 194, 207, 220, 233, 246, 3, 16, 29, 42, 55, 68, 81, 94, 107, 120, 133, 146, 159, 172, 185, 198, 211, 224, 237, 250, 7, 20, 33, 46, 59, 72, 85, 98, 111, 124, 137, 150, 163, 176, 189, 202, 215, 228, 241, 254, 11, 24]
+    }
+  ],
+  "authSessionVectors": [
+    {
+      "id": "auth-01-warm-cache-hit-permit",
+      "description": "Warm bundle with all CIDs cached permits immediately without cache mutation",
+      "initialCacheCids": [101, 202],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202], "admitPermits": true }],
+      "expectedFinalState": "TerminatedPermit",
+      "expectedCacheCids": [101, 202],
+      "expectedCacheMutated": false,
+      "expectedPermit": true
+    },
+    {
+      "id": "auth-02-warm-cache-hit-deny",
+      "description": "Warm bundle with all CIDs cached denies cleanly without cache mutation",
+      "initialCacheCids": [101, 202],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202], "admitPermits": false }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101, 202],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    },
+    {
+      "id": "auth-03-warm-hydrate-permit-bisim",
+      "description": "Warm bundle cache miss followed by valid hydration permits and commits missing CIDs",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202, 303], "admitPermits": true }, { "kind": "RecvHydrate", "providedBlobs": [{ "claimedCid": 202, "actualDigest": 202 }, { "claimedCid": 303, "actualDigest": 303 }] }],
+      "expectedFinalState": "TerminatedPermit",
+      "expectedCacheCids": [101, 202, 303],
+      "expectedCacheMutated": true,
+      "expectedPermit": true
+    },
+    {
+      "id": "auth-04-cold-permit-bisim",
+      "description": "Cold bundle permits and commits exact same cache CIDs as hydrated warm flow",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvCold", "requiredCids": [101, 202, 303], "admitPermits": true }],
+      "expectedFinalState": "TerminatedPermit",
+      "expectedCacheCids": [101, 202, 303],
+      "expectedCacheMutated": true,
+      "expectedPermit": true
+    },
+    {
+      "id": "auth-05-warm-hydrate-digest-mismatch",
+      "description": "Digest mismatch on hydration blob denies with zero cache mutation",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202], "admitPermits": true }, { "kind": "RecvHydrate", "providedBlobs": [{ "claimedCid": 202, "actualDigest": 999 }] }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    },
+    {
+      "id": "auth-06-warm-hydrate-count-mismatch",
+      "description": "Wrong blob count on hydration denies with zero cache mutation",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202, 303], "admitPermits": true }, { "kind": "RecvHydrate", "providedBlobs": [{ "claimedCid": 202, "actualDigest": 202 }] }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    },
+    {
+      "id": "auth-07-warm-hydrate-admit-deny",
+      "description": "Valid hydration blobs with admit=Deny must not mutate cache",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202], "admitPermits": false }, { "kind": "RecvHydrate", "providedBlobs": [{ "claimedCid": 202, "actualDigest": 202 }] }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    },
+    {
+      "id": "auth-08-cold-deny-no-cache-write",
+      "description": "Cold bundle denied leaves cache strictly invariant",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvCold", "requiredCids": [101, 202], "admitPermits": false }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    },
+    {
+      "id": "auth-09-unexpected-event-while-awaiting",
+      "description": "Unexpected frame while awaiting hydration terminates deny with zero cache write",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvWarm", "requiredCids": [101, 202], "admitPermits": true }, { "kind": "RecvUnexpected" }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    },
+    {
+      "id": "auth-10-terminated-absorbing",
+      "description": "Post-terminal hydration or cold events are strictly absorbed",
+      "initialCacheCids": [101],
+      "events": [{ "kind": "RecvCold", "requiredCids": [101, 202], "admitPermits": false }, { "kind": "RecvCold", "requiredCids": [101, 202], "admitPermits": true }, { "kind": "RecvHydrate", "providedBlobs": [{ "claimedCid": 202, "actualDigest": 202 }] }],
+      "expectedFinalState": "TerminatedDeny",
+      "expectedCacheCids": [101],
+      "expectedCacheMutated": false,
+      "expectedPermit": false
+    }
+  ],
+  "witnessSessionVectors": [
+    {
+      "id": "wit-01-valid-receipt-within-bound",
+      "description": "Valid challenge, echo issue, and in-bound nonce echo emits exactly one receipt",
+      "maxBoundRttNs": 500000000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 1, "echoNonce": 9001, "t0": 1000 }, { "kind": "RecvEchoResponse", "respNonce": 9001, "t1": 1500000 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 1,
+      "expectedOutcome": "Receipt"
+    },
+    {
+      "id": "wit-02-boundary-exact-max-rtt",
+      "description": "Echo response at exact t1 - t0 == maxBoundRttNs succeeds with receipt",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 2, "echoNonce": 7777, "t0": 100000 }, { "kind": "RecvEchoResponse", "respNonce": 7777, "t1": 600000 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 1,
+      "expectedOutcome": "Receipt"
+    },
+    {
+      "id": "wit-03-excess-rtt-timeout",
+      "description": "Echo response exceeding maxBoundRttNs by 1 ns fails with BoundTimeout",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 3, "echoNonce": 7777, "t0": 100000 }, { "kind": "RecvEchoResponse", "respNonce": 7777, "t1": 600001 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "BoundTimeout"
+    },
+    {
+      "id": "wit-04-non-monotonic-clock-timeout",
+      "description": "Non-monotonic timestamp t1 < t0 fails with BoundTimeout",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 4, "echoNonce": 7777, "t0": 100000 }, { "kind": "RecvEchoResponse", "respNonce": 7777, "t1": 99999 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "BoundTimeout"
+    },
+    {
+      "id": "wit-05-wrong-echo-nonce",
+      "description": "Mismatched echo nonce terminates with MalformedProtocol and 0 receipts",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 5, "echoNonce": 7777, "t0": 100000 }, { "kind": "RecvEchoResponse", "respNonce": 8888, "t1": 100050 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "MalformedProtocol"
+    },
+    {
+      "id": "wit-06-channel-binding-mismatch",
+      "description": "Failed channel binding terminates immediately with RejectedChannelBinding",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": false, "subjectValid": true }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "RejectedChannelBinding"
+    },
+    {
+      "id": "wit-07-subject-policy-rejected",
+      "description": "Revoked or equivocating subject terminates with RejectedPolicy",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": false }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "RejectedPolicy"
+    },
+    {
+      "id": "wit-08-duplicate-response-absorbed",
+      "description": "Replay echo response after Receipt is strictly absorbed (receiptCount stays 1)",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 6, "echoNonce": 4242, "t0": 1000 }, { "kind": "RecvEchoResponse", "respNonce": 4242, "t1": 2000 }, { "kind": "RecvEchoResponse", "respNonce": 4242, "t1": 2500 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 1,
+      "expectedOutcome": "Receipt"
+    },
+    {
+      "id": "wit-09-out-of-order-issue-from-idle",
+      "description": "Issuing echo before challenge verification terminates with MalformedProtocol",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "IssueEcho", "echoCounter": 7, "echoNonce": 1234, "t0": 1000 }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "MalformedProtocol"
+    },
+    {
+      "id": "wit-10-unexpected-while-echo-issued",
+      "description": "Unexpected frame while awaiting echo response terminates with MalformedProtocol",
+      "maxBoundRttNs": 500000,
+      "events": [{ "kind": "RecvChallenge", "channelBindingOk": true, "subjectValid": true }, { "kind": "IssueEcho", "echoCounter": 8, "echoNonce": 5555, "t0": 1000 }, { "kind": "RecvUnexpected" }],
+      "expectedFinalState": "Terminated",
+      "expectedReceiptCount": 0,
+      "expectedOutcome": "MalformedProtocol"
+    }
+  ]
+}

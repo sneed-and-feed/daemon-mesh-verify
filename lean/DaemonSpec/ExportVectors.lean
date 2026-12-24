@@ -9,7 +9,7 @@ import DaemonSpec.PolicyKernel
 
 Generates >= 620 deterministic golden vectors (~365 structured boundary cases +
 270 seeded SplitMix64 PRNG fuzz cases with seed `20261214`) conforming strictly
-to `vectors/vector_schema.json` (`schemaVersion: "3.0.0"`).
+to `vectors/vector_schema.json` (`schemaVersion: "4.0.0"`).
 -/
 
 namespace DaemonSpec.Export
@@ -1136,31 +1136,53 @@ def jOptStr : Option String → String
   | none => "null"
   | some s => jStr s
 
+private def hexNibble (n : Nat) : Char :=
+  match n % 16 with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3'
+  | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b'
+  | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
+
+/-- Format a 256-bit `Hash` (`h % 2^256`) as exactly 64 lowercase big-endian hex characters. -/
+def hashToHex64 (h : Hash) : String :=
+  let rec go (rem : Nat) (v : Nat) (acc : List Char) : String :=
+    match rem with
+    | 0 => String.ofList acc
+    | k + 1 => go k (v / 16) (hexNibble (v % 16) :: acc)
+  go 64 h []
+
+def jHash (h : Hash) : String :=
+  jStr (hashToHex64 h)
+
+def jOptHash : Option Hash → String
+  | none => "null"
+  | some h => jHash h
+
 def jScopeEntry (e : ScopeEntry) : String :=
   "{\"action\":" ++ jNat e.action ++ ",\"resourceMask\":" ++ jNat e.resourceMask ++ "}"
 
 def jSig (s : Sig) : String :=
   "{\"signer\":" ++ jNat s.signer ++
-  ",\"payloadHash\":" ++ jNat s.payloadHash ++
+  ",\"payloadHash\":" ++ jHash s.payloadHash ++
   ",\"tag\":" ++ jNat s.tag ++ "}"
 
 def jOracleEntry (p : Did × Hash) : String :=
-  "{\"signer\":" ++ jNat p.1 ++ ",\"payloadHash\":" ++ jNat p.2 ++ "}"
+  "{\"signer\":" ++ jNat p.1 ++ ",\"payloadHash\":" ++ jHash p.2 ++ "}"
 
 def jDelegation (d : Delegation) : String :=
-  "{\"cid\":" ++ jNat d.cid ++
+  "{\"cid\":" ++ jHash d.cid ++
   ",\"issuer\":" ++ jNat d.issuer ++
   ",\"audience\":" ++ jNat d.audience ++
   ",\"scope\":" ++ jArr (d.scope.map jScopeEntry) ++
   ",\"notBefore\":" ++ jNat d.notBefore ++
   ",\"expiry\":" ++ jNat d.expiry ++
-  ",\"parentCid\":" ++ jOptNat d.parentCid ++
+  ",\"parentCid\":" ++ jOptHash d.parentCid ++
   ",\"sig\":" ++ jSig d.sig ++ "}"
 
 def jWitness (w : WitnessReceipt) : String :=
   "{\"witness\":" ++ jNat w.witness ++
   ",\"subject\":" ++ jNat w.subject ++
-  ",\"epochHash\":" ++ jNat w.epochHash ++
+  ",\"epochHash\":" ++ jHash w.epochHash ++
   ",\"distanceCm\":" ++ jNat w.distanceCm ++
   ",\"timestamp\":" ++ jNat w.timestamp ++
   ",\"sig\":" ++ jSig w.sig ++ "}"
@@ -1168,16 +1190,16 @@ def jWitness (w : WitnessReceipt) : String :=
 def jEpoch (e : EpochHeader) : String :=
   "{\"author\":" ++ jNat e.author ++
   ",\"seq\":" ++ jNat e.seq ++
-  ",\"parents\":" ++ jArr (e.parents.map jNat) ++
+  ",\"parents\":" ++ jArr (e.parents.map jHash) ++
   ",\"witnessCountersigs\":" ++ jArr (e.witnessCountersigs.map jWitness) ++
   ",\"timestamp\":" ++ jNat e.timestamp ++
-  ",\"rootHash\":" ++ jNat e.rootHash ++
+  ",\"rootHash\":" ++ jHash e.rootHash ++
   ",\"sig\":" ++ jSig e.sig ++ "}"
 
 def jUserPresence (a : UserPresenceAttestation) : String :=
   "{\"authenticator\":" ++ jNat a.authenticator ++
   ",\"subject\":" ++ jNat a.subject ++
-  ",\"challengeHash\":" ++ jNat a.challengeHash ++
+  ",\"challengeHash\":" ++ jHash a.challengeHash ++
   ",\"attestedAt\":" ++ jNat a.attestedAt ++
   ",\"userVerified\":" ++ jBool a.userVerified ++
   ",\"sig\":" ++ jSig a.sig ++ "}"
@@ -1192,9 +1214,9 @@ def jGuardianEntry (g : GuardianEntry) : String :=
 def jRootManifest (m : RootManifest) : String :=
   "{\"epoch\":" ++ jNat m.epoch ++
   ",\"rootDid\":" ++ jNat m.rootDid ++
-  ",\"manifestHash\":" ++ jNat m.manifestHash ++
-  ",\"prevManifestHash\":" ++ jOptNat m.prevManifestHash ++
-  ",\"successorCommitment\":" ++ jNat m.successorCommitment ++
+  ",\"manifestHash\":" ++ jHash m.manifestHash ++
+  ",\"prevManifestHash\":" ++ jOptHash m.prevManifestHash ++
+  ",\"successorCommitment\":" ++ jHash m.successorCommitment ++
   ",\"guardians\":" ++ jArr (m.guardians.map jGuardianEntry) ++
   ",\"guardianThreshold\":" ++ jNat m.guardianThreshold ++
   ",\"carriedDevices\":" ++ jArr (m.carriedDevices.map jNat) ++
@@ -1204,7 +1226,7 @@ def jRootManifest (m : RootManifest) : String :=
 
 def jNodeState (st : NodeState) : String :=
   "{\"localClock\":" ++ jNat st.localClock ++
-  ",\"revokedCids\":" ++ jArr (st.revokedCids.map jNat) ++
+  ",\"revokedCids\":" ++ jArr (st.revokedCids.map jHash) ++
   ",\"revokedDids\":" ++ jArr (st.revokedDids.map jNat) ++
   ",\"trustedWitnesses\":" ++ jArr (st.trustedWitnesses.map jNat) ++
   ",\"trustedAuthenticators\":" ++ jArr (st.trustedAuthenticators.map jNat) ++
@@ -1216,8 +1238,8 @@ def jNodeState (st : NodeState) : String :=
   ",\"maxWitnessAgeSec\":" ++ jNat st.maxWitnessAgeSec ++
   ",\"maxPresenceAgeSec\":" ++ jNat st.maxPresenceAgeSec ++
   ",\"activeRootEpoch\":" ++ jNat st.activeRootEpoch ++
-  ",\"activeManifestHash\":" ++ jNat st.activeManifestHash ++
-  ",\"activeSuccessorCommitment\":" ++ jNat st.activeSuccessorCommitment ++
+  ",\"activeManifestHash\":" ++ jHash st.activeManifestHash ++
+  ",\"activeSuccessorCommitment\":" ++ jHash st.activeSuccessorCommitment ++
   ",\"rootEquivocated\":" ++ jBool st.rootEquivocated ++
   ",\"recoveryPending\":" ++ jBool st.recoveryPending ++
   ",\"recoveryStartEpoch\":" ++ jNat st.recoveryStartEpoch ++
@@ -1235,8 +1257,8 @@ def jIntentRequest (req : IntentRequest) : String :=
   ",\"now\":" ++ jNat req.now ++
   ",\"chain\":" ++ jArr (req.chain.map jDelegation) ++
   ",\"witnesses\":" ++ jArr (req.witnesses.map jWitness) ++
-  ",\"causalAnchor\":" ++ jOptNat req.causalAnchor ++
-  ",\"intentChallengeHash\":" ++ jNat req.intentChallengeHash ++
+  ",\"causalAnchor\":" ++ jOptHash req.causalAnchor ++
+  ",\"intentChallengeHash\":" ++ jHash req.intentChallengeHash ++
   ",\"presence\":" ++ jOptUserPresence req.presence ++
   ",\"policyForbidFlag\":" ++ jBool req.policyForbidFlag ++
   ",\"intentRootEpoch\":" ++ jNat req.intentRootEpoch ++
@@ -1273,7 +1295,7 @@ def jGoldenVector (v : GoldenVector) : String :=
 def renderSuiteJson (seed : Nat) (vectors : List GoldenVector) : String :=
   let header :=
     "{\n" ++
-    "  \"schemaVersion\": \"3.0.0\",\n" ++
+    "  \"schemaVersion\": \"4.0.0\",\n" ++
     "  \"leanToolchain\": \"leanprover/lean4:v4.36.0\",\n" ++
     "  \"seed\": " ++ jNat seed ++ ",\n" ++
     "  \"vectorCount\": " ++ jNat vectors.length ++ ",\n" ++

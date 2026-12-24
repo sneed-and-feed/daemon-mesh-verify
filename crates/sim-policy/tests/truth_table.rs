@@ -14,8 +14,8 @@ use std::path::Path;
 
 use sim_core::{
     DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DecisionKind, Delegation,
-    DenyReason, EpochHeader, GoldenVectorSuite, IntentRequest, ListOracle, NodeState, ScopeEntry,
-    Sig, Tier, UserPresenceAttestation, WitnessReceipt, delegation_payload_hash,
+    DenyReason, EpochHeader, GoldenVectorSuite, Hash, IntentRequest, ListOracle, NodeState,
+    ScopeEntry, Sig, Tier, UserPresenceAttestation, WitnessReceipt, delegation_payload_hash,
     epoch_payload_hash, evaluate_intent, presence_payload_hash, successor_commitment_hash,
     witness_payload_hash,
 };
@@ -92,8 +92,8 @@ fn build_concrete_case(
     policy_forbid_flag: bool,
 ) -> (ListOracle, NodeState, IntentRequest) {
     let mut oracle = ListOracle::default();
-    let anchor_hash = 5000u64;
-    let challenge_hash = 7777u64;
+    let anchor_hash = Hash::from_u64(5000);
+    let challenge_hash = Hash::from_u64(7777);
     let known_epoch = sign_ep(
         &mut oracle,
         EpochHeader {
@@ -105,7 +105,7 @@ fn build_concrete_case(
             root_hash: anchor_hash,
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -126,7 +126,7 @@ fn build_concrete_case(
         max_witness_age_sec: 30,
         max_presence_age_sec: 30,
         active_root_epoch: 2,
-        active_manifest_hash: 50002,
+        active_manifest_hash: Hash::from_u64(50002),
         active_successor_commitment: successor_commitment_hash(101),
         root_equivocated: false,
         recovery_pending: false,
@@ -142,7 +142,7 @@ fn build_concrete_case(
         let d1 = sign_del(
             &mut oracle,
             Delegation {
-                cid: 101,
+                cid: Hash::from_u64(101),
                 issuer: 1,
                 audience: 2,
                 scope: vec![ScopeEntry {
@@ -154,7 +154,7 @@ fn build_concrete_case(
                 parent_cid: None,
                 sig: Sig {
                     signer: 1,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -162,7 +162,7 @@ fn build_concrete_case(
         let d2 = sign_del(
             &mut oracle,
             Delegation {
-                cid: 102,
+                cid: Hash::from_u64(102),
                 issuer: 2,
                 audience: 3,
                 scope: vec![ScopeEntry {
@@ -171,10 +171,10 @@ fn build_concrete_case(
                 }],
                 not_before: 20,
                 expiry: 180,
-                parent_cid: Some(101),
+                parent_cid: Some(Hash::from_u64(101)),
                 sig: Sig {
                     signer: 2,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -203,7 +203,7 @@ fn build_concrete_case(
                 timestamp,
                 sig: Sig {
                     signer: witness_did,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -223,7 +223,7 @@ fn build_concrete_case(
                 user_verified: true,
                 sig: Sig {
                     signer: 301,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -233,12 +233,12 @@ fn build_concrete_case(
             UserPresenceAttestation {
                 authenticator: 301,
                 subject: 3,
-                challenge_hash: challenge_hash + 1,
+                challenge_hash: Hash::from_u64(7778),
                 attested_at: 90,
                 user_verified: true,
                 sig: Sig {
                     signer: 301,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -253,7 +253,7 @@ fn build_concrete_case(
                 user_verified: false,
                 sig: Sig {
                     signer: 301,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -268,7 +268,7 @@ fn build_concrete_case(
                 user_verified: true,
                 sig: Sig {
                     signer: 399,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -283,7 +283,7 @@ fn build_concrete_case(
                 user_verified: true,
                 sig: Sig {
                     signer: 301,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -298,7 +298,7 @@ fn build_concrete_case(
                 user_verified: true,
                 sig: Sig {
                     signer: 301,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 0,
                 },
             },
@@ -663,7 +663,7 @@ fn all_23_deny_reasons_exact_cedar_parity() {
 
     // 5. RevokedCid
     let mut st = base_st.clone();
-    st.revoked_cids.push(101);
+    st.revoked_cids.push(Hash::from_u64(101));
     check_reason(&base_oracle, &st, &base_req, DenyReason::RevokedCid);
 
     // 6. RevokedIssuer
@@ -724,7 +724,7 @@ fn all_23_deny_reasons_exact_cedar_parity() {
         PresenceMode::Valid,
         false,
     );
-    r.witnesses[2].sig.payload_hash ^= 1;
+    r.witnesses[2].sig.payload_hash.0[31] ^= 1;
     check_reason(&o, &st, &r, DenyReason::InvalidSignature);
 
     // 12c. RevokedWitness
@@ -743,12 +743,12 @@ fn all_23_deny_reasons_exact_cedar_parity() {
         WitnessReceipt {
             witness: 12,
             subject: 3,
-            epoch_hash: 5000,
+            epoch_hash: Hash::from_u64(5000),
             distance_cm: 999,
             timestamp: 95,
             sig: Sig {
                 signer: 12,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -761,12 +761,12 @@ fn all_23_deny_reasons_exact_cedar_parity() {
         WitnessReceipt {
             witness: 12,
             subject: 3,
-            epoch_hash: 5000,
+            epoch_hash: Hash::from_u64(5000),
             distance_cm: 100,
             timestamp: 10,
             sig: Sig {
                 signer: 12,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },

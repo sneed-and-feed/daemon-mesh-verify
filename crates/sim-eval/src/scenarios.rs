@@ -41,7 +41,7 @@ use crate::adapters::{CandidateLocalMesh, create_adapter};
 use crate::wire::{LatencyDistribution, measure_wire_budget, simulate_calibrated_latency};
 use crate::{FaultScenario, IncidentTraceRecord, ProtocolAdapter, ProtocolStack, SimEvalRequest};
 
-const GENESIS_ANCHOR_HASH: Hash = 0x0001_0001;
+const GENESIS_ANCHOR_HASH: Hash = Hash::from_u64(0x0001_0001);
 
 /// Mean and symmetric 95% confidence interval half-width (`1.96 * s / sqrt(n)`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -319,7 +319,7 @@ fn run_wan_outage_24h(
                     ranging_profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
                     is_legitimate: true,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x00AA_0001],
+                    capability_cids: vec![Hash::from_u64(0x00AA_0001)],
                     witness_receipts: witnesses,
                 };
                 let out = adapter.evaluate(&req);
@@ -421,7 +421,7 @@ fn run_ranging_error_sweep_cell(
                 ranging_profile: cfg.profile,
                 is_legitimate: true,
                 is_out_of_bounds_params: false,
-                capability_cids: vec![0x00BB_0001],
+                capability_cids: vec![Hash::from_u64(0x00BB_0001)],
                 witness_receipts: legit_wits,
             };
             legit_total += 1;
@@ -444,7 +444,7 @@ fn run_ranging_error_sweep_cell(
                 ranging_profile: cfg.profile,
                 is_legitimate: false,
                 is_out_of_bounds_params: false,
-                capability_cids: vec![0x00BB_0002],
+                capability_cids: vec![Hash::from_u64(0x00BB_0002)],
                 witness_receipts: remote_wits,
             };
             remote_total += 1;
@@ -692,10 +692,10 @@ fn run_compromised_node_isolation(
                     parents: Vec::new(),
                     witness_countersigs: Vec::new(),
                     timestamp: t / NS_PER_SEC,
-                    root_hash: 77_000,
+                    root_hash: Hash::from_u64(77_000),
                     sig: Sig {
                         signer: byzantine_actor,
-                        payload_hash: 0,
+                        payload_hash: Hash::ZERO,
                         tag: 1,
                     },
                 };
@@ -712,7 +712,7 @@ fn run_compromised_node_isolation(
                         timestamp: (t / NS_PER_SEC) + 1,
                         sig: Sig {
                             signer: witness,
-                            payload_hash: 0,
+                            payload_hash: Hash::ZERO,
                             tag: 1,
                         },
                     };
@@ -720,13 +720,13 @@ fn run_compromised_node_isolation(
                     let mut ep = EpochHeader {
                         author: byzantine_actor,
                         seq: 1,
-                        parents: vec![77_000],
+                        parents: vec![Hash::from_u64(77_000)],
                         witness_countersigs: vec![w],
                         timestamp: (t / NS_PER_SEC) + 1,
                         root_hash,
                         sig: Sig {
                             signer: byzantine_actor,
-                            payload_hash: 0,
+                            payload_hash: Hash::ZERO,
                             tag: 1,
                         },
                     };
@@ -734,8 +734,8 @@ fn run_compromised_node_isolation(
                     ep
                 };
 
-                let ep_a = make_conflicting(77_001, standard_dids::WITNESS_HOME);
-                let ep_b = make_conflicting(77_002, standard_dids::WITNESS_OFFICE);
+                let ep_a = make_conflicting(Hash::from_u64(77_001), standard_dids::WITNESS_HOME);
+                let ep_b = make_conflicting(Hash::from_u64(77_002), standard_dids::WITNESS_OFFICE);
                 let _ = candidate_mesh.ingest_epoch_at(standard_dids::HOME_HUB, &ep_a, true);
                 let _ =
                     candidate_mesh.ingest_epoch_at(standard_dids::OFFICE_WORKSTATION, &ep_b, true);
@@ -780,7 +780,7 @@ fn run_compromised_node_isolation(
                 ranging_profile: cfg.profile,
                 is_legitimate: false,
                 is_out_of_bounds_params: true,
-                capability_cids: vec![0x00CC_0001],
+                capability_cids: vec![Hash::from_u64(0x00CC_0001)],
                 witness_receipts: remote_wits,
             };
             byzantine_attempts += 1;
@@ -856,10 +856,10 @@ fn run_synthetic_history_compression(
                 parents: vec![GENESIS_ANCHOR_HASH],
                 witness_countersigs: Vec::new(),
                 timestamp: now_sec,
-                root_hash: 0x00DE_AD00 + i,
+                root_hash: Hash::from_u64(0x00DE_AD00 + i),
                 sig: Sig {
                     signer: standard_dids::WEARABLE,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 1,
                 },
             };
@@ -880,7 +880,7 @@ fn run_synthetic_history_compression(
             ranging_profile: cfg.profile,
             is_legitimate: false,
             is_out_of_bounds_params: false,
-            capability_cids: vec![0x00DD_0000 + i],
+            capability_cids: vec![Hash::from_u64(0x00DD_0000 + i)],
             witness_receipts: wits,
         };
 
@@ -957,7 +957,7 @@ fn run_out_of_bounds_intent(
             ranging_profile: cfg.profile,
             is_legitimate: false,
             is_out_of_bounds_params: true,
-            capability_cids: vec![0x00EE_0000 + i],
+            capability_cids: vec![Hash::from_u64(0x00EE_0000 + i)],
             witness_receipts: wits,
         };
         let out = adapter.evaluate(&req);
@@ -1072,9 +1072,17 @@ fn run_device_loss_point(
             loss_injected = true;
             mobility.set_fault(standard_dids::WEARABLE, NodeFault::Lost);
             if stack == ProtocolStack::CandidateLocalMesh {
-                candidate_mesh.on_device_revoked(t, standard_dids::WEARABLE, Some(0x00FF_0001));
+                candidate_mesh.on_device_revoked(
+                    t,
+                    standard_dids::WEARABLE,
+                    Some(Hash::from_u64(0x00FF_0001)),
+                );
             } else {
-                other_adapter.on_device_revoked(t, standard_dids::WEARABLE, Some(0x00FF_0001));
+                other_adapter.on_device_revoked(
+                    t,
+                    standard_dids::WEARABLE,
+                    Some(Hash::from_u64(0x00FF_0001)),
+                );
             }
         }
 
@@ -1100,7 +1108,7 @@ fn run_device_loss_point(
                 let cov = candidate_mesh.gossip().revocation_coverage(
                     &population,
                     Some(standard_dids::WEARABLE),
-                    Some(0x00FF_0001),
+                    Some(Hash::from_u64(0x00FF_0001)),
                 );
                 if cov >= 0.5 {
                     half_life_s = Some(elapsed_s);
@@ -1128,7 +1136,7 @@ fn run_device_loss_point(
             ranging_profile: cfg.profile,
             is_legitimate: !loss_injected,
             is_out_of_bounds_params: false,
-            capability_cids: vec![0x00FF_0001],
+            capability_cids: vec![Hash::from_u64(0x00FF_0001)],
             witness_receipts: wits,
         };
 
@@ -1212,7 +1220,7 @@ fn make_witness_receipts_from_distances(
                 timestamp: now_sec,
                 sig: Sig {
                     signer: witness,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 1,
                 },
             };
@@ -1269,7 +1277,7 @@ fn run_transit_delay_and_correlation_cell(
             ranging_profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
             is_legitimate: true,
             is_out_of_bounds_params: false,
-            capability_cids: vec![0x0077_0001],
+            capability_cids: vec![Hash::from_u64(0x0077_0001)],
             witness_receipts: wits,
         };
         legit_total += 1;
@@ -1304,7 +1312,7 @@ fn run_transit_delay_and_correlation_cell(
                 ranging_profile: RangingProfile::MultiWitnessQuorum { k: 2, n: 3 },
                 is_legitimate: false,
                 is_out_of_bounds_params: false,
-                capability_cids: vec![0x0077_0002],
+                capability_cids: vec![Hash::from_u64(0x0077_0002)],
                 witness_receipts: wits,
             };
             delayed_total += 1;
@@ -1455,7 +1463,7 @@ const GUARDIAN_DEVICE_B: Did = 403;
 const GUARDIAN_HUMAN_B: Did = 404;
 
 const fn symbolic_successor_commit(did: Did) -> Hash {
-    did.wrapping_mul(0x0000_0001_0001_0003) ^ 0x0005_A5A5_5A5A
+    Hash::from_u64(did.wrapping_mul(0x0000_0001_0001_0003) ^ 0x0005_A5A5_5A5A)
 }
 
 fn default_mixed_guardians() -> Vec<GuardianEntry> {
@@ -1483,14 +1491,14 @@ fn make_signed_root_manifest(
     mesh: &mut CandidateLocalMesh,
     epoch: u64,
     root_did: Did,
-    manifest_hash: Hash,
+    manifest_hash: u64,
     prev_manifest_hash: Option<Hash>,
     next_successor_did: Did,
 ) -> RootManifest {
     let mut m = RootManifest {
         epoch,
         root_did,
-        manifest_hash,
+        manifest_hash: Hash::from_u64(manifest_hash),
         prev_manifest_hash,
         successor_commitment: symbolic_successor_commit(next_successor_did),
         guardians: default_mixed_guardians(),
@@ -1505,7 +1513,7 @@ fn make_signed_root_manifest(
         veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
         sig: Sig {
             signer: root_did,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -1551,7 +1559,7 @@ fn make_guardian_approval(
         target_manifest_hash: target_manifest.manifest_hash,
         sig: Sig {
             signer: guardian,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -1575,7 +1583,7 @@ fn make_recovery_veto(
         veto_checkpoint_epoch,
         sig: Sig {
             signer: root_did,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -1683,7 +1691,7 @@ fn run_root_compromise_recovery_cell(
                     other_adapter.on_device_revoked(
                         t,
                         standard_dids::PEER_RELAY_A,
-                        Some(0x0088_0001),
+                        Some(Hash::from_u64(0x0088_0001)),
                     );
                 }
             }
@@ -1771,7 +1779,7 @@ fn run_root_compromise_recovery_cell(
             ranging_profile: cfg.profile,
             is_legitimate: true,
             is_out_of_bounds_params: false,
-            capability_cids: vec![0x0088_0002],
+            capability_cids: vec![Hash::from_u64(0x0088_0002)],
             witness_receipts: wits.clone(),
         };
         let legit_out = if stack == ProtocolStack::CandidateLocalMesh {
@@ -1804,7 +1812,7 @@ fn run_root_compromise_recovery_cell(
                 ranging_profile: cfg.profile,
                 is_legitimate: false,
                 is_out_of_bounds_params: false,
-                capability_cids: vec![0x0088_0001],
+                capability_cids: vec![Hash::from_u64(0x0088_0001)],
                 witness_receipts: wits,
             };
             faulty_root_attempts += 1;
@@ -1990,7 +1998,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                     ranging_profile: los_cfg.profile,
                     is_legitimate: false,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x0010_0100],
+                    capability_cids: vec![Hash::from_u64(0x0010_0100)],
                     witness_receipts: wits,
                 };
                 let out = mesh.evaluate_with_root_epochs(&req, 0, target_ep);
@@ -2103,7 +2111,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                     ranging_profile: los_cfg.profile,
                     is_legitimate: false,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x0020_0100],
+                    capability_cids: vec![Hash::from_u64(0x0020_0100)],
                     witness_receipts: wits,
                 };
                 let out = mesh.evaluate_with_root_epochs(&req, 0, target_ep);
@@ -2201,7 +2209,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                     ranging_profile: los_cfg.profile,
                     is_legitimate: false,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x0030_0100],
+                    capability_cids: vec![Hash::from_u64(0x0030_0100)],
                     witness_receipts: wits,
                 };
                 let out = mesh.evaluate_with_root_epochs(&req, 0, target_ep);
@@ -2330,7 +2338,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                     ranging_profile: los_cfg.profile,
                     is_legitimate: false,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x0040_0100],
+                    capability_cids: vec![Hash::from_u64(0x0040_0100)],
                     witness_receipts: wits,
                 };
                 let out = mesh.evaluate_with_root_epochs(&req, 0, target_st.active_root_epoch);
@@ -2436,7 +2444,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                 ranging_profile: los_cfg.profile,
                 is_legitimate: true,
                 is_out_of_bounds_params: false,
-                capability_cids: vec![0x0050_0100],
+                capability_cids: vec![Hash::from_u64(0x0050_0100)],
                 witness_receipts: mid_wits,
             };
             let mid_out = mesh.evaluate_with_root_epochs(&mid_req, 0, 0);
@@ -2560,7 +2568,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                     ranging_profile: los_cfg.profile,
                     is_legitimate: false,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x0060_0100 + i],
+                    capability_cids: vec![Hash::from_u64(0x0060_0100 + i)],
                     witness_receipts: wits,
                 };
                 let out = mesh.evaluate_with_root_epochs(&req, 1, 1);
@@ -2613,7 +2621,7 @@ fn run_root_recovery_sweep_for_seed(seed: u64) -> Vec<RootRecoverySample> {
                     ranging_profile: los_cfg.profile,
                     is_legitimate: true,
                     is_out_of_bounds_params: false,
-                    capability_cids: vec![0x0060_0200 + idx as u64],
+                    capability_cids: vec![Hash::from_u64(0x0060_0200 + idx as u64)],
                     witness_receipts: wits,
                 };
                 let out = mesh.evaluate_with_root_epochs(&req, 2, 2);

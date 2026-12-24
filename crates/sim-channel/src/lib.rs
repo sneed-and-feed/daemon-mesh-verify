@@ -34,7 +34,7 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
     use sim_core::{
-        EpochHeader, NodeState, Sig, WitnessReceipt, epoch_payload_hash, witness_payload_hash,
+        EpochHeader, Hash, NodeState, Sig, WitnessReceipt, epoch_payload_hash, witness_payload_hash,
     };
 
     use super::*;
@@ -54,8 +54,8 @@ mod tests {
             max_witness_age_sec: 30,
             max_presence_age_sec: 60,
             active_root_epoch: 0,
-            active_manifest_hash: 0,
-            active_successor_commitment: 1,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,
@@ -227,7 +227,12 @@ mod tests {
         }
 
         // Inject revocation at PHONE only, then propagate via local encounters.
-        net.inject_revocation_at(PHONE, Some(WEARABLE), Some(999), 10 * NS_PER_SEC);
+        net.inject_revocation_at(
+            PHONE,
+            Some(WEARABLE),
+            Some(Hash::from_u64(999)),
+            10 * NS_PER_SEC,
+        );
         assert!((net.revocation_coverage(&active, Some(WEARABLE), None) - 0.2).abs() < 1e-9);
 
         let _ = net.exchange_pair(15 * NS_PER_SEC, PHONE, HOME_HUB);
@@ -246,17 +251,17 @@ mod tests {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: 100,
-            root_hash: 2000,
+            root_hash: Hash::from_u64(2000),
             sig: Sig {
                 signer: PEER_RELAY_B,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
         g2.sig.payload_hash = epoch_payload_hash(&g2);
         net.register_signature(PEER_RELAY_B, g2.sig.payload_hash);
 
-        let make_branch = |net: &mut GossipNetwork, root_hash: u64| {
+        let make_branch = |net: &mut GossipNetwork, root_hash: Hash| {
             let mut w = WitnessReceipt {
                 witness: WITNESS_HOME,
                 subject: PEER_RELAY_B,
@@ -265,7 +270,7 @@ mod tests {
                 timestamp: 115,
                 sig: Sig {
                     signer: WITNESS_HOME,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 1,
                 },
             };
@@ -275,13 +280,13 @@ mod tests {
             let mut ep = EpochHeader {
                 author: PEER_RELAY_B,
                 seq: 1,
-                parents: vec![2000],
+                parents: vec![Hash::from_u64(2000)],
                 witness_countersigs: vec![w],
                 timestamp: 115,
                 root_hash,
                 sig: Sig {
                     signer: PEER_RELAY_B,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 1,
                 },
             };
@@ -290,8 +295,8 @@ mod tests {
             ep
         };
 
-        let branch_a = make_branch(&mut net, 2001);
-        let branch_b = make_branch(&mut net, 2002);
+        let branch_a = make_branch(&mut net, Hash::from_u64(2001));
+        let branch_b = make_branch(&mut net, Hash::from_u64(2002));
 
         assert!(net.ingest_epoch_at(HOME_HUB, &g2).is_none());
         assert!(net.ingest_epoch_at(HOME_HUB, &branch_a).is_none());
@@ -345,7 +350,7 @@ mod tests {
         for did in mobility.all_dids() {
             net.insert_node(did, make_base_state(witnesses.clone()));
         }
-        net.inject_revocation_at(PHONE, Some(WEARABLE), Some(0xABCD), 0);
+        net.inject_revocation_at(PHONE, Some(WEARABLE), Some(Hash::from_u64(0xABCD)), 0);
 
         let mut events = Vec::new();
         let mut all_pairs = Vec::new();
@@ -366,7 +371,7 @@ mod tests {
                 all_pairs.push(pairs);
             }
         }
-        let final_revocations: Vec<(u64, Vec<u64>, Vec<u64>)> = net
+        let final_revocations: Vec<(u64, Vec<u64>, Vec<Hash>)> = net
             .nodes()
             .iter()
             .map(|(&did, n)| {
@@ -382,10 +387,11 @@ mod tests {
             to_dag_cbor(&(events, all_pairs, exchanged_counts, final_revocations))
                 .expect("encode deterministic channel transcript");
         let digest_hex = blake3_cid(DOMAIN_EPOCH, &serialized_stream).to_hex();
-        // Pinned digest verified identical across all 16 Miri entropy seeds (-Zmiri-many-seeds=0..16).
+        // Pinned digest verified identical across all 16 Miri entropy seeds (-Zmiri-many-seeds=0..16),
+        // updated for 256-bit Hash (32-byte CBOR bstr) encoding.
         assert_eq!(
             digest_hex,
-            "2cda1632e862617ded1ad6f938ad789cea940f64becd96e4985c84ffc1c8ce28",
+            "bcf5adaed37b905aec65bf6235aeb46613a317d99bdce74f27ecde3712f2553a",
             "sim-channel serialization diverged across Miri seeds (len={})",
             serialized_stream.len()
         );
@@ -500,9 +506,9 @@ mod tests {
         let make_manifest = |net: &mut GossipNetwork,
                              epoch: u64,
                              root_did: u64,
-                             manifest_hash: u64,
-                             prev_hash: Option<u64>,
-                             successor_commitment: u64| {
+                             manifest_hash: Hash,
+                             prev_hash: Option<Hash>,
+                             successor_commitment: Hash| {
             let mut m = RootManifest {
                 epoch,
                 root_did,
@@ -525,7 +531,7 @@ mod tests {
                 veto_cooldown_epochs: 24,
                 sig: Sig {
                     signer: root_did,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 1,
                 },
             };
@@ -534,7 +540,14 @@ mod tests {
             m
         };
 
-        let m0 = make_manifest(&mut net, 0, 100, 1_000, None, 9_001);
+        let m0 = make_manifest(
+            &mut net,
+            0,
+            100,
+            Hash::from_u64(1_000),
+            None,
+            Hash::from_u64(9_001),
+        );
         for did in peers {
             assert!(net.ingest_root_manifest_at(did, &m0).is_none());
         }
@@ -544,11 +557,11 @@ mod tests {
         let mut veto = RecoveryVeto {
             root_did: 100,
             epoch: 0,
-            target_manifest_hash: 1_001,
+            target_manifest_hash: Hash::from_u64(1_001),
             veto_checkpoint_epoch: 15,
             sig: Sig {
                 signer: 100,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -562,8 +575,22 @@ mod tests {
         );
 
         // Split-brain conflicting equal-epoch manifests at epoch 1.
-        let m1_a = make_manifest(&mut net, 1, 101, 1_001, Some(1_000), 9_002);
-        let m1_b = make_manifest(&mut net, 1, 101, 1_002, Some(1_000), 9_003);
+        let m1_a = make_manifest(
+            &mut net,
+            1,
+            101,
+            Hash::from_u64(1_001),
+            Some(Hash::from_u64(1_000)),
+            Hash::from_u64(9_002),
+        );
+        let m1_b = make_manifest(
+            &mut net,
+            1,
+            101,
+            Hash::from_u64(1_002),
+            Some(Hash::from_u64(1_000)),
+            Hash::from_u64(9_003),
+        );
         assert!(net.ingest_root_manifest_at(HOME_HUB, &m1_a).is_none());
         assert!(
             net.ingest_root_manifest_at(OFFICE_WORKSTATION, &m1_b)
@@ -583,7 +610,14 @@ mod tests {
         assert!(net.root_equivocation_coverage(&[HOME_HUB, OFFICE_WORKSTATION]) >= 1.0 - 1e-9);
 
         // Higher verified epoch 2 heals the split-brain lock deterministically upon gossip.
-        let m2 = make_manifest(&mut net, 2, 102, 2_001, Some(1_001), 9_004);
+        let m2 = make_manifest(
+            &mut net,
+            2,
+            102,
+            Hash::from_u64(2_001),
+            Some(Hash::from_u64(1_001)),
+            Hash::from_u64(9_004),
+        );
         assert!(net.ingest_root_manifest_at(PHONE, &m2).is_none());
         let _ = net.exchange_pair(20 * NS_PER_SEC, PHONE, HOME_HUB);
         let _ = net.exchange_pair(25 * NS_PER_SEC, HOME_HUB, OFFICE_WORKSTATION);

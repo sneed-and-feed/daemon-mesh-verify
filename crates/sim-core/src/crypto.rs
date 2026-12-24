@@ -20,13 +20,12 @@ use crate::dolev_yao::{
     presence_payload_hash, recovery_veto_payload_hash, root_manifest_payload_hash,
     witness_payload_hash,
 };
+use crate::sig_alg::{AgileKeypair, PublicKeyMaterial, SigAlg, SignatureMaterial, verify_agile};
 use crate::types::{
     Delegation, Did, DistanceCm, EpochHeader, GuardianApproval, GuardianEntry, Hash, OracleEntry,
     RecoveryVeto, RootManifest, Scope, SeqNo, Sig, Timestamp, UserPresenceAttestation,
     WitnessReceipt,
 };
-
-const HASH_MASK_53: u64 = 0x001F_FFFF_FFFF_FFFF;
 
 /// Domain separation prefixes for BLAKE3 CIDs and Ed25519 signing transcripts.
 pub const DOMAIN_DELEGATION: &[u8] = b"daemon-mesh/v1/delegation";
@@ -55,10 +54,20 @@ pub enum CryptoError {
     UnknownSigner(Did),
     #[error("BLAKE3 CID mismatch: expected {expected}, computed {computed}")]
     CidMismatch { expected: Cid, computed: Cid },
-    #[error("Ed25519 signature verification failed for signer DID {0}")]
+    #[error("signature verification failed for signer DID {0}")]
     InvalidSignature(Did),
     #[error("owner-root manifest requires a non-zero pre-committed successorCommitment")]
     EmptySuccessorCommitment,
+    #[error("unsupported signature algorithm {0:?} (enable `pq-mldsa` feature)")]
+    UnsupportedAlgorithm(SigAlg),
+    #[error("signature algorithm mismatch: public key is {key_alg:?}, signature is {sig_alg:?}")]
+    AlgorithmMismatch { key_alg: SigAlg, sig_alg: SigAlg },
+    #[error("invalid public key material: {0}")]
+    InvalidPublicKeyMaterial(String),
+    #[error("invalid signature material: {0}")]
+    InvalidSignatureMaterial(String),
+    #[error("signing failed: {0}")]
+    SigningFailed(String),
 }
 
 /// Encode bytes as lowercase hexadecimal string.
@@ -143,16 +152,6 @@ impl Cid {
         &self.0
     }
 
-    /// Project the 256-bit BLAKE3 CID into the 53-bit-safe symbolic `Hash` space
-    /// used by the Lean 4 `DaemonSpec` kernel and JSON golden vectors.
-    #[must_use]
-    pub const fn to_hash53(&self) -> Hash {
-        let low = u64::from_le_bytes([
-            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
-        ]);
-        low & HASH_MASK_53
-    }
-
     /// Format as lowercase 64-char hex string.
     #[must_use]
     pub fn to_hex(&self) -> String {
@@ -189,7 +188,7 @@ pub fn verify_cid(domain: &[u8], cbor_bytes: &[u8], expected: &Cid) -> bool {
     expected.verify_domain_bytes(domain, cbor_bytes)
 }
 
-fn signing_transcript(domain: &[u8], cid: &Cid, body_cbor: &[u8]) -> Vec<u8> {
+pub(crate) fn signing_transcript(domain: &[u8], cid: &Cid, body_cbor: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(domain.len() + 32 + body_cbor.len() + 16);
     msg.extend_from_slice(&(domain.len() as u64).to_le_bytes());
     msg.extend_from_slice(domain);
@@ -266,6 +265,10 @@ impl DaemonKeypair {
         let transcript = signing_transcript(domain, cid, body_cbor);
         self.signing_key.sign(&transcript).to_bytes()
     }
+
+    pub(crate) fn sign_raw_transcript(&self, transcript: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(transcript).to_bytes()
+    }
 }
 
 /// Verify an Ed25519 signature over a domain-separated transcript.
@@ -290,10 +293,11 @@ pub fn verifying_key_from_hex(hex: &str) -> Result<VerifyingKey, CryptoError> {
     VerifyingKey::from_bytes(&bytes).map_err(|e| CryptoError::InvalidVerifyingKey(e.to_string()))
 }
 
-/// Registry mapping `Did` identities to verified Ed25519 public keys.
+/// Registry mapping `Did` identities to verified Ed25519 and crypto-agile public keys.
 #[derive(Debug, Clone, Default)]
 pub struct KeyRegistry {
     keys: BTreeMap<Did, VerifyingKey>,
+    agile_keys: BTreeMap<Did, PublicKeyMaterial>,
 }
 
 impl KeyRegistry {
@@ -301,15 +305,51 @@ impl KeyRegistry {
     pub const fn new() -> Self {
         Self {
             keys: BTreeMap::new(),
+            agile_keys: BTreeMap::new(),
         }
     }
 
+    /// Register a classic Ed25519 verifying key for `did`.
     pub fn register(&mut self, did: Did, key: VerifyingKey) {
         self.keys.insert(did, key);
+        self.agile_keys
+            .insert(did, PublicKeyMaterial::Ed25519(key.to_bytes()));
     }
 
+    /// Alias for `register`, inserting a classic Ed25519 verifying key for `did`.
+    pub fn insert(&mut self, did: Did, key: VerifyingKey) {
+        self.register(did, key);
+    }
+
+    /// Register a classic Ed25519 `DaemonKeypair`.
     pub fn register_keypair(&mut self, kp: &DaemonKeypair) {
         self.register(kp.did(), kp.verifying_key());
+    }
+
+    /// Register crypto-agile `PublicKeyMaterial` (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    ///
+    /// For `PublicKeyMaterial::Ed25519`, also updates the classic Ed25519 map.
+    /// For post-quantum / hybrid keys, removes any stale classic Ed25519 entry so classic
+    /// Ed25519-only verification cannot silently accept a downgraded signature.
+    pub fn insert_agile(&mut self, did: Did, pk: PublicKeyMaterial) {
+        match &pk {
+            PublicKeyMaterial::Ed25519(bytes) => {
+                if let Ok(vk) = VerifyingKey::from_bytes(bytes) {
+                    self.keys.insert(did, vk);
+                } else {
+                    self.keys.remove(&did);
+                }
+            }
+            PublicKeyMaterial::MlDsa44(_) | PublicKeyMaterial::HybridEd25519MlDsa44 { .. } => {
+                self.keys.remove(&did);
+            }
+        }
+        self.agile_keys.insert(did, pk);
+    }
+
+    /// Register a crypto-agile `AgileKeypair`.
+    pub fn register_agile_keypair(&mut self, kp: &AgileKeypair) {
+        self.insert_agile(kp.did(), kp.public_key());
     }
 
     #[must_use]
@@ -317,14 +357,26 @@ impl KeyRegistry {
         self.keys.get(&did)
     }
 
+    /// Look up crypto-agile `PublicKeyMaterial` for `did` (includes classic Ed25519 keys).
+    #[must_use]
+    pub fn get_agile(&self, did: Did) -> Option<&PublicKeyMaterial> {
+        self.agile_keys.get(&did)
+    }
+
+    /// Return the registered `SigAlg` for `did`, if known.
+    #[must_use]
+    pub fn sig_alg(&self, did: Did) -> Option<SigAlg> {
+        self.agile_keys.get(&did).map(PublicKeyMaterial::alg)
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.agile_keys.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.agile_keys.is_empty()
     }
 
     /// Compute the canonical 32-byte BLAKE3 CID referencing a pre-exchanged issuer
@@ -363,7 +415,41 @@ pub struct DelegationBody {
     pub parent_cid: Option<Cid>,
 }
 
-/// Wire-format UCAN 1.0 delegation carrying a BLAKE3 CID and 64-byte Ed25519 signature.
+fn split_agile_signature(sig: SignatureMaterial) -> ([u8; 64], Option<SignatureMaterial>) {
+    match sig {
+        SignatureMaterial::Ed25519(s) => (s, None),
+        other => ([0u8; 64], Some(other)),
+    }
+}
+
+fn effective_signature_material(
+    ed_sig: &[u8; 64],
+    pq: &Option<SignatureMaterial>,
+) -> SignatureMaterial {
+    match pq {
+        Some(mat) => mat.clone(),
+        None => SignatureMaterial::Ed25519(*ed_sig),
+    }
+}
+
+fn ensure_classic_ed25519_compatible(
+    ed_sig: &[u8; 64],
+    pq: &Option<SignatureMaterial>,
+) -> Result<(), CryptoError> {
+    match pq {
+        None => Ok(()),
+        Some(SignatureMaterial::Ed25519(s2)) if s2 == ed_sig => Ok(()),
+        Some(SignatureMaterial::Ed25519(_)) => Err(CryptoError::InvalidSignatureMaterial(
+            "pq_signature Ed25519 bytes do not match classic signature field".to_owned(),
+        )),
+        Some(other) => Err(CryptoError::AlgorithmMismatch {
+            key_alg: SigAlg::Ed25519,
+            sig_alg: other.alg(),
+        }),
+    }
+}
+
+/// Wire-format UCAN 1.0 delegation carrying a BLAKE3 CID and Ed25519 / crypto-agile signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedDelegation {
@@ -371,6 +457,8 @@ pub struct SignedDelegation {
     pub body: DelegationBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedDelegation {
@@ -383,11 +471,41 @@ impl SignedDelegation {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
+    }
+
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and crypto-agile signature.
+    pub fn sign_agile(keypair: &AgileKeypair, body: DelegationBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_DELEGATION, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_DELEGATION, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    /// Return the effective signature algorithm carried by this delegation.
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    /// Extract the effective `SignatureMaterial` (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
     }
 
     /// Verify BLAKE3 CID integrity and Ed25519 signature against `verifying_key`.
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_DELEGATION, &body_cbor);
         if computed != self.cid {
@@ -406,7 +524,28 @@ impl SignedDelegation {
         )
     }
 
-    /// Verify using a `KeyRegistry`.
+    /// Verify BLAKE3 CID integrity and crypto-agile signature against `public_key`.
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_DELEGATION, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.issuer,
+            DOMAIN_DELEGATION,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
+    /// Verify using a `KeyRegistry` (classic Ed25519 path).
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.issuer)
@@ -414,30 +553,29 @@ impl SignedDelegation {
         self.verify(vk)
     }
 
+    /// Verify using a `KeyRegistry` (crypto-agile path supporting Ed25519, ML-DSA-44, and Hybrid).
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.issuer)
+            .ok_or(CryptoError::UnknownSigner(self.body.issuer))?;
+        self.verify_agile(pk)
+    }
+
     /// Project into the symbolic `Delegation` type consumed by `PolicyKernel::admit`.
     #[must_use]
     pub fn to_symbolic(&self) -> Delegation {
         let mut sym = Delegation {
-            cid: self.cid.to_hash53(),
+            cid: Hash::from(self.cid),
             issuer: self.body.issuer,
             audience: self.body.audience,
             scope: self.body.scope.clone(),
             not_before: self.body.not_before,
             expiry: self.body.expiry,
-            parent_cid: self.body.parent_cid.map(|c| c.to_hash53()),
+            parent_cid: self.body.parent_cid.map(Hash::from),
             sig: Sig {
                 signer: self.body.issuer,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = delegation_payload_hash(&sym);
@@ -464,14 +602,16 @@ pub struct WitnessReceiptBody {
     pub timestamp: Timestamp,
 }
 
-/// Wire-format signed proximity witness receipt carrying BLAKE3 CID and Ed25519 signature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Wire-format signed proximity witness receipt carrying BLAKE3 CID and Ed25519 / crypto-agile signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedWitnessReceipt {
     pub cid: Cid,
     pub body: WitnessReceiptBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedWitnessReceipt {
@@ -483,10 +623,40 @@ impl SignedWitnessReceipt {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
     }
 
+    pub fn sign_agile(
+        keypair: &AgileKeypair,
+        body: WitnessReceiptBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_WITNESS, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_WITNESS, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
+    }
+
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_WITNESS, &body_cbor);
         if computed != self.cid {
@@ -505,6 +675,26 @@ impl SignedWitnessReceipt {
         )
     }
 
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_WITNESS, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.witness,
+            DOMAIN_WITNESS,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.witness)
@@ -512,27 +702,25 @@ impl SignedWitnessReceipt {
         self.verify(vk)
     }
 
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.witness)
+            .ok_or(CryptoError::UnknownSigner(self.body.witness))?;
+        self.verify_agile(pk)
+    }
+
     #[must_use]
     pub fn to_symbolic(&self) -> WitnessReceipt {
         let mut sym = WitnessReceipt {
             witness: self.body.witness,
             subject: self.body.subject,
-            epoch_hash: self.body.epoch_cid.to_hash53(),
+            epoch_hash: Hash::from(self.body.epoch_cid),
             distance_cm: self.body.distance_cm,
             timestamp: self.body.timestamp,
             sig: Sig {
                 signer: self.body.witness,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = witness_payload_hash(&sym);
@@ -559,7 +747,7 @@ pub struct EpochHeaderBody {
     pub root_cid: Cid,
 }
 
-/// Wire-format signed causal epoch header with BLAKE3 CID, Ed25519 signature, and counter-signatures.
+/// Wire-format signed causal epoch header with BLAKE3 CID, Ed25519 / crypto-agile signature, and counter-signatures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedEpochHeader {
@@ -568,6 +756,8 @@ pub struct SignedEpochHeader {
     pub witness_countersigs: Vec<SignedWitnessReceipt>,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedEpochHeader {
@@ -584,10 +774,42 @@ impl SignedEpochHeader {
             body,
             witness_countersigs,
             signature,
+            pq_signature: None,
         })
     }
 
+    pub fn sign_agile(
+        keypair: &AgileKeypair,
+        body: EpochHeaderBody,
+        witness_countersigs: Vec<SignedWitnessReceipt>,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_EPOCH, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_EPOCH, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            witness_countersigs,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
+    }
+
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_EPOCH, &body_cbor);
         if computed != self.cid {
@@ -606,6 +828,26 @@ impl SignedEpochHeader {
         )
     }
 
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_EPOCH, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.author,
+            DOMAIN_EPOCH,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.author)
@@ -617,32 +859,34 @@ impl SignedEpochHeader {
         Ok(())
     }
 
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.author)
+            .ok_or(CryptoError::UnknownSigner(self.body.author))?;
+        self.verify_agile(pk)?;
+        for w in &self.witness_countersigs {
+            w.verify_agile_with_registry(registry)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_symbolic(&self) -> EpochHeader {
         let mut sym = EpochHeader {
             author: self.body.author,
             seq: self.body.seq,
-            parents: self.body.parents.iter().map(Cid::to_hash53).collect(),
+            parents: self.body.parents.iter().copied().map(Hash::from).collect(),
             witness_countersigs: self
                 .witness_countersigs
                 .iter()
                 .map(SignedWitnessReceipt::to_symbolic)
                 .collect(),
             timestamp: self.body.timestamp,
-            root_hash: self.body.root_cid.to_hash53(),
+            root_hash: Hash::from(self.body.root_cid),
             sig: Sig {
                 signer: self.body.author,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = epoch_payload_hash(&sym);
@@ -669,13 +913,15 @@ pub struct RevocationBody {
 }
 
 /// Wire-format signed revocation record exchanged during CRDT anti-entropy gossip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedRevocation {
     pub cid: Cid,
     pub body: RevocationBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedRevocation {
@@ -687,10 +933,37 @@ impl SignedRevocation {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
     }
 
+    pub fn sign_agile(keypair: &AgileKeypair, body: RevocationBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_REVOCATION, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_REVOCATION, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
+    }
+
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_REVOCATION, &body_cbor);
         if computed != self.cid {
@@ -709,11 +982,38 @@ impl SignedRevocation {
         )
     }
 
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_REVOCATION, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.issuer,
+            DOMAIN_REVOCATION,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.issuer)
             .ok_or(CryptoError::UnknownSigner(self.body.issuer))?;
         self.verify(vk)
+    }
+
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.issuer)
+            .ok_or(CryptoError::UnknownSigner(self.body.issuer))?;
+        self.verify_agile(pk)
     }
 
     pub fn encode_dag_cbor(&self) -> Result<Vec<u8>, WireError> {
@@ -736,14 +1036,16 @@ pub struct UserPresenceBody {
     pub user_verified: bool,
 }
 
-/// Wire-format signed user-presence attestation carrying a BLAKE3 CID and 64-byte Ed25519 signature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Wire-format signed user-presence attestation carrying a BLAKE3 CID and Ed25519 / crypto-agile signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedUserPresenceAttestation {
     pub cid: Cid,
     pub body: UserPresenceBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedUserPresenceAttestation {
@@ -756,11 +1058,39 @@ impl SignedUserPresenceAttestation {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
+    }
+
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and crypto-agile signature.
+    pub fn sign_agile(keypair: &AgileKeypair, body: UserPresenceBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_USER_PRESENCE, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
     }
 
     /// Verify BLAKE3 CID integrity and Ed25519 signature against `verifying_key`.
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
         if computed != self.cid {
@@ -779,12 +1109,41 @@ impl SignedUserPresenceAttestation {
         )
     }
 
-    /// Verify using a `KeyRegistry`.
+    /// Verify BLAKE3 CID integrity and crypto-agile signature against `public_key`.
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.authenticator,
+            DOMAIN_USER_PRESENCE,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
+    /// Verify using a `KeyRegistry` (classic Ed25519 path).
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.authenticator)
             .ok_or(CryptoError::UnknownSigner(self.body.authenticator))?;
         self.verify(vk)
+    }
+
+    /// Verify using a `KeyRegistry` (crypto-agile path).
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.authenticator)
+            .ok_or(CryptoError::UnknownSigner(self.body.authenticator))?;
+        self.verify_agile(pk)
     }
 
     /// Project into the symbolic `UserPresenceAttestation` consumed by `PolicyKernel::admit`.
@@ -793,22 +1152,13 @@ impl SignedUserPresenceAttestation {
         let mut sym = UserPresenceAttestation {
             authenticator: self.body.authenticator,
             subject: self.body.subject,
-            challenge_hash: self.body.challenge_cid.to_hash53(),
+            challenge_hash: Hash::from(self.body.challenge_cid),
             attested_at: self.body.attested_at,
             user_verified: self.body.user_verified,
             sig: Sig {
                 signer: self.body.authenticator,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = presence_payload_hash(&sym);
@@ -857,6 +1207,32 @@ impl CapabilityBundle {
             p.verify_with_registry(registry)?;
         }
         Ok(())
+    }
+
+    /// Cryptographically verify every delegation, witness, and optional presence attestation
+    /// using crypto-agile verification (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`),
+    /// returning the minimum effective `SigAlg` across all verified artifacts in the bundle.
+    pub fn verify_all_agile(&self, registry: &KeyRegistry) -> Result<SigAlg, CryptoError> {
+        let mut effective: Option<SigAlg> = None;
+        let mut fold_alg = |alg: SigAlg| {
+            effective = Some(match effective {
+                None => alg,
+                Some(prev) => prev.min_effective(alg),
+            });
+        };
+        for d in &self.chain {
+            d.verify_agile_with_registry(registry)?;
+            fold_alg(d.sig_alg());
+        }
+        for w in &self.witnesses {
+            w.verify_agile_with_registry(registry)?;
+            fold_alg(w.sig_alg());
+        }
+        if let Some(p) = &self.presence {
+            p.verify_agile_with_registry(registry)?;
+            fold_alg(p.sig_alg());
+        }
+        Ok(effective.unwrap_or(SigAlg::Ed25519))
     }
 
     /// Verify every artifact against `registry` and project into symbolic `(chain, witnesses, oracle)`.
@@ -911,9 +1287,68 @@ impl CapabilityBundle {
             sym_witnesses.push(sym);
         }
 
-        let sym_presence = self.presence.map(|p| {
+        let sym_presence = self.presence.as_ref().map(|p| {
             let sym = p.to_symbolic();
             if p.verify_with_registry(registry).is_ok() {
+                valid_sigs.push(OracleEntry {
+                    signer: sym.authenticator,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            sym
+        });
+
+        (
+            sym_chain,
+            sym_witnesses,
+            sym_presence,
+            ListOracle::new(valid_sigs),
+        )
+    }
+
+    /// Crypto-agile counterpart to `verify_to_symbolic_with_presence`: verifies every
+    /// delegation, witness, and optional presence attestation via `verify_agile_with_registry`
+    /// and projects into `(chain, witnesses, presence, oracle)`.
+    #[must_use]
+    pub fn verify_to_symbolic_with_presence_agile(
+        &self,
+        registry: &KeyRegistry,
+    ) -> (
+        Vec<Delegation>,
+        Vec<WitnessReceipt>,
+        Option<UserPresenceAttestation>,
+        ListOracle,
+    ) {
+        let mut valid_sigs = Vec::with_capacity(
+            self.chain.len() + self.witnesses.len() + usize::from(self.presence.is_some()),
+        );
+        let mut sym_chain = Vec::with_capacity(self.chain.len());
+        for d in &self.chain {
+            let sym = d.to_symbolic();
+            if d.verify_agile_with_registry(registry).is_ok() {
+                valid_sigs.push(OracleEntry {
+                    signer: sym.issuer,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            sym_chain.push(sym);
+        }
+
+        let mut sym_witnesses = Vec::with_capacity(self.witnesses.len());
+        for w in &self.witnesses {
+            let sym = w.to_symbolic();
+            if w.verify_agile_with_registry(registry).is_ok() {
+                valid_sigs.push(OracleEntry {
+                    signer: sym.witness,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            sym_witnesses.push(sym);
+        }
+
+        let sym_presence = self.presence.as_ref().map(|p| {
+            let sym = p.to_symbolic();
+            if p.verify_agile_with_registry(registry).is_ok() {
                 valid_sigs.push(OracleEntry {
                     signer: sym.authenticator,
                     payload_hash: sym.sig.payload_hash,
@@ -1073,7 +1508,7 @@ impl CompactCborBundle {
             witness_set_cid,
             chain,
             witnesses,
-            presence: bundle.presence,
+            presence: bundle.presence.clone(),
         }
     }
 
@@ -1442,6 +1877,7 @@ impl CompactCborBundle {
                 body,
                 signature: signature
                     .ok_or_else(|| WireError::Decode("missing presence.signature".to_owned()))?,
+                pq_signature: None,
             })
         } else {
             None
@@ -1479,6 +1915,7 @@ impl CompactCborBundle {
                 cid,
                 body,
                 signature: d.signature,
+                pq_signature: None,
             });
         }
 
@@ -1509,6 +1946,7 @@ impl CompactCborBundle {
                 cid,
                 body,
                 signature: w.signature,
+                pq_signature: None,
             });
         }
 
@@ -1516,7 +1954,7 @@ impl CompactCborBundle {
             chain,
             witnesses,
             history_merkle_root: self.history_merkle_root,
-            presence: self.presence,
+            presence: self.presence.clone(),
         })
     }
 
@@ -1586,7 +2024,7 @@ pub struct RootManifestBody {
     pub veto_cooldown_epochs: u64,
 }
 
-/// Wire-format signed owner-root manifest carrying BLAKE3 CID and 64-byte Ed25519 signature.
+/// Wire-format signed owner-root manifest carrying BLAKE3 CID and Ed25519 / crypto-agile signature.
 /// Enforces mandatory non-zero `successor_commitment` at signing and verification time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1595,6 +2033,8 @@ pub struct SignedRootManifest {
     pub body: RootManifestBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedRootManifest {
@@ -1609,10 +2049,40 @@ impl SignedRootManifest {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
     }
 
+    pub fn sign_agile(keypair: &AgileKeypair, body: RootManifestBody) -> Result<Self, CryptoError> {
+        if body.successor_commitment.0 == [0u8; 32] {
+            return Err(CryptoError::EmptySuccessorCommitment);
+        }
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_ROOT_MANIFEST, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_ROOT_MANIFEST, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
+    }
+
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         if self.body.successor_commitment.0 == [0u8; 32] {
             return Err(CryptoError::EmptySuccessorCommitment);
         }
@@ -1634,6 +2104,29 @@ impl SignedRootManifest {
         )
     }
 
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        if self.body.successor_commitment.0 == [0u8; 32] {
+            return Err(CryptoError::EmptySuccessorCommitment);
+        }
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_ROOT_MANIFEST, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.root_did,
+            DOMAIN_ROOT_MANIFEST,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.root_did)
@@ -1641,14 +2134,21 @@ impl SignedRootManifest {
         self.verify(vk)
     }
 
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.root_did)
+            .ok_or(CryptoError::UnknownSigner(self.body.root_did))?;
+        self.verify_agile(pk)
+    }
+
     #[must_use]
     pub fn to_symbolic(&self) -> RootManifest {
         let mut sym = RootManifest {
             epoch: self.body.epoch,
             root_did: self.body.root_did,
-            manifest_hash: self.cid.to_hash53(),
-            prev_manifest_hash: self.body.prev_manifest_cid.map(|c| c.to_hash53()),
-            successor_commitment: self.body.successor_commitment.to_hash53().max(1),
+            manifest_hash: Hash::from(self.cid),
+            prev_manifest_hash: self.body.prev_manifest_cid.map(Hash::from),
+            successor_commitment: Hash::from(self.body.successor_commitment),
             guardians: self.body.guardians.clone(),
             guardian_threshold: self.body.guardian_threshold,
             carried_devices: self.body.carried_devices.clone(),
@@ -1656,17 +2156,8 @@ impl SignedRootManifest {
             veto_cooldown_epochs: self.body.veto_cooldown_epochs,
             sig: Sig {
                 signer: self.body.root_did,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = root_manifest_payload_hash(&sym);
@@ -1692,13 +2183,15 @@ pub struct GuardianApprovalBody {
 }
 
 /// Wire-format signed guardian recovery approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedGuardianApproval {
     pub cid: Cid,
     pub body: GuardianApprovalBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedGuardianApproval {
@@ -1710,10 +2203,40 @@ impl SignedGuardianApproval {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
     }
 
+    pub fn sign_agile(
+        keypair: &AgileKeypair,
+        body: GuardianApprovalBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_GUARDIAN_APPROVAL, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_GUARDIAN_APPROVAL, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
+    }
+
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_GUARDIAN_APPROVAL, &body_cbor);
         if computed != self.cid {
@@ -1732,6 +2255,26 @@ impl SignedGuardianApproval {
         )
     }
 
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_GUARDIAN_APPROVAL, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.guardian,
+            DOMAIN_GUARDIAN_APPROVAL,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.guardian)
@@ -1739,25 +2282,23 @@ impl SignedGuardianApproval {
         self.verify(vk)
     }
 
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.guardian)
+            .ok_or(CryptoError::UnknownSigner(self.body.guardian))?;
+        self.verify_agile(pk)
+    }
+
     #[must_use]
     pub fn to_symbolic(&self) -> GuardianApproval {
         let mut sym = GuardianApproval {
             guardian: self.body.guardian,
             target_epoch: self.body.target_epoch,
-            target_manifest_hash: self.body.target_manifest_cid.to_hash53(),
+            target_manifest_hash: Hash::from(self.body.target_manifest_cid),
             sig: Sig {
                 signer: self.body.guardian,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = guardian_approval_payload_hash(&sym);
@@ -1784,13 +2325,15 @@ pub struct RecoveryVetoBody {
 }
 
 /// Wire-format signed recovery veto cancelling a pending recovery attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedRecoveryVeto {
     pub cid: Cid,
     pub body: RecoveryVetoBody,
     #[serde(with = "cbor_bytes64")]
     pub signature: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<SignatureMaterial>,
 }
 
 impl SignedRecoveryVeto {
@@ -1802,10 +2345,37 @@ impl SignedRecoveryVeto {
             cid,
             body,
             signature,
+            pq_signature: None,
         })
     }
 
+    pub fn sign_agile(keypair: &AgileKeypair, body: RecoveryVetoBody) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
+        let sig_mat = keypair.sign_bytes(DOMAIN_RECOVERY_VETO, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    #[must_use]
+    pub fn sig_alg(&self) -> SigAlg {
+        self.pq_signature
+            .as_ref()
+            .map_or(SigAlg::Ed25519, SignatureMaterial::alg)
+    }
+
+    #[must_use]
+    pub fn signature_material(&self) -> SignatureMaterial {
+        effective_signature_material(&self.signature, &self.pq_signature)
+    }
+
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), CryptoError> {
+        ensure_classic_ed25519_compatible(&self.signature, &self.pq_signature)?;
         let body_cbor = to_dag_cbor(&self.body)?;
         let computed = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
         if computed != self.cid {
@@ -1824,6 +2394,26 @@ impl SignedRecoveryVeto {
         )
     }
 
+    pub fn verify_agile(&self, public_key: &PublicKeyMaterial) -> Result<(), CryptoError> {
+        let body_cbor = to_dag_cbor(&self.body)?;
+        let computed = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
+        if computed != self.cid {
+            return Err(CryptoError::CidMismatch {
+                expected: self.cid,
+                computed,
+            });
+        }
+        let sig_mat = self.signature_material();
+        verify_agile(
+            public_key,
+            self.body.root_did,
+            DOMAIN_RECOVERY_VETO,
+            &self.cid,
+            &body_cbor,
+            &sig_mat,
+        )
+    }
+
     pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
         let vk = registry
             .get(self.body.root_did)
@@ -1831,26 +2421,24 @@ impl SignedRecoveryVeto {
         self.verify(vk)
     }
 
+    pub fn verify_agile_with_registry(&self, registry: &KeyRegistry) -> Result<(), CryptoError> {
+        let pk = registry
+            .get_agile(self.body.root_did)
+            .ok_or(CryptoError::UnknownSigner(self.body.root_did))?;
+        self.verify_agile(pk)
+    }
+
     #[must_use]
     pub fn to_symbolic(&self) -> RecoveryVeto {
         let mut sym = RecoveryVeto {
             root_did: self.body.root_did,
             epoch: self.body.epoch,
-            target_manifest_hash: self.body.target_manifest_cid.to_hash53(),
+            target_manifest_hash: Hash::from(self.body.target_manifest_cid),
             veto_checkpoint_epoch: self.body.veto_checkpoint_epoch,
             sig: Sig {
                 signer: self.body.root_did,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.signature[0],
-                    self.signature[1],
-                    self.signature[2],
-                    self.signature[3],
-                    self.signature[4],
-                    self.signature[5],
-                    self.signature[6],
-                    self.signature[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: self.signature_material().tag_u64(),
             },
         };
         sym.sig.payload_hash = recovery_veto_payload_hash(&sym);

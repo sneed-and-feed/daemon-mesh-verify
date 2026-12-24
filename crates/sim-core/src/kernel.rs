@@ -618,7 +618,7 @@ pub fn recovery_veto_sig_valid<O: VerifyOracle + ?Sized>(oracle: &O, v: &Recover
 pub fn valid_genesis_manifest<O: VerifyOracle + ?Sized>(oracle: &O, m: &RootManifest) -> bool {
     m.epoch == 0
         && m.prev_manifest_hash.is_none()
-        && m.successor_commitment != 0
+        && m.successor_commitment != Hash::ZERO
         && root_manifest_sig_valid(oracle, m)
 }
 
@@ -688,8 +688,8 @@ pub fn valid_root_transition<O: VerifyOracle + ?Sized, F: Fn(Did) -> Hash>(
             prev_root_sig,
         } => {
             *prev_epoch == prev.epoch
-                && prev.successor_commitment != 0
-                && new_manifest.successor_commitment != 0
+                && prev.successor_commitment != Hash::ZERO
+                && new_manifest.successor_commitment != Hash::ZERO
                 && prev.epoch.checked_add(1) == Some(new_manifest.epoch)
                 && new_manifest.prev_manifest_hash == Some(prev.manifest_hash)
                 && *revealed_key == new_manifest.root_did
@@ -726,8 +726,8 @@ pub fn valid_root_transition<O: VerifyOracle + ?Sized, F: Fn(Did) -> Hash>(
                 .checked_sub(*initiated_at_epoch)
                 .is_some_and(|elapsed| elapsed >= prev.recovery_delay_epochs);
             *prev_epoch == prev.epoch
-                && prev.successor_commitment != 0
-                && new_manifest.successor_commitment != 0
+                && prev.successor_commitment != Hash::ZERO
+                && new_manifest.successor_commitment != Hash::ZERO
                 && prev.epoch.checked_add(1) == Some(new_manifest.epoch)
                 && new_manifest.prev_manifest_hash == Some(prev.manifest_hash)
                 && !*vetoed
@@ -774,7 +774,7 @@ pub fn ingest_root_manifest<O: VerifyOracle + ?Sized>(
         next.root_equivocated = true;
         return (next, Some(ev));
     }
-    if root_manifest_sig_valid(oracle, m) && m.successor_commitment != 0 {
+    if root_manifest_sig_valid(oracle, m) && m.successor_commitment != Hash::ZERO {
         let mut next = st.clone();
         next.known_root_manifests.insert(0, m.clone());
         if m.epoch > st.active_root_epoch {

@@ -31,8 +31,13 @@ inductive SignedPayload where
       (vetoCheckpointEpoch : Nat)
   deriving Repr, DecidableEq
 
-private def fnvOffsetBasis : UInt64 := 14695981039346656037
-private def fnvPrime : UInt64 := 1099511628211
+private def fnvOffsetBasis : UInt64 := 0xcbf29ce484222325
+private def fnvPrime : UInt64 := 0x100000001b3
+
+private def fnvLane0Seed : UInt64 := fnvOffsetBasis -- 0xcbf29ce484222325
+private def fnvLane1Seed : UInt64 := 0x55c5e55dfb685f30 -- 0xcbf29ce484222325 ^^^ 0x9e3779b97f4a7c15
+private def fnvLane2Seed : UInt64 := 0x74aadb8998c6c69c -- 0xcbf29ce484222325 ^^^ 0xbf58476d1ce4e5b9
+private def fnvLane3Seed : UInt64 := 0x5f22d55f971332ce -- 0xcbf29ce484222325 ^^^ 0x94d049bb133111eb
 
 /-- Pure 8-bit structural XOR (zero axioms, bit-identical to `Nat.xor` on bytes). -/
 private def xorBits : Nat → Nat → Nat → Nat
@@ -52,54 +57,101 @@ def fnvMixU64 (acc v : UInt64) : UInt64 :=
 def fnvMixNat (acc : UInt64) (n : Nat) : UInt64 :=
   fnvMixU64 acc (UInt64.ofNat n)
 
-def fnvMixOptionNat (acc : UInt64) : Option Nat → UInt64
-  | none => fnvMixNat acc 0
-  | some n => fnvMixNat (fnvMixNat acc 1) n
+/-- Expand a 256-bit `Hash` into 4 big-endian 64-bit limbs `[limb0, limb1, limb2, limb3]`. -/
+def hashToLimbs (h : Hash) : List UInt64 :=
+  [ UInt64.ofNat ((h >>> 192) % 0x10000000000000000),
+    UInt64.ofNat ((h >>> 128) % 0x10000000000000000),
+    UInt64.ofNat ((h >>> 64) % 0x10000000000000000),
+    UInt64.ofNat (h % 0x10000000000000000) ]
 
-def fnvMixScope (acc : UInt64) (s : Scope) : UInt64 :=
-  s.foldl (fun st e => fnvMixNat (fnvMixNat st e.action) e.resourceMask) (fnvMixNat acc s.length)
+/-- Fold a word sequence through byte-wise little-endian 64-bit FNV-1a (`fnvMixU64`). -/
+def fnvFold (seed : UInt64) (words : List UInt64) : UInt64 :=
+  words.foldl fnvMixU64 seed
 
-def fnvMixNatList (acc : UInt64) (xs : List Nat) : UInt64 :=
-  xs.foldl fnvMixNat (fnvMixNat acc xs.length)
+/-- Deterministic 256-bit symbolic hash from a canonical `UInt64` word sequence using
+4 independent FNV-1a lanes packed big-endian into a 256-bit `Nat`.
+Mirrored bit-for-bit in Rust `sim-core/src/dolev_yao.rs`. -/
+def hash256FromWords (words : List UInt64) : Hash :=
+  let w0 := fnvFold fnvLane0Seed words
+  let w1 := fnvFold fnvLane1Seed words
+  let w2 := fnvFold fnvLane2Seed words
+  let w3 := fnvFold fnvLane3Seed words
+  (w0.toNat <<< 192) + (w1.toNat <<< 128) + (w2.toNat <<< 64) + w3.toNat
 
-def fnvMixGuardians (acc : UInt64) (gs : List GuardianEntry) : UInt64 :=
-  gs.foldl
-    (fun st g => fnvMixNat (fnvMixNat st g.did) (match g.gclass with | .Human => 1 | .Device => 2))
-    (fnvMixNat acc gs.length)
+def optionNatWords : Option Nat → List UInt64
+  | none => [UInt64.ofNat 0]
+  | some n => [UInt64.ofNat 1, UInt64.ofNat n]
 
-/-- Deterministic domain-separated 53-bit-safe FNV-1a hash of a `SignedPayload`.
+def optionHashWords : Option Hash → List UInt64
+  | none => [UInt64.ofNat 0]
+  | some h => UInt64.ofNat 1 :: hashToLimbs h
+
+def scopeWords (s : Scope) : List UInt64 :=
+  UInt64.ofNat s.length :: s.flatMap (fun e => [UInt64.ofNat e.action, UInt64.ofNat e.resourceMask])
+
+def natListWords (xs : List Nat) : List UInt64 :=
+  UInt64.ofNat xs.length :: xs.map UInt64.ofNat
+
+def hashListWords (hs : List Hash) : List UInt64 :=
+  UInt64.ofNat hs.length :: hs.flatMap hashToLimbs
+
+def guardianWords (gs : List GuardianEntry) : List UInt64 :=
+  UInt64.ofNat gs.length ::
+    gs.flatMap (fun g => [UInt64.ofNat g.did, UInt64.ofNat (match g.gclass with | .Human => 1 | .Device => 2)])
+
+/-- Canonical `UInt64` word serialization for a `SignedPayload`.
+Every `Hash` field expands via `hashToLimbs` into 4 big-endian 64-bit limbs. -/
+def payloadWords : SignedPayload → List UInt64
+  | .delegation cid issuer audience scope notBefore expiry parentCid =>
+      [UInt64.ofNat 1]
+      ++ hashToLimbs cid
+      ++ [UInt64.ofNat issuer, UInt64.ofNat audience]
+      ++ scopeWords scope
+      ++ [UInt64.ofNat notBefore, UInt64.ofNat expiry]
+      ++ optionHashWords parentCid
+  | .witness witness subject epochHash distanceCm timestamp =>
+      [UInt64.ofNat 2, UInt64.ofNat witness, UInt64.ofNat subject]
+      ++ hashToLimbs epochHash
+      ++ [UInt64.ofNat distanceCm, UInt64.ofNat timestamp]
+  | .epoch author seq parents timestamp rootHash =>
+      [UInt64.ofNat 3, UInt64.ofNat author, UInt64.ofNat seq]
+      ++ hashListWords parents
+      ++ [UInt64.ofNat timestamp]
+      ++ hashToLimbs rootHash
+  | .revocation targetCid targetDid issuer timestamp =>
+      [UInt64.ofNat 4]
+      ++ optionHashWords targetCid
+      ++ optionNatWords targetDid
+      ++ [UInt64.ofNat issuer, UInt64.ofNat timestamp]
+  | .userPresence authenticator subject challengeHash attestedAt userVerified =>
+      [UInt64.ofNat 5, UInt64.ofNat authenticator, UInt64.ofNat subject]
+      ++ hashToLimbs challengeHash
+      ++ [UInt64.ofNat attestedAt, UInt64.ofNat (if userVerified then 1 else 0)]
+  | .rootManifest epoch rootDid manifestHash prevManifestHash successorCommitment
+      guardians guardianThreshold carriedDevices recoveryDelayEpochs vetoCooldownEpochs =>
+      [UInt64.ofNat 6, UInt64.ofNat epoch, UInt64.ofNat rootDid]
+      ++ hashToLimbs manifestHash
+      ++ optionHashWords prevManifestHash
+      ++ hashToLimbs successorCommitment
+      ++ guardianWords guardians
+      ++ [UInt64.ofNat guardianThreshold]
+      ++ natListWords carriedDevices
+      ++ [UInt64.ofNat recoveryDelayEpochs, UInt64.ofNat vetoCooldownEpochs]
+  | .rootTransition prevEpoch nextEpoch newRootDid newManifestHash =>
+      [UInt64.ofNat 7, UInt64.ofNat prevEpoch, UInt64.ofNat nextEpoch, UInt64.ofNat newRootDid]
+      ++ hashToLimbs newManifestHash
+  | .guardianApproval guardian targetEpoch targetManifestHash =>
+      [UInt64.ofNat 8, UInt64.ofNat guardian, UInt64.ofNat targetEpoch]
+      ++ hashToLimbs targetManifestHash
+  | .recoveryVeto rootDid epoch targetManifestHash vetoCheckpointEpoch =>
+      [UInt64.ofNat 9, UInt64.ofNat rootDid, UInt64.ofNat epoch]
+      ++ hashToLimbs targetManifestHash
+      ++ [UInt64.ofNat vetoCheckpointEpoch]
+
+/-- Deterministic domain-separated full 256-bit 4-lane FNV-1a hash of a `SignedPayload`.
 Mirrored bit-for-bit in Rust `sim-core`. -/
 def payloadHash (p : SignedPayload) : Hash :=
-  let raw : UInt64 :=
-    match p with
-    | .delegation cid issuer audience scope notBefore expiry parentCid =>
-        fnvMixOptionNat
-          (fnvMixNat (fnvMixNat (fnvMixScope (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 1) cid) issuer) audience) scope) notBefore) expiry)
-          parentCid
-    | .witness witness subject epochHash distanceCm timestamp =>
-        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 2) witness) subject) epochHash) distanceCm) timestamp
-    | .epoch author seq parents timestamp rootHash =>
-        fnvMixNat (fnvMixNat (fnvMixNatList (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 3) author) seq) parents) timestamp) rootHash
-    | .revocation targetCid targetDid issuer timestamp =>
-        fnvMixNat (fnvMixNat (fnvMixOptionNat (fnvMixOptionNat (fnvMixNat fnvOffsetBasis 4) targetCid) targetDid) issuer) timestamp
-    | .userPresence authenticator subject challengeHash attestedAt userVerified =>
-        fnvMixNat
-          (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 5) authenticator) subject) challengeHash) attestedAt)
-          (if userVerified then 1 else 0)
-    | .rootManifest epoch rootDid manifestHash prevManifestHash successorCommitment
-        guardians guardianThreshold carriedDevices recoveryDelayEpochs vetoCooldownEpochs =>
-        let h := fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 6) epoch) rootDid) manifestHash
-        let h := fnvMixNat (fnvMixOptionNat h prevManifestHash) successorCommitment
-        let h := fnvMixNat (fnvMixGuardians h guardians) guardianThreshold
-        let h := fnvMixNatList h carriedDevices
-        fnvMixNat (fnvMixNat h recoveryDelayEpochs) vetoCooldownEpochs
-    | .rootTransition prevEpoch nextEpoch newRootDid newManifestHash =>
-        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 7) prevEpoch) nextEpoch) newRootDid) newManifestHash
-    | .guardianApproval guardian targetEpoch targetManifestHash =>
-        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 8) guardian) targetEpoch) targetManifestHash
-    | .recoveryVeto rootDid epoch targetManifestHash vetoCheckpointEpoch =>
-        fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat fnvOffsetBasis 9) rootDid) epoch) targetManifestHash) vetoCheckpointEpoch
-  raw.toNat % 0x20000000000000
+  hash256FromWords (payloadWords p)
 
 def delegationPayloadHash (d : Delegation) : Hash :=
   payloadHash (.delegation d.cid d.issuer d.audience d.scope d.notBefore d.expiry d.parentCid)
@@ -128,11 +180,11 @@ def guardianApprovalPayloadHash (a : GuardianApproval) : Hash :=
 def recoveryVetoPayloadHash (v : RecoveryVeto) : Hash :=
   payloadHash (.recoveryVeto v.rootDid v.epoch v.targetManifestHash v.vetoCheckpointEpoch)
 
-/-- Symbolic default successor commitment helper (mirrored in Rust `sim-core`).
+/-- Symbolic default 256-bit successor commitment helper (mirrored in Rust `sim-core`).
 Theorem 10 is parameterized over an abstract `commitFn : Did → Hash` and never relies
 on FNV-1a collision resistance. -/
 def successorCommitmentHash (successorDid : Did) : Hash :=
-  let h := (fnvMixNat (fnvMixNat fnvOffsetBasis 10) successorDid).toNat % 0x20000000000000
+  let h := hash256FromWords [UInt64.ofNat 10, UInt64.ofNat successorDid]
   if h == 0 then 1 else h
 
 /-- Executable symbolic signature verification oracle. -/

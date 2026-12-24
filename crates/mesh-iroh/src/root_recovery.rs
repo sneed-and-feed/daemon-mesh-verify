@@ -13,14 +13,18 @@ use std::sync::RwLock;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    Cid, CryptoError, DaemonKeypair, DenyReason, Did, GuardianClass, KeyRegistry, NodeState,
-    RootFaultEvidence, SignedGuardianApproval, SignedRecoveryVeto, WireError, blake3_cid,
-    to_dag_cbor, verify_ed25519, verify_successor_commitment,
+    AgileKeypair, Cid, CryptoError, DaemonKeypair, DenyReason, Did, GuardianClass, Hash,
+    KeyRegistry, NodeState, PublicKeyMaterial, RootFaultEvidence, SigAlg, SignatureMaterial,
+    SignedGuardianApproval, SignedRecoveryVeto, WireError, blake3_cid, to_dag_cbor, verify_agile,
+    verify_successor_commitment_agile,
 };
 use thiserror::Error;
 
 use crate::cache::CidCache;
-use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
+use crate::enrollment::{
+    EnrollmentError, RootTrustManifest, VerifiedTrustManifest, reconstruct_agile_pubkey,
+    split_agile_pubkey, split_agile_signature,
+};
 use crate::gossip::GossipKeyRing;
 use crate::rotation::KeyRotationLedger;
 
@@ -194,12 +198,14 @@ struct SuccessorRotationSigningBody {
     next_successor_commitment: Cid,
     new_manifest_cid: Cid,
     new_root_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_pubkey: Option<PublicKeyMaterial>,
 }
 
 /// Instant pre-committed owner-root successor rotation (`0` checkpoint delay).
 ///
-/// Reveals `successor_pubkey` opening the active manifest's mandatory BLAKE3
-/// `successor_commitment`, carries a fresh non-zero `next_successor_commitment`
+/// Reveals `successor_pubkey` (and optional `pq_pubkey`) opening the active manifest's
+/// mandatory BLAKE3 `successor_commitment`, carries a fresh non-zero `next_successor_commitment`
 /// and fully verified `new_manifest` (with rotated `mesh_gossip_key` and explicit
 /// re-signed `EnrollmentRecord` carry-forward), signed by the successor key and
 /// optionally counter-signed by the retiring root.
@@ -216,6 +222,12 @@ pub struct RootSuccessorRotation {
     pub sig_by_successor: [u8; 64],
     #[serde(with = "serde_opt_bytes_64")]
     pub sig_by_prev_root: Option<[u8; 64]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey: Option<PublicKeyMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig_by_successor: Option<SignatureMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig_by_prev_root: Option<SignatureMaterial>,
 }
 
 impl RootSuccessorRotation {
@@ -225,6 +237,7 @@ impl RootSuccessorRotation {
         successor_pubkey: [u8; 32],
         next_successor_commitment: Cid,
         new_manifest: &RootTrustManifest,
+        pq_pubkey: Option<&PublicKeyMaterial>,
     ) -> Result<(Cid, Vec<u8>), RootRecoveryError> {
         let new_manifest_cid = new_manifest.manifest_cid()?;
         let body = SuccessorRotationSigningBody {
@@ -234,13 +247,14 @@ impl RootSuccessorRotation {
             next_successor_commitment,
             new_manifest_cid,
             new_root_epoch: new_manifest.root_epoch,
+            pq_pubkey: pq_pubkey.cloned(),
         };
         let body_cbor = to_dag_cbor(&body)?;
         let cid = blake3_cid(DOMAIN_ROOT_SUCCESSOR_ROTATION, &body_cbor);
         Ok((cid, body_cbor))
     }
 
-    /// Sign an instant pre-committed successor rotation with `successor_keypair`.
+    /// Sign an instant pre-committed successor rotation with classic Ed25519 `successor_keypair`.
     pub fn sign(
         successor_keypair: &DaemonKeypair,
         prev_epoch: u64,
@@ -251,7 +265,7 @@ impl RootSuccessorRotation {
             return Err(RootRecoveryError::InvalidSuccessorCommitment);
         }
         let successor_pubkey = successor_keypair.public_key_bytes();
-        if new_manifest.root_pubkey != successor_pubkey {
+        if new_manifest.root_pubkey != successor_pubkey || new_manifest.pq_pubkey.is_some() {
             return Err(RootRecoveryError::SuccessorPubkeyMismatch);
         }
         let next_successor_commitment = new_manifest.successor_commitment;
@@ -261,6 +275,7 @@ impl RootSuccessorRotation {
             successor_pubkey,
             next_successor_commitment,
             &new_manifest,
+            None,
         )?;
         let sig_by_successor =
             successor_keypair.sign_bytes(DOMAIN_ROOT_SUCCESSOR_ROTATION, &cid, &body_cbor);
@@ -272,10 +287,56 @@ impl RootSuccessorRotation {
             new_manifest,
             sig_by_successor,
             sig_by_prev_root: None,
+            pq_pubkey: None,
+            pq_sig_by_successor: None,
+            pq_sig_by_prev_root: None,
         })
     }
 
-    /// Attach an optional retiring-root counter-signature for planned cooperative rotations.
+    /// Sign an instant pre-committed successor rotation with a crypto-agile `successor_keypair`
+    /// (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`), supporting Ed25519 -> PQ/hybrid transitions.
+    pub fn sign_agile(
+        successor_keypair: &AgileKeypair,
+        prev_epoch: u64,
+        prev_manifest_cid: Cid,
+        new_manifest: RootTrustManifest,
+    ) -> Result<Self, RootRecoveryError> {
+        if new_manifest.successor_commitment.0 == [0u8; 32] {
+            return Err(RootRecoveryError::InvalidSuccessorCommitment);
+        }
+        let revealed_pk = successor_keypair.public_key();
+        let manifest_pk = new_manifest.root_public_key()?;
+        if revealed_pk != manifest_pk {
+            return Err(RootRecoveryError::SuccessorPubkeyMismatch);
+        }
+        let (successor_pubkey, pq_pubkey) = split_agile_pubkey(revealed_pk);
+        let next_successor_commitment = new_manifest.successor_commitment;
+        let (cid, body_cbor) = Self::signing_material(
+            prev_epoch,
+            prev_manifest_cid,
+            successor_pubkey,
+            next_successor_commitment,
+            &new_manifest,
+            pq_pubkey.as_ref(),
+        )?;
+        let sig_mat =
+            successor_keypair.sign_bytes(DOMAIN_ROOT_SUCCESSOR_ROTATION, &cid, &body_cbor)?;
+        let (sig_by_successor, pq_sig_by_successor) = split_agile_signature(sig_mat);
+        Ok(Self {
+            prev_epoch,
+            prev_manifest_cid,
+            successor_pubkey,
+            next_successor_commitment,
+            new_manifest,
+            sig_by_successor,
+            sig_by_prev_root: None,
+            pq_pubkey,
+            pq_sig_by_successor,
+            pq_sig_by_prev_root: None,
+        })
+    }
+
+    /// Attach an optional classic Ed25519 retiring-root counter-signature for planned cooperative rotations.
     pub fn with_prev_root_countersig(
         mut self,
         prev_root_keypair: &DaemonKeypair,
@@ -286,9 +347,32 @@ impl RootSuccessorRotation {
             self.successor_pubkey,
             self.next_successor_commitment,
             &self.new_manifest,
+            self.pq_pubkey.as_ref(),
         )?;
         let sig = prev_root_keypair.sign_bytes(DOMAIN_ROOT_SUCCESSOR_ROTATION, &cid, &body_cbor);
         self.sig_by_prev_root = Some(sig);
+        self.pq_sig_by_prev_root = None;
+        Ok(self)
+    }
+
+    /// Attach an optional crypto-agile retiring-root counter-signature for planned cooperative rotations.
+    pub fn with_prev_root_countersig_agile(
+        mut self,
+        prev_root_keypair: &AgileKeypair,
+    ) -> Result<Self, RootRecoveryError> {
+        let (cid, body_cbor) = Self::signing_material(
+            self.prev_epoch,
+            self.prev_manifest_cid,
+            self.successor_pubkey,
+            self.next_successor_commitment,
+            &self.new_manifest,
+            self.pq_pubkey.as_ref(),
+        )?;
+        let sig_mat =
+            prev_root_keypair.sign_bytes(DOMAIN_ROOT_SUCCESSOR_ROTATION, &cid, &body_cbor)?;
+        let (sig64, pq_sig) = split_agile_signature(sig_mat);
+        self.sig_by_prev_root = if pq_sig.is_none() { Some(sig64) } else { None };
+        self.pq_sig_by_prev_root = pq_sig;
         Ok(self)
     }
 
@@ -324,44 +408,56 @@ impl RootSuccessorRotation {
         {
             return Err(RootRecoveryError::InvalidSuccessorCommitment);
         }
-        if self.successor_pubkey != self.new_manifest.root_pubkey {
+
+        let revealed_pk = reconstruct_agile_pubkey(
+            self.new_manifest.root_did,
+            self.successor_pubkey,
+            self.pq_pubkey.as_ref(),
+        )
+        .map_err(|e| RootRecoveryError::InvalidPublicKey(e.to_string()))?;
+        let manifest_pk = self.new_manifest.root_public_key()?;
+        if revealed_pk != manifest_pk {
             return Err(RootRecoveryError::SuccessorPubkeyMismatch);
         }
-        if !verify_successor_commitment(
-            &self.successor_pubkey,
-            &prev_manifest.successor_commitment(),
-        ) {
+        if !verify_successor_commitment_agile(&prev_manifest.successor_commitment(), &revealed_pk) {
             return Err(RootRecoveryError::SuccessorCommitmentMismatch);
         }
 
         let verified_new = self.new_manifest.verify()?;
 
-        let succ_vk = VerifyingKey::from_bytes(&self.successor_pubkey)
-            .map_err(|e| RootRecoveryError::InvalidPublicKey(e.to_string()))?;
         let (cid, body_cbor) = Self::signing_material(
             self.prev_epoch,
             self.prev_manifest_cid,
             self.successor_pubkey,
             self.next_successor_commitment,
             &self.new_manifest,
+            self.pq_pubkey.as_ref(),
         )?;
-        verify_ed25519(
-            &succ_vk,
+        let succ_sig = self
+            .pq_sig_by_successor
+            .clone()
+            .unwrap_or(SignatureMaterial::Ed25519(self.sig_by_successor));
+        verify_agile(
+            &revealed_pk,
             verified_new.root_did(),
             DOMAIN_ROOT_SUCCESSOR_ROTATION,
             &cid,
             &body_cbor,
-            &self.sig_by_successor,
+            &succ_sig,
         )?;
 
-        if let Some(prev_sig) = &self.sig_by_prev_root {
-            verify_ed25519(
-                &prev_manifest.root_verifying_key(),
+        let prev_sig_opt = self
+            .pq_sig_by_prev_root
+            .clone()
+            .or_else(|| self.sig_by_prev_root.map(SignatureMaterial::Ed25519));
+        if let Some(prev_sig) = prev_sig_opt {
+            verify_agile(
+                prev_manifest.root_public_key(),
                 prev_manifest.root_did(),
                 DOMAIN_ROOT_SUCCESSOR_ROTATION,
                 &cid,
                 &body_cbor,
-                prev_sig,
+                &prev_sig,
             )?;
         }
 
@@ -379,12 +475,14 @@ pub struct GuardianRecoveryProposal {
     pub new_manifest: RootTrustManifest,
     pub approvals: Vec<SignedGuardianApproval>,
     pub initiated_at_checkpoint_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey: Option<PublicKeyMaterial>,
 }
 
 impl GuardianRecoveryProposal {
     /// Verify `self` against `prev_manifest` and `(revoked_dids, equivocators)`, enforcing
     /// mandatory non-zero successor commitment, `>= guardian_threshold` distinct verified
-    /// guardians, AND mixed `Human` + `Device` guardian classes.
+    /// guardians (classic Ed25519 or PQ/hybrid), AND mixed `Human` + `Device` guardian classes.
     pub fn verify_against(
         &self,
         prev_manifest: &VerifiedTrustManifest,
@@ -414,6 +512,11 @@ impl GuardianRecoveryProposal {
         }
 
         let verified_new = self.new_manifest.verify()?;
+        if let Some(ref pq_pk) = self.pq_pubkey
+            && pq_pk != verified_new.root_public_key()
+        {
+            return Err(RootRecoveryError::SuccessorPubkeyMismatch);
+        }
         let target_cid = verified_new.manifest_cid();
 
         let mut verified_guardians = BTreeSet::new();
@@ -430,13 +533,13 @@ impl GuardianRecoveryProposal {
             if revoked_dids.contains(&g_did) || equivocators.contains(&g_did) {
                 continue;
             }
-            let Some(g_vk) = prev_manifest.guardian_key(g_did) else {
+            let Some(g_pk) = prev_manifest.guardian_public_key(g_did) else {
                 continue;
             };
             let Some(g_class) = prev_manifest.guardian_class(g_did) else {
                 continue;
             };
-            if approval.verify(g_vk).is_ok() && verified_guardians.insert(g_did) {
+            if approval.verify_agile(g_pk).is_ok() && verified_guardians.insert(g_did) {
                 match g_class {
                     GuardianClass::Human => has_human = true,
                     GuardianClass::Device => has_device = true,
@@ -474,6 +577,7 @@ pub struct PendingGuardianRecovery {
 }
 
 /// Authenticated single-step owner-root transition carried during split-brain partition healing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transition", rename_all = "camelCase")]
 pub enum RootTransitionBundle {
@@ -541,8 +645,10 @@ pub enum RootTransitionOutcome {
 #[derive(Debug, Clone)]
 pub struct RootTrustLedger {
     active_manifest: VerifiedTrustManifest,
+    active_root_alg: SigAlg,
     manifests_by_epoch: BTreeMap<u64, VerifiedTrustManifest>,
     historical_roots: BTreeMap<u64, (Did, VerifyingKey)>,
+    historical_root_pks: BTreeMap<u64, (Did, PublicKeyMaterial)>,
     pending_recovery: Option<PendingGuardianRecovery>,
     burned_recovery_cids: BTreeSet<Cid>,
     root_fault_evidence: Vec<RootFaultEvidence>,
@@ -554,19 +660,26 @@ impl RootTrustLedger {
     pub fn new(initial_manifest: VerifiedTrustManifest) -> Self {
         let mut manifests_by_epoch = BTreeMap::new();
         let mut historical_roots = BTreeMap::new();
+        let mut historical_root_pks = BTreeMap::new();
         let epoch = initial_manifest.root_epoch();
-        historical_roots.insert(
+        let active_root_alg = initial_manifest.root_sig_alg();
+        if let Some(vk) = initial_manifest.root_verifying_key() {
+            historical_roots.insert(epoch, (initial_manifest.root_did(), vk));
+        }
+        historical_root_pks.insert(
             epoch,
             (
                 initial_manifest.root_did(),
-                initial_manifest.root_verifying_key(),
+                initial_manifest.root_public_key().clone(),
             ),
         );
         manifests_by_epoch.insert(epoch, initial_manifest.clone());
         Self {
             active_manifest: initial_manifest,
+            active_root_alg,
             manifests_by_epoch,
             historical_roots,
+            historical_root_pks,
             pending_recovery: None,
             burned_recovery_cids: BTreeSet::new(),
             root_fault_evidence: Vec::new(),
@@ -583,9 +696,21 @@ impl RootTrustLedger {
         self.active_manifest.root_epoch()
     }
 
+    /// Return the active owner-root's signature algorithm (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    #[must_use]
+    pub const fn active_root_alg(&self) -> SigAlg {
+        self.active_root_alg
+    }
+
     #[must_use]
     pub const fn historical_roots(&self) -> &BTreeMap<u64, (Did, VerifyingKey)> {
         &self.historical_roots
+    }
+
+    /// Return historical crypto-agile owner-root public keys indexed by root epoch.
+    #[must_use]
+    pub const fn historical_root_pks(&self) -> &BTreeMap<u64, (Did, PublicKeyMaterial)> {
+        &self.historical_root_pks
     }
 
     #[must_use]
@@ -609,10 +734,16 @@ impl RootTrustLedger {
         }
     }
 
-    /// Snapshot the historical root key map for lock-free bundle evaluation.
+    /// Snapshot the historical classic Ed25519 root key map for lock-free bundle evaluation.
     #[must_use]
     pub fn historical_roots_snapshot(&self) -> BTreeMap<u64, (Did, VerifyingKey)> {
         self.historical_roots.clone()
+    }
+
+    /// Snapshot the historical crypto-agile root key map for lock-free bundle evaluation.
+    #[must_use]
+    pub fn historical_root_pks_snapshot(&self) -> BTreeMap<u64, (Did, PublicKeyMaterial)> {
+        self.historical_root_pks.clone()
     }
 }
 
@@ -621,8 +752,8 @@ pub fn sync_state_from_manifest(state: &mut NodeState, manifest: &VerifiedTrustM
     state.trusted_witnesses = manifest.trusted_witnesses().to_vec();
     state.trusted_authenticators = manifest.trusted_authenticators().to_vec();
     state.active_root_epoch = manifest.root_epoch();
-    state.active_manifest_hash = manifest.manifest_cid().to_hash53();
-    state.active_successor_commitment = manifest.successor_commitment().to_hash53().max(1);
+    state.active_manifest_hash = Hash::from(manifest.manifest_cid());
+    state.active_successor_commitment = Hash::from(manifest.successor_commitment());
     state.recovery_delay_epochs = manifest.recovery_delay_epochs();
     state.veto_cooldown_epochs = manifest.veto_cooldown_epochs();
     let sym = manifest.to_symbolic_root_manifest();
@@ -656,13 +787,17 @@ fn activate_verified_manifest(
     // Identify omitted devices so we can drop them and evict their cached public keys.
     let mut dropped_dids = Vec::new();
     let mut evicted_cache = 0usize;
-    if prev_manifest.root_pubkey() != new_manifest.root_pubkey() {
-        evicted_cache += cache.evict_referencing_pubkey(&prev_manifest.root_pubkey());
+    if prev_manifest.root_public_key() != new_manifest.root_public_key() {
+        evicted_cache += cache.evict_referencing_agile_pubkey(prev_manifest.root_public_key());
     }
     for old_rec in prev_manifest.enrollments() {
         if !new_dids.contains(&old_rec.did) {
             dropped_dids.push(old_rec.did);
-            evicted_cache += cache.evict_referencing_pubkey(&old_rec.pubkey);
+            if let Ok(old_pk) = old_rec.device_public_key() {
+                evicted_cache += cache.evict_referencing_agile_pubkey(&old_pk);
+            } else {
+                evicted_cache += cache.evict_referencing_pubkey(&old_rec.pubkey);
+            }
         }
     }
     dropped_dids.sort_unstable();
@@ -689,14 +824,23 @@ fn activate_verified_manifest(
 
     // Record in RootTrustLedger.
     let epoch = new_manifest.root_epoch();
-    root_ledger.historical_roots.insert(
+    if let Some(vk) = new_manifest.root_verifying_key() {
+        root_ledger
+            .historical_roots
+            .insert(epoch, (new_manifest.root_did(), vk));
+    }
+    root_ledger.historical_root_pks.insert(
         epoch,
-        (new_manifest.root_did(), new_manifest.root_verifying_key()),
+        (
+            new_manifest.root_did(),
+            new_manifest.root_public_key().clone(),
+        ),
     );
     root_ledger
         .manifests_by_epoch
         .insert(epoch, new_manifest.clone());
     root_ledger.pending_recovery = None;
+    root_ledger.active_root_alg = new_manifest.root_sig_alg();
     root_ledger.active_manifest = new_manifest;
 
     (dropped_dids, evicted_cache)
@@ -752,8 +896,8 @@ pub fn apply_successor_rotation(
             state.root_equivocated = true;
             let evidence = RootFaultEvidence {
                 epoch: target_epoch,
-                manifest_hash1: existing_at_target.manifest_cid().to_hash53(),
-                manifest_hash2: verified_cand.manifest_cid().to_hash53(),
+                manifest_hash1: Hash::from(existing_at_target.manifest_cid()),
+                manifest_hash2: Hash::from(verified_cand.manifest_cid()),
                 root_did: verified_cand.root_did(),
             };
             root_ledger.record_fault_evidence(evidence);
@@ -997,13 +1141,13 @@ pub fn apply_recovery_veto(
         return Err(RootRecoveryError::NoPendingRecovery);
     }
 
-    let (active_root_did, active_root_epoch, active_manifest_hash, active_root_vk) = {
+    let (active_root_did, active_root_epoch, active_manifest_hash, active_root_pk) = {
         let active = &root_ledger.active_manifest;
         (
             active.root_did(),
             active.root_epoch(),
-            active.manifest_cid().to_hash53(),
-            active.root_verifying_key(),
+            Hash::from(active.manifest_cid()),
+            active.root_public_key().clone(),
         )
     };
     if veto.body.root_did != active_root_did
@@ -1022,7 +1166,7 @@ pub fn apply_recovery_veto(
         return Err(RootRecoveryError::ChallengeWindowElapsed);
     }
 
-    veto.verify(&active_root_vk)?;
+    veto.verify_agile(&active_root_pk)?;
 
     let effective_veto_epoch = veto
         .body
@@ -1042,7 +1186,7 @@ pub fn apply_recovery_veto(
     let evidence = RootFaultEvidence {
         epoch: active_root_epoch,
         manifest_hash1: active_manifest_hash,
-        manifest_hash2: pending.target_manifest_cid.to_hash53(),
+        manifest_hash2: Hash::from(pending.target_manifest_cid),
         root_did: active_root_did,
     };
     root_ledger.record_fault_evidence(evidence);
@@ -1092,16 +1236,16 @@ pub fn ingest_root_manifest(
         // Confirm `candidate` originates from the same root key or a successor key
         // cryptographically pre-committed by the stored parent manifest so unrelated
         // external keypairs cannot trigger false equivocation.
-        let same_root_key = verified.root_pubkey() == existing.root_pubkey();
+        let same_root_key = verified.root_public_key() == existing.root_public_key();
         let parent_committed_successor = cand_epoch > 0
             && root_ledger
                 .manifests_by_epoch
                 .get(&(cand_epoch - 1))
                 .is_some_and(|parent| {
                     verified.prev_manifest_cid() == Some(parent.manifest_cid())
-                        && verify_successor_commitment(
-                            &verified.root_pubkey(),
+                        && verify_successor_commitment_agile(
                             &parent.successor_commitment(),
+                            verified.root_public_key(),
                         )
                 });
         if !same_root_key && !parent_committed_successor {
@@ -1111,8 +1255,8 @@ pub fn ingest_root_manifest(
         state.root_equivocated = true;
         let evidence = RootFaultEvidence {
             epoch: cand_epoch,
-            manifest_hash1: existing.manifest_cid().to_hash53(),
-            manifest_hash2: verified.manifest_cid().to_hash53(),
+            manifest_hash1: Hash::from(existing.manifest_cid()),
+            manifest_hash2: Hash::from(verified.manifest_cid()),
             root_did: verified.root_did(),
         };
         root_ledger.record_fault_evidence(evidence);
@@ -1225,8 +1369,8 @@ pub fn heal_partition_with_transitions(
                     state.root_equivocated = true;
                     let evidence = RootFaultEvidence {
                         epoch: target_epoch,
-                        manifest_hash1: existing.manifest_cid().to_hash53(),
-                        manifest_hash2: verified_cand.manifest_cid().to_hash53(),
+                        manifest_hash1: Hash::from(existing.manifest_cid()),
+                        manifest_hash2: Hash::from(verified_cand.manifest_cid()),
                         root_did: verified_cand.root_did(),
                     };
                     root_ledger.record_fault_evidence(evidence);
@@ -1417,8 +1561,8 @@ mod tests {
             max_witness_age_sec: 60,
             max_presence_age_sec: 60,
             active_root_epoch: 1,
-            active_manifest_hash: verified_m1.manifest_cid().to_hash53(),
-            active_successor_commitment: verified_m1.successor_commitment().to_hash53(),
+            active_manifest_hash: Hash::from(verified_m1.manifest_cid()),
+            active_successor_commitment: Hash::from(verified_m1.successor_commitment()),
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,

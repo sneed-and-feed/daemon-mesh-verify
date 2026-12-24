@@ -7,9 +7,15 @@ use crate::types::{
     UserPresenceAttestation, WitnessReceipt,
 };
 
-const FNV_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
-const FNV_PRIME: u64 = 1_099_511_628_211;
-const HASH_MASK_53: u64 = 0x001F_FFFF_FFFF_FFFF;
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+const LANE_SEEDS: [u64; 4] = [
+    FNV_OFFSET_BASIS,                         // 0xcbf29ce484222325
+    FNV_OFFSET_BASIS ^ 0x9e37_79b9_7f4a_7c15, // 0x55c5e55dfb685f30
+    FNV_OFFSET_BASIS ^ 0xbf58_476d_1ce4_e5b9, // 0x74aadb8998c6c69c
+    FNV_OFFSET_BASIS ^ 0x94d0_49bb_1331_11eb, // 0x5f22d55f971332ce
+];
 
 /// Signable protocol payloads mirroring `DaemonSpec.SignedPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,52 +100,117 @@ const fn fnv_mix_u64(acc: u64, v: u64) -> u64 {
     (h6 ^ ((v >> 56) & 0xFF)).wrapping_mul(FNV_PRIME)
 }
 
-#[inline]
-#[must_use]
-const fn fnv_mix_option_u64(acc: u64, v: Option<u64>) -> u64 {
-    match v {
-        None => fnv_mix_u64(acc, 0),
-        Some(n) => fnv_mix_u64(fnv_mix_u64(acc, 1), n),
+#[derive(Clone, Copy)]
+struct Fnv256State([u64; 4]);
+
+impl Fnv256State {
+    #[inline]
+    #[must_use]
+    const fn new() -> Self {
+        Self(LANE_SEEDS)
+    }
+
+    #[inline]
+    #[must_use]
+    const fn mix_u64(self, v: u64) -> Self {
+        Self([
+            fnv_mix_u64(self.0[0], v),
+            fnv_mix_u64(self.0[1], v),
+            fnv_mix_u64(self.0[2], v),
+            fnv_mix_u64(self.0[3], v),
+        ])
+    }
+
+    #[inline]
+    #[must_use]
+    const fn mix_hash(self, h: Hash) -> Self {
+        let limbs = h.to_be_limbs();
+        self.mix_u64(limbs[0])
+            .mix_u64(limbs[1])
+            .mix_u64(limbs[2])
+            .mix_u64(limbs[3])
+    }
+
+    #[inline]
+    #[must_use]
+    const fn mix_option_u64(self, v: Option<u64>) -> Self {
+        match v {
+            None => self.mix_u64(0),
+            Some(n) => self.mix_u64(1).mix_u64(n),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn mix_option_hash(self, h: Option<Hash>) -> Self {
+        match h {
+            None => self.mix_u64(0),
+            Some(val) => self.mix_u64(1).mix_hash(val),
+        }
+    }
+
+    #[must_use]
+    fn mix_scope(self, scope: &[ScopeEntry]) -> Self {
+        let mut s = self.mix_u64(scope.len() as u64);
+        for entry in scope {
+            s = s.mix_u64(entry.action).mix_u64(entry.resource_mask);
+        }
+        s
+    }
+
+    #[must_use]
+    fn mix_u64_slice(self, xs: &[u64]) -> Self {
+        let mut s = self.mix_u64(xs.len() as u64);
+        for &x in xs {
+            s = s.mix_u64(x);
+        }
+        s
+    }
+
+    #[must_use]
+    fn mix_hash_slice(self, hs: &[Hash]) -> Self {
+        let mut s = self.mix_u64(hs.len() as u64);
+        for &h in hs {
+            s = s.mix_hash(h);
+        }
+        s
+    }
+
+    #[must_use]
+    fn mix_guardians(self, gs: &[GuardianEntry]) -> Self {
+        let mut s = self.mix_u64(gs.len() as u64);
+        for g in gs {
+            let tag = match g.gclass {
+                GuardianClass::Human => 1,
+                GuardianClass::Device => 2,
+            };
+            s = s.mix_u64(g.did).mix_u64(tag);
+        }
+        s
+    }
+
+    #[inline]
+    #[must_use]
+    const fn finalize(self) -> Hash {
+        Hash::from_be_limbs(self.0)
     }
 }
 
+/// Deterministic 256-bit 4-lane FNV-1a hash over a sequence of `u64` words,
+/// mirroring `DaemonSpec.hash256FromWords` bit-for-bit.
 #[must_use]
-fn fnv_mix_scope(acc: u64, scope: &[ScopeEntry]) -> u64 {
-    let mut h = fnv_mix_u64(acc, scope.len() as u64);
-    for entry in scope {
-        h = fnv_mix_u64(h, entry.action);
-        h = fnv_mix_u64(h, entry.resource_mask);
+pub fn hash256_from_words(words: &[u64]) -> Hash {
+    let mut s = Fnv256State::new();
+    for &w in words {
+        s = s.mix_u64(w);
     }
-    h
+    s.finalize()
 }
 
-#[must_use]
-fn fnv_mix_u64_slice(acc: u64, xs: &[u64]) -> u64 {
-    let mut h = fnv_mix_u64(acc, xs.len() as u64);
-    for &x in xs {
-        h = fnv_mix_u64(h, x);
-    }
-    h
-}
-
-#[must_use]
-fn fnv_mix_guardians(acc: u64, gs: &[GuardianEntry]) -> u64 {
-    let mut h = fnv_mix_u64(acc, gs.len() as u64);
-    for g in gs {
-        h = fnv_mix_u64(h, g.did);
-        let tag = match g.gclass {
-            GuardianClass::Human => 1,
-            GuardianClass::Device => 2,
-        };
-        h = fnv_mix_u64(h, tag);
-    }
-    h
-}
-
-/// Deterministic domain-separated symbolic hash matching `DaemonSpec.payloadHash` bit-for-bit.
+/// Deterministic domain-separated 256-bit symbolic hash matching `DaemonSpec.payloadHash` bit-for-bit.
 #[must_use]
 pub fn payload_hash(payload: &SignedPayload<'_>) -> Hash {
-    let raw = match *payload {
+    let state = match *payload {
         SignedPayload::Delegation {
             cid,
             issuer,
@@ -148,70 +219,65 @@ pub fn payload_hash(payload: &SignedPayload<'_>) -> Hash {
             not_before,
             expiry,
             parent_cid,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 1);
-            let h = fnv_mix_u64(h, cid);
-            let h = fnv_mix_u64(h, issuer);
-            let h = fnv_mix_u64(h, audience);
-            let h = fnv_mix_scope(h, scope);
-            let h = fnv_mix_u64(h, not_before);
-            let h = fnv_mix_u64(h, expiry);
-            fnv_mix_option_u64(h, parent_cid)
-        }
+        } => Fnv256State::new()
+            .mix_u64(1)
+            .mix_hash(cid)
+            .mix_u64(issuer)
+            .mix_u64(audience)
+            .mix_scope(scope)
+            .mix_u64(not_before)
+            .mix_u64(expiry)
+            .mix_option_hash(parent_cid),
         SignedPayload::Witness {
             witness,
             subject,
             epoch_hash,
             distance_cm,
             timestamp,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 2);
-            let h = fnv_mix_u64(h, witness);
-            let h = fnv_mix_u64(h, subject);
-            let h = fnv_mix_u64(h, epoch_hash);
-            let h = fnv_mix_u64(h, distance_cm);
-            fnv_mix_u64(h, timestamp)
-        }
+        } => Fnv256State::new()
+            .mix_u64(2)
+            .mix_u64(witness)
+            .mix_u64(subject)
+            .mix_hash(epoch_hash)
+            .mix_u64(distance_cm)
+            .mix_u64(timestamp),
         SignedPayload::Epoch {
             author,
             seq,
             parents,
             timestamp,
             root_hash,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 3);
-            let h = fnv_mix_u64(h, author);
-            let h = fnv_mix_u64(h, seq);
-            let h = fnv_mix_u64_slice(h, parents);
-            let h = fnv_mix_u64(h, timestamp);
-            fnv_mix_u64(h, root_hash)
-        }
+        } => Fnv256State::new()
+            .mix_u64(3)
+            .mix_u64(author)
+            .mix_u64(seq)
+            .mix_hash_slice(parents)
+            .mix_u64(timestamp)
+            .mix_hash(root_hash),
         SignedPayload::Revocation {
             target_cid,
             target_did,
             issuer,
             timestamp,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 4);
-            let h = fnv_mix_option_u64(h, target_cid);
-            let h = fnv_mix_option_u64(h, target_did);
-            let h = fnv_mix_u64(h, issuer);
-            fnv_mix_u64(h, timestamp)
-        }
+        } => Fnv256State::new()
+            .mix_u64(4)
+            .mix_option_hash(target_cid)
+            .mix_option_u64(target_did)
+            .mix_u64(issuer)
+            .mix_u64(timestamp),
         SignedPayload::UserPresence {
             authenticator,
             subject,
             challenge_hash,
             attested_at,
             user_verified,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 5);
-            let h = fnv_mix_u64(h, authenticator);
-            let h = fnv_mix_u64(h, subject);
-            let h = fnv_mix_u64(h, challenge_hash);
-            let h = fnv_mix_u64(h, attested_at);
-            fnv_mix_u64(h, u64::from(user_verified))
-        }
+        } => Fnv256State::new()
+            .mix_u64(5)
+            .mix_u64(authenticator)
+            .mix_u64(subject)
+            .mix_hash(challenge_hash)
+            .mix_u64(attested_at)
+            .mix_u64(u64::from(user_verified)),
         SignedPayload::RootManifest {
             epoch,
             root_did,
@@ -223,55 +289,51 @@ pub fn payload_hash(payload: &SignedPayload<'_>) -> Hash {
             carried_devices,
             recovery_delay_epochs,
             veto_cooldown_epochs,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 6);
-            let h = fnv_mix_u64(h, epoch);
-            let h = fnv_mix_u64(h, root_did);
-            let h = fnv_mix_u64(h, manifest_hash);
-            let h = fnv_mix_option_u64(h, prev_manifest_hash);
-            let h = fnv_mix_u64(h, successor_commitment);
-            let h = fnv_mix_guardians(h, guardians);
-            let h = fnv_mix_u64(h, guardian_threshold);
-            let h = fnv_mix_u64_slice(h, carried_devices);
-            let h = fnv_mix_u64(h, recovery_delay_epochs);
-            fnv_mix_u64(h, veto_cooldown_epochs)
-        }
+        } => Fnv256State::new()
+            .mix_u64(6)
+            .mix_u64(epoch)
+            .mix_u64(root_did)
+            .mix_hash(manifest_hash)
+            .mix_option_hash(prev_manifest_hash)
+            .mix_hash(successor_commitment)
+            .mix_guardians(guardians)
+            .mix_u64(guardian_threshold)
+            .mix_u64_slice(carried_devices)
+            .mix_u64(recovery_delay_epochs)
+            .mix_u64(veto_cooldown_epochs),
         SignedPayload::RootTransition {
             prev_epoch,
             next_epoch,
             new_root_did,
             new_manifest_hash,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 7);
-            let h = fnv_mix_u64(h, prev_epoch);
-            let h = fnv_mix_u64(h, next_epoch);
-            let h = fnv_mix_u64(h, new_root_did);
-            fnv_mix_u64(h, new_manifest_hash)
-        }
+        } => Fnv256State::new()
+            .mix_u64(7)
+            .mix_u64(prev_epoch)
+            .mix_u64(next_epoch)
+            .mix_u64(new_root_did)
+            .mix_hash(new_manifest_hash),
         SignedPayload::GuardianApproval {
             guardian,
             target_epoch,
             target_manifest_hash,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 8);
-            let h = fnv_mix_u64(h, guardian);
-            let h = fnv_mix_u64(h, target_epoch);
-            fnv_mix_u64(h, target_manifest_hash)
-        }
+        } => Fnv256State::new()
+            .mix_u64(8)
+            .mix_u64(guardian)
+            .mix_u64(target_epoch)
+            .mix_hash(target_manifest_hash),
         SignedPayload::RecoveryVeto {
             root_did,
             epoch,
             target_manifest_hash,
             veto_checkpoint_epoch,
-        } => {
-            let h = fnv_mix_u64(FNV_OFFSET_BASIS, 9);
-            let h = fnv_mix_u64(h, root_did);
-            let h = fnv_mix_u64(h, epoch);
-            let h = fnv_mix_u64(h, target_manifest_hash);
-            fnv_mix_u64(h, veto_checkpoint_epoch)
-        }
+        } => Fnv256State::new()
+            .mix_u64(9)
+            .mix_u64(root_did)
+            .mix_u64(epoch)
+            .mix_hash(target_manifest_hash)
+            .mix_u64(veto_checkpoint_epoch),
     };
-    raw & HASH_MASK_53
+    state.finalize()
 }
 
 #[must_use]
@@ -394,8 +456,30 @@ pub fn recovery_veto_payload_hash(v: &RecoveryVeto) -> Hash {
 /// Symbolic default successor commitment helper mirroring `DaemonSpec.successorCommitmentHash`.
 #[must_use]
 pub const fn successor_commitment_hash(successor_did: Did) -> Hash {
-    let h = fnv_mix_u64(fnv_mix_u64(FNV_OFFSET_BASIS, 10), successor_did) & HASH_MASK_53;
-    if h == 0 { 1 } else { h }
+    let h = Fnv256State::new()
+        .mix_u64(10)
+        .mix_u64(successor_did)
+        .finalize();
+    if h.is_zero() { Hash::ONE } else { h }
+}
+
+/// Deterministic symbolic hash for a key-rotation record mirroring `DaemonSpec.keyRotationPayloadHash`.
+#[must_use]
+pub const fn key_rotation_payload_hash(
+    did: Did,
+    seq: SeqNo,
+    old_pubkey: u64,
+    new_pubkey: u64,
+    timestamp: Timestamp,
+) -> Hash {
+    Fnv256State::new()
+        .mix_u64(11)
+        .mix_u64(did)
+        .mix_u64(seq)
+        .mix_u64(old_pubkey)
+        .mix_u64(new_pubkey)
+        .mix_u64(timestamp)
+        .finalize()
 }
 
 /// Symbolic or cryptographic signature verification oracle.

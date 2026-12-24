@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sim_core::{Cid, Did, KeyRegistry, WireError, from_dag_cbor, to_dag_cbor};
+use sim_core::{Cid, Did, KeyRegistry, PublicKeyMaterial, WireError, from_dag_cbor, to_dag_cbor};
 use thiserror::Error;
 
 /// Strict upper bound on cached content-addressed blobs per node.
@@ -24,11 +24,11 @@ pub enum CacheError {
     },
     #[error("DAG-CBOR decode/encode error for cached blob: {0}")]
     Cbor(#[from] WireError),
-    #[error("invalid Ed25519 verifying key in cached blob for DID {did}: {reason}")]
+    #[error("invalid public key in cached blob for DID {did}: {reason}")]
     InvalidPublicKey { did: Did, reason: String },
     #[error("hydrated key for DID {did} conflicts with trusted KeyRegistry entry")]
     ConflictingKeyBinding { did: Did },
-    #[error("missing Ed25519 verifying key in KeyRegistry for DID {0}")]
+    #[error("missing verifying key in KeyRegistry for DID {0}")]
     MissingRegistryKey(Did),
     #[error("cache capacity must be non-zero")]
     ZeroCapacity,
@@ -42,30 +42,101 @@ pub enum CachedArtifact {
     IssuerCard {
         did: Did,
         public_key: serde_bytes::ByteBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_public_key: Option<PublicKeyMaterial>,
     },
     /// Sorted witness set public key bindings (referenced by `witness_set_cid`).
     WitnessSet { witnesses: Vec<WitnessKeyEntry> },
 }
 
-/// Single `(did, Ed25519 public key)` entry inside `CachedArtifact::WitnessSet`.
+/// Single `(did, public key)` entry inside `CachedArtifact::WitnessSet`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WitnessKeyEntry {
     pub did: Did,
     pub public_key: serde_bytes::ByteBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public_key: Option<PublicKeyMaterial>,
+}
+
+fn decode_agile_entry(
+    did: Did,
+    public_key: &[u8],
+    pq_public_key: Option<&PublicKeyMaterial>,
+) -> Result<PublicKeyMaterial, CacheError> {
+    if let Some(pk) = pq_public_key {
+        pk.validate().map_err(|e| CacheError::InvalidPublicKey {
+            did,
+            reason: e.to_string(),
+        })?;
+        match pk {
+            PublicKeyMaterial::Ed25519(bytes) => {
+                if public_key != bytes {
+                    return Err(CacheError::InvalidPublicKey {
+                        did,
+                        reason: "classic public_key bytes mismatch pq_public_key".to_owned(),
+                    });
+                }
+            }
+            PublicKeyMaterial::HybridEd25519MlDsa44 { ed25519, .. } => {
+                if public_key != ed25519 {
+                    return Err(CacheError::InvalidPublicKey {
+                        did,
+                        reason: "hybrid ed25519 prefix mismatch".to_owned(),
+                    });
+                }
+            }
+            PublicKeyMaterial::MlDsa44(_) => {}
+        }
+        return Ok(pk.clone());
+    }
+    let bytes: [u8; 32] = public_key
+        .try_into()
+        .map_err(|_| CacheError::InvalidPublicKey {
+            did,
+            reason: format!("expected 32 bytes, got {}", public_key.len()),
+        })?;
+    let _ = VerifyingKey::from_bytes(&bytes).map_err(|e| CacheError::InvalidPublicKey {
+        did,
+        reason: e.to_string(),
+    })?;
+    Ok(PublicKeyMaterial::Ed25519(bytes))
 }
 
 impl CachedArtifact {
-    /// Construct a canonical `IssuerCard` artifact for `(did, verifying_key)`.
+    /// Construct a canonical classic Ed25519 `IssuerCard` artifact for `(did, verifying_key)`.
     #[must_use]
     pub fn issuer_card(did: Did, vk: &VerifyingKey) -> Self {
         Self::IssuerCard {
             did,
             public_key: serde_bytes::ByteBuf::from(vk.to_bytes().to_vec()),
+            pq_public_key: None,
         }
     }
 
-    /// Construct a deterministically sorted, deduplicated `WitnessSet` artifact.
+    /// Construct a crypto-agile `IssuerCard` artifact (classic Ed25519 CBOR bytes preserved when `Ed25519`).
+    #[must_use]
+    pub fn issuer_card_agile(did: Did, pk: &PublicKeyMaterial) -> Self {
+        match pk {
+            PublicKeyMaterial::Ed25519(bytes) => Self::IssuerCard {
+                did,
+                public_key: serde_bytes::ByteBuf::from(bytes.to_vec()),
+                pq_public_key: None,
+            },
+            PublicKeyMaterial::HybridEd25519MlDsa44 { ed25519, .. } => Self::IssuerCard {
+                did,
+                public_key: serde_bytes::ByteBuf::from(ed25519.to_vec()),
+                pq_public_key: Some(pk.clone()),
+            },
+            PublicKeyMaterial::MlDsa44(_) => Self::IssuerCard {
+                did,
+                public_key: serde_bytes::ByteBuf::from(vec![0u8; 32]),
+                pq_public_key: Some(pk.clone()),
+            },
+        }
+    }
+
+    /// Construct a deterministically sorted, deduplicated classic Ed25519 `WitnessSet` artifact.
     #[must_use]
     pub fn witness_set(entries: &BTreeMap<Did, VerifyingKey>) -> Self {
         let witnesses = entries
@@ -73,6 +144,33 @@ impl CachedArtifact {
             .map(|(&did, vk)| WitnessKeyEntry {
                 did,
                 public_key: serde_bytes::ByteBuf::from(vk.to_bytes().to_vec()),
+                pq_public_key: None,
+            })
+            .collect();
+        Self::WitnessSet { witnesses }
+    }
+
+    /// Construct a deterministically sorted, deduplicated crypto-agile `WitnessSet` artifact.
+    #[must_use]
+    pub fn witness_set_agile(entries: &BTreeMap<Did, PublicKeyMaterial>) -> Self {
+        let witnesses = entries
+            .iter()
+            .map(|(&did, pk)| match pk {
+                PublicKeyMaterial::Ed25519(bytes) => WitnessKeyEntry {
+                    did,
+                    public_key: serde_bytes::ByteBuf::from(bytes.to_vec()),
+                    pq_public_key: None,
+                },
+                PublicKeyMaterial::HybridEd25519MlDsa44 { ed25519, .. } => WitnessKeyEntry {
+                    did,
+                    public_key: serde_bytes::ByteBuf::from(ed25519.to_vec()),
+                    pq_public_key: Some(pk.clone()),
+                },
+                PublicKeyMaterial::MlDsa44(_) => WitnessKeyEntry {
+                    did,
+                    public_key: serde_bytes::ByteBuf::from(vec![0u8; 32]),
+                    pq_public_key: Some(pk.clone()),
+                },
             })
             .collect();
         Self::WitnessSet { witnesses }
@@ -95,46 +193,54 @@ impl CachedArtifact {
             });
         }
         let artifact: Self = from_dag_cbor(raw_blob)?;
-        // Validate every embedded Ed25519 key parses cleanly.
-        let _ = artifact.extract_keys()?;
+        // Validate every embedded key (Ed25519 or PQ/hybrid) parses cleanly.
+        let _ = artifact.extract_agile_keys()?;
         Ok(artifact)
     }
 
-    /// Extract `(Did, VerifyingKey)` pairs from this artifact.
+    /// Extract classic Ed25519 `(Did, VerifyingKey)` pairs from this artifact.
     pub fn extract_keys(&self) -> Result<BTreeMap<Did, VerifyingKey>, CacheError> {
+        let agile = self.extract_agile_keys()?;
+        let mut out = BTreeMap::new();
+        for (did, pk) in agile {
+            let bytes = pk
+                .ed25519_bytes()
+                .ok_or_else(|| CacheError::InvalidPublicKey {
+                    did,
+                    reason: format!(
+                        "key algorithm {} has no Ed25519 component",
+                        pk.alg().as_str()
+                    ),
+                })?;
+            let vk = VerifyingKey::from_bytes(bytes).map_err(|e| CacheError::InvalidPublicKey {
+                did,
+                reason: e.to_string(),
+            })?;
+            out.insert(did, vk);
+        }
+        Ok(out)
+    }
+
+    /// Extract crypto-agile `(Did, PublicKeyMaterial)` pairs from this artifact.
+    pub fn extract_agile_keys(&self) -> Result<BTreeMap<Did, PublicKeyMaterial>, CacheError> {
         let mut out = BTreeMap::new();
         match self {
-            Self::IssuerCard { did, public_key } => {
-                let bytes: [u8; 32] =
-                    public_key
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| CacheError::InvalidPublicKey {
-                            did: *did,
-                            reason: format!("expected 32 bytes, got {}", public_key.len()),
-                        })?;
-                let vk =
-                    VerifyingKey::from_bytes(&bytes).map_err(|e| CacheError::InvalidPublicKey {
-                        did: *did,
-                        reason: e.to_string(),
-                    })?;
-                out.insert(*did, vk);
+            Self::IssuerCard {
+                did,
+                public_key,
+                pq_public_key,
+            } => {
+                let pk = decode_agile_entry(*did, public_key.as_slice(), pq_public_key.as_ref())?;
+                out.insert(*did, pk);
             }
             Self::WitnessSet { witnesses } => {
                 for entry in witnesses {
-                    let bytes: [u8; 32] = entry.public_key.as_slice().try_into().map_err(|_| {
-                        CacheError::InvalidPublicKey {
-                            did: entry.did,
-                            reason: format!("expected 32 bytes, got {}", entry.public_key.len()),
-                        }
-                    })?;
-                    let vk = VerifyingKey::from_bytes(&bytes).map_err(|e| {
-                        CacheError::InvalidPublicKey {
-                            did: entry.did,
-                            reason: e.to_string(),
-                        }
-                    })?;
-                    out.insert(entry.did, vk);
+                    let pk = decode_agile_entry(
+                        entry.did,
+                        entry.public_key.as_slice(),
+                        entry.pq_public_key.as_ref(),
+                    )?;
+                    out.insert(entry.did, pk);
                 }
             }
         }
@@ -142,22 +248,22 @@ impl CachedArtifact {
     }
 
     /// Verify that every key in this artifact already exists in the trusted `base_registry`
-    /// with identical bytes (forbidding both unauthenticated DID injection and key substitution)
+    /// with identical material (forbidding both unauthenticated DID injection and key substitution)
     /// and register into `target`.
     pub fn merge_verified_into(
         &self,
         base_registry: &KeyRegistry,
         target: &mut KeyRegistry,
     ) -> Result<(), CacheError> {
-        let keys = self.extract_keys()?;
-        for (did, vk) in keys {
-            let Some(existing) = base_registry.get(did) else {
+        let keys = self.extract_agile_keys()?;
+        for (did, pk) in keys {
+            let Some(existing) = base_registry.get_agile(did) else {
                 return Err(CacheError::MissingRegistryKey(did));
             };
-            if existing.as_bytes() != vk.as_bytes() {
+            if existing != &pk {
                 return Err(CacheError::ConflictingKeyBinding { did });
             }
-            target.register(did, vk);
+            target.insert_agile(did, pk);
         }
         Ok(())
     }
@@ -172,7 +278,7 @@ pub struct WarmCacheArtifacts {
 }
 
 /// Build the canonical warm-cache `(issuer_card_cid, witness_set_cid, blobs)` set
-/// for a `CapabilityBundle` using keys from `registry`.
+/// for a `CapabilityBundle` using crypto-agile keys from `registry`.
 pub fn build_warm_cache_artifacts(
     bundle: &sim_core::CapabilityBundle,
     registry: &KeyRegistry,
@@ -180,10 +286,10 @@ pub fn build_warm_cache_artifacts(
     let mut blobs = BTreeMap::new();
 
     let issuer_card_cid = if let Some(root) = bundle.chain.first() {
-        let vk = registry
-            .get(root.body.issuer)
+        let pk = registry
+            .get_agile(root.body.issuer)
             .ok_or(CacheError::MissingRegistryKey(root.body.issuer))?;
-        let artifact = CachedArtifact::issuer_card(root.body.issuer, vk);
+        let artifact = CachedArtifact::issuer_card_agile(root.body.issuer, pk);
         let (cid_bytes, raw) = artifact.encode_with_cid()?;
         blobs.insert(cid_bytes, raw);
         Some(Cid(cid_bytes))
@@ -194,12 +300,12 @@ pub fn build_warm_cache_artifacts(
     let witness_set_cid = if !bundle.witnesses.is_empty() {
         let mut w_keys = BTreeMap::new();
         for w in &bundle.witnesses {
-            let vk = registry
-                .get(w.body.witness)
+            let pk = registry
+                .get_agile(w.body.witness)
                 .ok_or(CacheError::MissingRegistryKey(w.body.witness))?;
-            w_keys.insert(w.body.witness, *vk);
+            w_keys.insert(w.body.witness, pk.clone());
         }
-        let artifact = CachedArtifact::witness_set(&w_keys);
+        let artifact = CachedArtifact::witness_set_agile(&w_keys);
         let (cid_bytes, raw) = artifact.encode_with_cid()?;
         blobs.insert(cid_bytes, raw);
         Some(Cid(cid_bytes))
@@ -358,8 +464,27 @@ impl CidCache {
         let mut to_remove = Vec::new();
         for (cid, blob) in &self.entries {
             if let Ok(artifact) = from_dag_cbor::<CachedArtifact>(&blob.raw_cbor)
-                && let Ok(keys) = artifact.extract_keys()
-                && keys.values().any(|vk| vk.as_bytes() == pubkey)
+                && let Ok(keys) = artifact.extract_agile_keys()
+                && keys.values().any(|pk| pk.ed25519_bytes() == Some(pubkey))
+            {
+                to_remove.push(*cid);
+            }
+        }
+        let evicted = to_remove.len();
+        for cid in to_remove {
+            self.entries.remove(&cid);
+        }
+        evicted
+    }
+
+    /// Deterministically evict every cached `CachedArtifact` blob that references `pk`
+    /// (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`), returning the number of evicted entries.
+    pub fn evict_referencing_agile_pubkey(&mut self, pk: &PublicKeyMaterial) -> usize {
+        let mut to_remove = Vec::new();
+        for (cid, blob) in &self.entries {
+            if let Ok(artifact) = from_dag_cbor::<CachedArtifact>(&blob.raw_cbor)
+                && let Ok(keys) = artifact.extract_agile_keys()
+                && keys.values().any(|entry| entry == pk)
             {
                 to_remove.push(*cid);
             }

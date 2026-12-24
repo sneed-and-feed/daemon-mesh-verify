@@ -1,18 +1,229 @@
 //! Frozen Phase 0 domain types mirroring `lean/DaemonSpec/Types.lean` and
 //! `vectors/vector_schema.json` 1:1.
 
+use std::fmt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
 pub type Did = u64;
-pub type Hash = u64;
 pub type Timestamp = u64;
 pub type DistanceCm = u64;
 pub type SeqNo = u64;
 pub type Action = u64;
 pub type ResourceMask = u64;
+
+/// Full 256-bit cryptographic/symbolic hash digest (`[u8; 32]`, big-endian wire/hex order)
+/// mirroring Lean 4 `DaemonSpec.Hash` (`schemaVersion 4.0.0`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, std::hash::Hash)]
+pub struct Hash(pub [u8; 32]);
+
+impl Hash {
+    /// All-zero 256-bit hash sentinel (`0000...0000`).
+    pub const ZERO: Self = Self([0u8; 32]);
+
+    /// Canonical 256-bit unit hash (`0000...0001`).
+    pub const ONE: Self = Self::from_u64(1);
+
+    /// Construct a 256-bit `Hash` from a `u64` placed in big-endian bytes `24..32`,
+    /// matching Lean `Nat` 64-character lowercase hex encoding.
+    #[must_use]
+    pub const fn from_u64(v: u64) -> Self {
+        let be = v.to_be_bytes();
+        let mut bytes = [0u8; 32];
+        bytes[24] = be[0];
+        bytes[25] = be[1];
+        bytes[26] = be[2];
+        bytes[27] = be[3];
+        bytes[28] = be[4];
+        bytes[29] = be[5];
+        bytes[30] = be[6];
+        bytes[31] = be[7];
+        Self(bytes)
+    }
+
+    /// Return `true` iff all 32 bytes are zero.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        let limbs = self.to_be_limbs();
+        (limbs[0] | limbs[1] | limbs[2] | limbs[3]) == 0
+    }
+
+    /// Split into four big-endian `u64` limbs (`bytes[0..8]`, `8..16`, `16..24`, `24..32`).
+    #[must_use]
+    pub const fn to_be_limbs(self) -> [u64; 4] {
+        [
+            u64::from_be_bytes([
+                self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6],
+                self.0[7],
+            ]),
+            u64::from_be_bytes([
+                self.0[8], self.0[9], self.0[10], self.0[11], self.0[12], self.0[13], self.0[14],
+                self.0[15],
+            ]),
+            u64::from_be_bytes([
+                self.0[16], self.0[17], self.0[18], self.0[19], self.0[20], self.0[21], self.0[22],
+                self.0[23],
+            ]),
+            u64::from_be_bytes([
+                self.0[24], self.0[25], self.0[26], self.0[27], self.0[28], self.0[29], self.0[30],
+                self.0[31],
+            ]),
+        ]
+    }
+
+    /// Pack four big-endian `u64` limbs into a 32-byte `Hash`.
+    #[must_use]
+    pub const fn from_be_limbs(limbs: [u64; 4]) -> Self {
+        let b0 = limbs[0].to_be_bytes();
+        let b1 = limbs[1].to_be_bytes();
+        let b2 = limbs[2].to_be_bytes();
+        let b3 = limbs[3].to_be_bytes();
+        Self([
+            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
+            b1[4], b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
+            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+        ])
+    }
+
+    /// Return the raw 32-byte digest slice.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Format as an exact 64-character lowercase hexadecimal string.
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        crate::crypto::encode_hex(&self.0)
+    }
+
+    /// Parse an exact 64-character lowercase hexadecimal string (`^[0-9a-f]{64}$`).
+    pub fn from_hex(hex: &str) -> Result<Self, crate::crypto::CryptoError> {
+        if hex.len() != 64 {
+            return Err(crate::crypto::CryptoError::InvalidHex(format!(
+                "expected 64 lowercase hex chars, got {} bytes",
+                hex.len()
+            )));
+        }
+        let raw = hex.as_bytes();
+        let mut out = [0u8; 32];
+        for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+            let hi = lower_hex_nibble(hi_b)?;
+            let lo = lower_hex_nibble(lo_b)?;
+            *slot = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+}
+
+fn lower_hex_nibble(b: u8) -> Result<u8, crate::crypto::CryptoError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        other => Err(crate::crypto::CryptoError::InvalidHex(format!(
+            "invalid lowercase hex character byte 0x{other:02x}"
+        ))),
+    }
+}
+
+impl From<[u8; 32]> for Hash {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<Hash> for [u8; 32] {
+    fn from(hash: Hash) -> Self {
+        hash.0
+    }
+}
+
+impl From<crate::crypto::Cid> for Hash {
+    fn from(cid: crate::crypto::Cid) -> Self {
+        Self(cid.0)
+    }
+}
+
+impl AsRef<[u8; 32]> for Hash {
+    fn as_ref(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Hash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for Hash {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Hash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            struct HexHashVisitor;
+
+            impl de::Visitor<'_> for HexHashVisitor {
+                type Value = Hash;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a 64-character lowercase hexadecimal string")
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Hash::from_hex(v).map_err(E::custom)
+                }
+            }
+
+            deserializer.deserialize_str(HexHashVisitor)
+        } else {
+            struct BytesHashVisitor;
+
+            impl<'de> de::Visitor<'de> for BytesHashVisitor {
+                type Value = Hash;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a 32-byte sequence")
+                }
+
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    let arr: [u8; 32] = v
+                        .try_into()
+                        .map_err(|_| E::invalid_length(v.len(), &"exactly 32 bytes"))?;
+                    Ok(Hash(arr))
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = [0u8; 32];
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(i, &"32 bytes"))?;
+                    }
+                    if seq.next_element::<u8>()?.is_some() {
+                        return Err(de::Error::invalid_length(33, &"exactly 32 bytes"));
+                    }
+                    Ok(Hash(out))
+                }
+            }
+
+            deserializer.deserialize_bytes(BytesHashVisitor)
+        }
+    }
+}
 
 /// A single capability entry pairing an action identifier with a resource bitmask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -387,8 +598,8 @@ impl Default for RootState {
     fn default() -> Self {
         Self {
             active_root_epoch: 0,
-            active_manifest_hash: 0,
-            active_successor_commitment: 0,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ZERO,
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,
@@ -532,7 +743,7 @@ pub struct GoldenVectorSuite {
 }
 
 /// Expected golden vector contract schema version from `vectors/vector_schema.json`.
-pub const VECTOR_SCHEMA_VERSION: &str = "3.0.0";
+pub const VECTOR_SCHEMA_VERSION: &str = "4.0.0";
 
 /// Expected Lean 4 toolchain string from `vectors/vector_schema.json`.
 pub const EXPECTED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";

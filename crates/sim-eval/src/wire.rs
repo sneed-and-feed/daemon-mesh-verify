@@ -153,7 +153,7 @@ pub fn build_admission_fixture(
     };
 
     let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"daemon-mesh:epoch:anchor:v1");
-    let anchor_hash: Hash = epoch_cid.to_hash53();
+    let anchor_hash: Hash = Hash::from(epoch_cid);
 
     // Genesis epoch header anchored in `node_state.known_epochs`.
     let mut anchor_epoch = EpochHeader {
@@ -165,7 +165,7 @@ pub fn build_admission_fixture(
         root_hash: anchor_hash,
         sig: Sig {
             signer: 1,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -313,8 +313,8 @@ pub fn build_admission_fixture(
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
         active_root_epoch: 0,
-        active_manifest_hash: 0,
-        active_successor_commitment: 1,
+        active_manifest_hash: Hash::ZERO,
+        active_successor_commitment: Hash::ONE,
         root_equivocated: false,
         recovery_pending: false,
         recovery_start_epoch: 0,
@@ -389,7 +389,7 @@ pub fn execute_end_to_end_admission(
         chain: sym_chain,
         witnesses: sym_witnesses,
         causal_anchor: frame.history_merkle_root,
-        intent_challenge_hash: fixture.intent_challenge_cid.to_hash53(),
+        intent_challenge_hash: Hash::from(fixture.intent_challenge_cid),
         presence: sym_presence,
         policy_forbid_flag: false,
         intent_root_epoch: 0,

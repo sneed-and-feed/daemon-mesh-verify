@@ -8,6 +8,7 @@ pub mod cbor;
 pub mod crypto;
 pub mod dolev_yao;
 pub mod kernel;
+pub mod sig_alg;
 pub mod types;
 
 pub use a2a::{
@@ -29,9 +30,10 @@ pub use crypto::{
 };
 pub use dolev_yao::{
     ListOracle, SignedPayload, VerifyOracle, delegation_payload_hash, epoch_payload_hash,
-    guardian_approval_payload_hash, payload_hash, presence_payload_hash,
-    recovery_veto_payload_hash, revocation_payload_hash, root_manifest_payload_hash,
-    root_transition_payload_hash, successor_commitment_hash, verify_sig, witness_payload_hash,
+    guardian_approval_payload_hash, hash256_from_words, key_rotation_payload_hash, payload_hash,
+    presence_payload_hash, recovery_veto_payload_hash, revocation_payload_hash,
+    root_manifest_payload_hash, root_transition_payload_hash, successor_commitment_hash,
+    verify_sig, witness_payload_hash,
 };
 pub use kernel::{
     admit, advance_clock, apply_recovery_veto, causal_anchor_resolved,
@@ -44,6 +46,12 @@ pub use kernel::{
     root_manifest_sig_valid, security_sets_eq, valid_chain, valid_epoch_checkpoint,
     valid_genesis_manifest, valid_root_transition, validate_chain, validate_presence,
     validate_root_state, validate_witnesses, witness_fresh, witness_in_range, witness_sig_valid,
+};
+pub use sig_alg::{
+    AgileKeypair, ED25519_PK_BYTES, ED25519_SIG_BYTES, HYBRID_PK_BYTES, HYBRID_SIG_BYTES,
+    ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES, PublicKeyMaterial, SigAlg, SignatureMaterial,
+    compute_successor_commitment_agile, verify_agile, verify_agile_raw,
+    verify_successor_commitment_agile,
 };
 pub use types::{
     Action, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, Decision, DecisionKind,
@@ -71,10 +79,10 @@ mod tests {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: 90,
-            root_hash: 500,
+            root_hash: Hash::from_u64(500),
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -82,7 +90,7 @@ mod tests {
         oracle.insert(1, genesis.sig.payload_hash);
 
         let mut del = Delegation {
-            cid: 77,
+            cid: Hash::from_u64(77),
             issuer: 1,
             audience: 2,
             scope: vec![ScopeEntry {
@@ -94,7 +102,7 @@ mod tests {
             parent_cid: None,
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -104,12 +112,12 @@ mod tests {
         let mut w1 = WitnessReceipt {
             witness: 10,
             subject: 2,
-            epoch_hash: 500,
+            epoch_hash: Hash::from_u64(500),
             distance_cm: 120,
             timestamp: 99,
             sig: Sig {
                 signer: 10,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -119,12 +127,12 @@ mod tests {
         let mut w2 = WitnessReceipt {
             witness: 11,
             subject: 2,
-            epoch_hash: 500,
+            epoch_hash: Hash::from_u64(500),
             distance_cm: 140,
             timestamp: 100,
             sig: Sig {
                 signer: 11,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 2,
             },
         };
@@ -134,12 +142,12 @@ mod tests {
         let mut att = UserPresenceAttestation {
             authenticator: 301,
             subject: 2,
-            challenge_hash: 7777,
+            challenge_hash: Hash::from_u64(7777),
             attested_at: 98,
             user_verified: true,
             sig: Sig {
                 signer: 301,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 3,
             },
         };
@@ -160,7 +168,7 @@ mod tests {
             max_witness_age_sec: 30,
             max_presence_age_sec: 30,
             active_root_epoch: 1,
-            active_manifest_hash: 9001,
+            active_manifest_hash: Hash::from_u64(9001),
             active_successor_commitment: successor_commitment_hash(2),
             root_equivocated: false,
             recovery_pending: false,
@@ -183,8 +191,8 @@ mod tests {
             now: 100,
             chain: vec![del],
             witnesses: vec![w1, w2],
-            causal_anchor: Some(500),
-            intent_challenge_hash: 7777,
+            causal_anchor: Some(Hash::from_u64(500)),
+            intent_challenge_hash: Hash::from_u64(7777),
             presence: Some(att),
             policy_forbid_flag: false,
             intent_root_epoch: 1,
@@ -199,10 +207,10 @@ mod tests {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: 91,
-            root_hash: 999,
+            root_hash: Hash::from_u64(999),
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 2,
             },
         };
@@ -221,7 +229,7 @@ mod tests {
     fn miri_deterministic_crdt_semilattice_laws() {
         let base = NodeState {
             local_clock: 10,
-            revoked_cids: vec![1, 2],
+            revoked_cids: vec![Hash::from_u64(1), Hash::from_u64(2)],
             revoked_dids: vec![10],
             trusted_witnesses: vec![100, 101],
             trusted_authenticators: vec![301],
@@ -233,8 +241,8 @@ mod tests {
             max_witness_age_sec: 30,
             max_presence_age_sec: 30,
             active_root_epoch: 0,
-            active_manifest_hash: 0,
-            active_successor_commitment: 1,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,
@@ -246,14 +254,14 @@ mod tests {
         };
         let peer_a = NodeState {
             local_clock: 12,
-            revoked_cids: vec![2, 3],
+            revoked_cids: vec![Hash::from_u64(2), Hash::from_u64(3)],
             revoked_dids: vec![11],
             equivocators: vec![51],
             ..base.clone()
         };
         let peer_b = NodeState {
             local_clock: 15,
-            revoked_cids: vec![3, 4],
+            revoked_cids: vec![Hash::from_u64(3), Hash::from_u64(4)],
             revoked_dids: vec![10, 12],
             equivocators: vec![50, 52],
             ..base.clone()
@@ -350,7 +358,7 @@ mod tests {
             params: serde_json::json!({ "level": 5 }),
             capability_chain_cbor: bytes,
             witness_bundle: vec![],
-            history_merkle_root: Some(epoch_cid.to_hash53()),
+            history_merkle_root: Some(Hash::from(epoch_cid)),
             policy_receipt: None,
         };
         frame
@@ -467,7 +475,8 @@ mod tests {
         combined.extend_from_slice(&receipt_json);
 
         let digest_hex = blake3_cid(b"daemon-mesh/v1/miri-core-determinism", &combined).to_hex();
-        // Pinned digest verified identical across all 16 Miri entropy seeds (-Zmiri-many-seeds=0..16).
+        // Pinned digest verified identical across all 16 Miri entropy seeds (-Zmiri-many-seeds=0..16),
+        // also proving classic Ed25519 DAG-CBOR bytes are 100% unchanged when pq_signature is None.
         assert_eq!(
             digest_hex,
             "559e00e66b74bf8418ba5a3660b52977e32da0f2918fc65d42d415b6b766c4b9",
@@ -715,7 +724,7 @@ mod tests {
 
         // Equal-epoch conflicting root manifest triggers root_equivocated + RootFaultEvidence.
         let mut fork_m0 = st.known_root_manifests[0].clone();
-        fork_m0.manifest_hash ^= 0x55;
+        fork_m0.manifest_hash.0[31] ^= 0x55;
         fork_m0.sig.payload_hash = root_manifest_payload_hash(&fork_m0);
         oracle.insert(fork_m0.root_did, fork_m0.sig.payload_hash);
         let (st_eq, ev_eq) = ingest_root_manifest(&oracle, &st, &fork_m0);
@@ -723,5 +732,672 @@ mod tests {
         assert!(st_eq.root_equivocated);
         st.apply_root_state(st_eq.root_state());
         assert!(st.root_equivocated);
+    }
+
+    #[test]
+    fn hash256_serde_and_lean_reference_vectors() {
+        // Basic Hash helpers & lossless Cid conversion.
+        assert!(Hash::ZERO.is_zero());
+        assert!(!Hash::ONE.is_zero());
+        assert_eq!(
+            Hash::ZERO.to_hex(),
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            Hash::from_u64(1).to_hex(),
+            "0000000000000000000000000000000000000000000000000000000000000001"
+        );
+        let cid = blake3_cid(DOMAIN_EPOCH, b"lossless-256-bit-cid");
+        let h_from_cid = Hash::from(cid);
+        assert_eq!(h_from_cid.as_ref(), cid.as_bytes());
+        assert_eq!(h_from_cid.to_string(), cid.to_hex());
+
+        // Human-readable JSON: 64-char strict lowercase hex.
+        let json = serde_json::to_string(&h_from_cid).expect("hash json");
+        assert_eq!(json, format!("\"{}\"", cid.to_hex()));
+        let parsed: Hash = serde_json::from_str(&json).expect("hash parse json");
+        assert_eq!(parsed, h_from_cid);
+        assert!(serde_json::from_str::<Hash>("\"0000\"").is_err());
+        assert!(serde_json::from_str::<Hash>(&json.to_uppercase()).is_err());
+        assert!(
+            serde_json::from_str::<Hash>(
+                "\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""
+            )
+            .is_err()
+        );
+
+        // Non-human-readable DAG-CBOR: exact 32-byte bstr (major type 2: 0x58 0x20 + 32 bytes = 34 B).
+        let cbor = to_dag_cbor(&h_from_cid).expect("hash dag-cbor");
+        assert_eq!(cbor.len(), 34);
+        assert_eq!(cbor[0], 0x58);
+        assert_eq!(cbor[1], 0x20);
+        assert_eq!(&cbor[2..], cid.as_bytes());
+        let decoded_cbor: Hash = from_dag_cbor(&cbor).expect("hash decode dag-cbor");
+        assert_eq!(decoded_cbor, h_from_cid);
+
+        // Exact Lean 4 reference vectors from boundary-001 (board #22).
+        let succ101 = successor_commitment_hash(101);
+        assert_eq!(
+            succ101.to_hex(),
+            "a131b9c102e1b0aa3cdfd228d92043ff06b72a415aad5993793f7baa5fff2141"
+        );
+
+        let ep = EpochHeader {
+            author: 10,
+            seq: 0,
+            parents: vec![],
+            witness_countersigs: vec![],
+            timestamp: 900,
+            root_hash: Hash::from_u64(0x2329),
+            sig: Sig {
+                signer: 10,
+                payload_hash: Hash::ZERO,
+                tag: 3,
+            },
+        };
+        assert_eq!(
+            epoch_payload_hash(&ep).to_hex(),
+            "21fab9cf1438d3e12d1041ff1f409594d269e6837b4ee438d4043039ce9e3ef2"
+        );
+
+        let rm = RootManifest {
+            epoch: 2,
+            root_did: 100,
+            manifest_hash: Hash::from_u64(0xc352),
+            prev_manifest_hash: Some(Hash::from_u64(0xc351)),
+            successor_commitment: succ101,
+            guardians: vec![
+                GuardianEntry {
+                    did: 401,
+                    gclass: GuardianClass::Human,
+                },
+                GuardianEntry {
+                    did: 402,
+                    gclass: GuardianClass::Device,
+                },
+                GuardianEntry {
+                    did: 403,
+                    gclass: GuardianClass::Human,
+                },
+            ],
+            guardian_threshold: 2,
+            carried_devices: vec![100, 101, 102, 500],
+            recovery_delay_epochs: 72,
+            veto_cooldown_epochs: 24,
+            sig: Sig {
+                signer: 100,
+                payload_hash: Hash::ZERO,
+                tag: 50,
+            },
+        };
+        assert_eq!(
+            root_manifest_payload_hash(&rm).to_hex(),
+            "478fae4a111ade4cd710f95394c23d75c04fdc5d8fc382f12418711a8da97cbf"
+        );
+
+        let del = Delegation {
+            cid: Hash::from_u64(0x03e8),
+            issuer: 100,
+            audience: 500,
+            scope: vec![
+                ScopeEntry {
+                    action: 1,
+                    resource_mask: 15,
+                },
+                ScopeEntry {
+                    action: 2,
+                    resource_mask: 3,
+                },
+            ],
+            not_before: 500,
+            expiry: 2000,
+            parent_cid: None,
+            sig: Sig {
+                signer: 100,
+                payload_hash: Hash::ZERO,
+                tag: 1,
+            },
+        };
+        assert_eq!(
+            delegation_payload_hash(&del).to_hex(),
+            "41390b4cb56b8b1d8888ab562a7110d8ea27a7744776b27cb1386a2fa6cc634e"
+        );
+
+        let wit = WitnessReceipt {
+            witness: 201,
+            subject: 500,
+            epoch_hash: Hash::from_u64(0x2329),
+            distance_cm: 120,
+            timestamp: 980,
+            sig: Sig {
+                signer: 201,
+                payload_hash: Hash::ZERO,
+                tag: 21,
+            },
+        };
+        assert_eq!(
+            witness_payload_hash(&wit).to_hex(),
+            "3460369afa062610092e89523a33487144535ec71e7fc4cdd46bf782c5356adb"
+        );
+
+        let pres = UserPresenceAttestation {
+            authenticator: 301,
+            subject: 500,
+            challenge_hash: Hash::from_u64(0x1b59),
+            attested_at: 995,
+            user_verified: true,
+            sig: Sig {
+                signer: 301,
+                payload_hash: Hash::ZERO,
+                tag: 41,
+            },
+        };
+        assert_eq!(
+            presence_payload_hash(&pres).to_hex(),
+            "016f112f03005526a8cc5edffb92465bccdea17be167beff738cef43d2ed2085"
+        );
+    }
+
+    #[test]
+    fn sig_alg_ordering_and_ed25519_agile_compat() {
+        assert!(!SigAlg::Ed25519.is_post_quantum());
+        assert!(SigAlg::MlDsa44.is_post_quantum());
+        assert!(SigAlg::HybridEd25519MlDsa44.is_post_quantum());
+
+        assert!(SigAlg::Ed25519.meets_minimum(SigAlg::Ed25519));
+        assert!(!SigAlg::Ed25519.meets_minimum(SigAlg::MlDsa44));
+        assert!(!SigAlg::Ed25519.meets_minimum(SigAlg::HybridEd25519MlDsa44));
+
+        assert!(SigAlg::MlDsa44.meets_minimum(SigAlg::Ed25519));
+        assert!(SigAlg::MlDsa44.meets_minimum(SigAlg::MlDsa44));
+        assert!(!SigAlg::MlDsa44.meets_minimum(SigAlg::HybridEd25519MlDsa44));
+
+        assert!(SigAlg::HybridEd25519MlDsa44.meets_minimum(SigAlg::Ed25519));
+        assert!(SigAlg::HybridEd25519MlDsa44.meets_minimum(SigAlg::MlDsa44));
+        assert!(SigAlg::HybridEd25519MlDsa44.meets_minimum(SigAlg::HybridEd25519MlDsa44));
+
+        // Ed25519 AgileKeypair is 100% compatible with classic DaemonKeypair and wire bytes.
+        let seed = [0x42u8; 32];
+        let classic_kp = DaemonKeypair::from_seed(1, seed);
+        let agile_kp = AgileKeypair::from_seed(1, SigAlg::Ed25519, seed).expect("ed25519 agile");
+        assert_eq!(
+            agile_kp
+                .ed25519_keypair()
+                .expect("ed kp")
+                .public_key_bytes(),
+            classic_kp.public_key_bytes()
+        );
+        let pk = agile_kp.public_key();
+        assert_eq!(
+            PublicKeyMaterial::from_tagged_bytes(&pk.to_tagged_bytes()).expect("tagged pk"),
+            pk
+        );
+        assert_eq!(
+            compute_successor_commitment_agile(&pk),
+            compute_successor_commitment(&classic_kp.public_key_bytes())
+        );
+        assert!(verify_successor_commitment_agile(
+            &compute_successor_commitment(&classic_kp.public_key_bytes()),
+            &pk
+        ));
+
+        let body = DelegationBody {
+            issuer: 1,
+            audience: 2,
+            scope: vec![ScopeEntry {
+                action: 1,
+                resource_mask: 0xFF,
+            }],
+            not_before: 10,
+            expiry: 100,
+            parent_cid: None,
+        };
+        let d_classic = SignedDelegation::sign(&classic_kp, body.clone()).expect("classic sign");
+        let d_agile = SignedDelegation::sign_agile(&agile_kp, body).expect("agile sign");
+        assert_eq!(d_classic, d_agile);
+        assert_eq!(
+            d_classic.encode_dag_cbor().expect("cbor classic"),
+            d_agile.encode_dag_cbor().expect("cbor agile")
+        );
+
+        // Classic verify() must reject any dual-signature discrepancy between `signature` and
+        // `pq_signature: Some(SignatureMaterial::Ed25519(s2))` while accepting identical bytes.
+        let mut d_same_pq = d_classic.clone();
+        d_same_pq.pq_signature = Some(SignatureMaterial::Ed25519(d_classic.signature));
+        d_same_pq
+            .verify(&classic_kp.verifying_key())
+            .expect("identical Ed25519 pq_signature matches classic signature");
+        let mut d_mismatch_pq = d_classic.clone();
+        let mut forged_sig = d_classic.signature;
+        forged_sig[0] ^= 0xFF;
+        d_mismatch_pq.pq_signature = Some(SignatureMaterial::Ed25519(forged_sig));
+        assert!(matches!(
+            d_mismatch_pq.verify(&classic_kp.verifying_key()),
+            Err(CryptoError::InvalidSignatureMaterial(_))
+        ));
+
+        let raw_sig = agile_kp
+            .sign_raw(b"daemon-mesh/raw-test", b"hello")
+            .expect("sign raw");
+        verify_agile_raw(&pk, b"daemon-mesh/raw-test", b"hello", &raw_sig).expect("verify raw");
+        assert!(verify_agile_raw(&pk, b"daemon-mesh/raw-test", b"tampered", &raw_sig).is_err());
+
+        #[cfg(not(feature = "pq-mldsa"))]
+        {
+            assert!(matches!(
+                AgileKeypair::from_seed(2, SigAlg::MlDsa44, seed),
+                Err(CryptoError::UnsupportedAlgorithm(SigAlg::MlDsa44))
+            ));
+            assert!(matches!(
+                AgileKeypair::from_seed(3, SigAlg::HybridEd25519MlDsa44, seed),
+                Err(CryptoError::UnsupportedAlgorithm(
+                    SigAlg::HybridEd25519MlDsa44
+                ))
+            ));
+            let fake_ml_pk = PublicKeyMaterial::MlDsa44(vec![0u8; ML_DSA_44_PK_BYTES]);
+            let fake_ml_sig = SignatureMaterial::MlDsa44(vec![0u8; ML_DSA_44_SIG_BYTES]);
+            assert!(matches!(
+                verify_agile_raw(&fake_ml_pk, b"dom", b"msg", &fake_ml_sig),
+                Err(CryptoError::UnsupportedAlgorithm(SigAlg::MlDsa44))
+            ));
+        }
+    }
+
+    #[cfg(feature = "pq-mldsa")]
+    #[test]
+    fn miri_deterministic_pq_mldsa_and_hybrid_sign_verify() {
+        // Deterministic ML-DSA-44 and Hybrid Ed25519+ML-DSA-44 sign/verify + tamper checks
+        // (zero OS RNG syscalls; safe under Miri).
+        let seed_ml = [0x11u8; 32];
+        let seed_hyb = [0x22u8; 32];
+        let kp_ml = AgileKeypair::from_seed(10, SigAlg::MlDsa44, seed_ml).expect("ml-dsa-44 kp");
+        let kp_hyb =
+            AgileKeypair::from_seed(20, SigAlg::HybridEd25519MlDsa44, seed_hyb).expect("hybrid kp");
+
+        let pk_ml = kp_ml.public_key();
+        let pk_hyb = kp_hyb.public_key();
+        assert_eq!(pk_ml.to_tagged_bytes().len(), 1 + ML_DSA_44_PK_BYTES);
+        assert_eq!(pk_hyb.to_tagged_bytes().len(), 1 + HYBRID_PK_BYTES);
+        assert_eq!(
+            PublicKeyMaterial::from_tagged_bytes(&pk_ml.to_tagged_bytes()).expect("ml pk rt"),
+            pk_ml
+        );
+        assert_eq!(
+            PublicKeyMaterial::from_tagged_bytes(&pk_hyb.to_tagged_bytes()).expect("hyb pk rt"),
+            pk_hyb
+        );
+
+        // Deterministic ML-DSA-44 round-trip.
+        let sig_ml_1 = kp_ml
+            .sign_raw(b"daemon-mesh/pq-test", b"payload")
+            .expect("sign ml 1");
+        let sig_ml_2 = kp_ml
+            .sign_raw(b"daemon-mesh/pq-test", b"payload")
+            .expect("sign ml 2");
+        assert_eq!(
+            sig_ml_1, sig_ml_2,
+            "ML-DSA-44 signing must be 100% deterministic"
+        );
+        assert_eq!(sig_ml_1.to_tagged_bytes().len(), 1 + ML_DSA_44_SIG_BYTES);
+        assert_eq!(
+            SignatureMaterial::from_tagged_bytes(&sig_ml_1.to_tagged_bytes()).expect("ml sig rt"),
+            sig_ml_1
+        );
+        verify_agile_raw(&pk_ml, b"daemon-mesh/pq-test", b"payload", &sig_ml_1)
+            .expect("verify ml-dsa-44");
+
+        // Algorithm mismatch rejection.
+        let kp_ed = AgileKeypair::from_seed(30, SigAlg::Ed25519, [0x33u8; 32]).expect("ed kp");
+        assert!(matches!(
+            verify_agile_raw(
+                &kp_ed.public_key(),
+                b"daemon-mesh/pq-test",
+                b"payload",
+                &sig_ml_1
+            ),
+            Err(CryptoError::AlgorithmMismatch {
+                key_alg: SigAlg::Ed25519,
+                sig_alg: SigAlg::MlDsa44
+            })
+        ));
+
+        // Deterministic Hybrid Ed25519 + ML-DSA-44 strict AND-combiner.
+        let sig_hyb = kp_hyb
+            .sign_raw(b"daemon-mesh/pq-test", b"hybrid-payload")
+            .expect("sign hybrid");
+        assert_eq!(sig_hyb.to_tagged_bytes().len(), 1 + HYBRID_SIG_BYTES);
+        verify_agile_raw(&pk_hyb, b"daemon-mesh/pq-test", b"hybrid-payload", &sig_hyb)
+            .expect("verify hybrid");
+
+        // Tamper on Ed25519 half ONLY must be rejected.
+        let mut tamper_ed = sig_hyb.clone();
+        if let SignatureMaterial::HybridEd25519MlDsa44 {
+            ref mut ed25519, ..
+        } = tamper_ed
+        {
+            ed25519[0] ^= 0x01;
+        }
+        assert!(matches!(
+            verify_agile_raw(
+                &pk_hyb,
+                b"daemon-mesh/pq-test",
+                b"hybrid-payload",
+                &tamper_ed
+            ),
+            Err(CryptoError::InvalidSignature(_))
+        ));
+
+        // Tamper on ML-DSA-44 half ONLY must be rejected.
+        let mut tamper_ml = sig_hyb.clone();
+        if let SignatureMaterial::HybridEd25519MlDsa44 {
+            ref mut ml_dsa_44, ..
+        } = tamper_ml
+        {
+            ml_dsa_44[17] ^= 0x80;
+        }
+        assert!(matches!(
+            verify_agile_raw(
+                &pk_hyb,
+                b"daemon-mesh/pq-test",
+                b"hybrid-payload",
+                &tamper_ml
+            ),
+            Err(CryptoError::InvalidSignature(_))
+        ));
+
+        // Cross-protocol replay: classic Ed25519 sig from the hybrid's IDENTICAL Ed25519 key
+        // (valid under classic verify_agile_raw) cannot satisfy the hybrid Ed25519 half
+        // due to `DOMAIN_HYBRID_ED25519_PREFIX` separation.
+        let ed_from_hyb = kp_hyb.ed25519_keypair().expect("hybrid has ed25519 kp");
+        let ed_from_hyb_pk = PublicKeyMaterial::Ed25519(ed_from_hyb.public_key_bytes());
+        let raw_transcript =
+            sig_alg::raw_signing_transcript(b"daemon-mesh/pq-test", b"hybrid-payload");
+        let raw_ed = ed_from_hyb.sign_raw_transcript(&raw_transcript);
+        verify_agile_raw(
+            &ed_from_hyb_pk,
+            b"daemon-mesh/pq-test",
+            b"hybrid-payload",
+            &SignatureMaterial::Ed25519(raw_ed),
+        )
+        .expect("standalone ed sig must verify under identical Ed25519 public key");
+        if let SignatureMaterial::HybridEd25519MlDsa44 { ml_dsa_44, .. } = sig_hyb {
+            let replayed = SignatureMaterial::HybridEd25519MlDsa44 {
+                ed25519: raw_ed,
+                ml_dsa_44,
+            };
+            assert!(matches!(
+                verify_agile_raw(
+                    &pk_hyb,
+                    b"daemon-mesh/pq-test",
+                    b"hybrid-payload",
+                    &replayed
+                ),
+                Err(CryptoError::InvalidSignature(_))
+            ));
+        }
+
+        // Ed25519 -> HybridEd25519MlDsa44 successor commitment transition.
+        let comm_hyb = compute_successor_commitment_agile(&pk_hyb);
+        assert!(verify_successor_commitment_agile(&comm_hyb, &pk_hyb));
+        assert!(!verify_successor_commitment_agile(&comm_hyb, &pk_ml));
+        assert!(!verify_successor_commitment_agile(&Cid([0u8; 32]), &pk_hyb));
+
+        // RootManifest signed by classic Ed25519 committing to HybridEd25519MlDsa44 successor,
+        // followed by epoch-1 RootManifest signed by HybridEd25519MlDsa44!
+        let mut reg = KeyRegistry::new();
+        reg.register_agile_keypair(&kp_ed);
+        reg.register_agile_keypair(&kp_hyb);
+        reg.register_agile_keypair(&kp_ml);
+        assert_eq!(reg.sig_alg(30), Some(SigAlg::Ed25519));
+        assert_eq!(reg.sig_alg(20), Some(SigAlg::HybridEd25519MlDsa44));
+        assert_eq!(reg.sig_alg(10), Some(SigAlg::MlDsa44));
+
+        let m0 = SignedRootManifest::sign_agile(
+            &kp_ed,
+            RootManifestBody {
+                epoch: 0,
+                root_did: 30,
+                prev_manifest_cid: None,
+                successor_commitment: comm_hyb,
+                guardians: vec![GuardianEntry {
+                    did: 10,
+                    gclass: GuardianClass::Human,
+                }],
+                guardian_threshold: 1,
+                carried_devices: vec![20],
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            },
+        )
+        .expect("sign ed25519 m0");
+        m0.verify_agile_with_registry(&reg).expect("verify m0");
+
+        let comm_next = compute_successor_commitment_agile(&pk_ml);
+        let m1 = SignedRootManifest::sign_agile(
+            &kp_hyb,
+            RootManifestBody {
+                epoch: 1,
+                root_did: 20,
+                prev_manifest_cid: Some(m0.cid),
+                successor_commitment: comm_next,
+                guardians: vec![GuardianEntry {
+                    did: 10,
+                    gclass: GuardianClass::Human,
+                }],
+                guardian_threshold: 1,
+                carried_devices: vec![20],
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            },
+        )
+        .expect("sign hybrid m1");
+        assert_eq!(m1.sig_alg(), SigAlg::HybridEd25519MlDsa44);
+        let m1_cbor = m1.encode_dag_cbor().expect("encode hybrid m1");
+        let m1_dec = SignedRootManifest::decode_dag_cbor(&m1_cbor).expect("decode hybrid m1");
+        assert_eq!(m1_dec, m1);
+        m1_dec
+            .verify_agile_with_registry(&reg)
+            .expect("verify hybrid m1");
+    }
+
+    #[cfg(feature = "pq-mldsa")]
+    #[test]
+    fn pq_mldsa_and_hybrid_capability_bundle_admission() {
+        let kp_root =
+            AgileKeypair::from_u64_seed(1, SigAlg::HybridEd25519MlDsa44, 777).expect("hybrid root");
+        let kp_w1 = AgileKeypair::from_u64_seed(10, SigAlg::MlDsa44, 777).expect("ml w1");
+        let kp_w2 =
+            AgileKeypair::from_u64_seed(11, SigAlg::HybridEd25519MlDsa44, 777).expect("hybrid w2");
+        let kp_auth = AgileKeypair::from_u64_seed(301, SigAlg::HybridEd25519MlDsa44, 777)
+            .expect("hybrid auth");
+
+        let mut reg = KeyRegistry::new();
+        reg.register_agile_keypair(&kp_root);
+        reg.register_agile_keypair(&kp_w1);
+        reg.register_agile_keypair(&kp_w2);
+        reg.register_agile_keypair(&kp_auth);
+
+        let d1 = SignedDelegation::sign_agile(
+            &kp_root,
+            DelegationBody {
+                issuer: 1,
+                audience: 2,
+                scope: vec![ScopeEntry {
+                    action: 1,
+                    resource_mask: 0x0F,
+                }],
+                not_before: 10,
+                expiry: 500,
+                parent_cid: None,
+            },
+        )
+        .expect("hybrid delegation");
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"pq-epoch-anchor");
+        let w1 = SignedWitnessReceipt::sign_agile(
+            &kp_w1,
+            WitnessReceiptBody {
+                witness: 10,
+                subject: 2,
+                epoch_cid,
+                distance_cm: 95,
+                timestamp: 99,
+            },
+        )
+        .expect("ml witness 1");
+        let w2 = SignedWitnessReceipt::sign_agile(
+            &kp_w2,
+            WitnessReceiptBody {
+                witness: 11,
+                subject: 2,
+                epoch_cid,
+                distance_cm: 120,
+                timestamp: 100,
+            },
+        )
+        .expect("hybrid witness 2");
+
+        let chal_cid = blake3_cid(DOMAIN_USER_PRESENCE, b"pq-challenge");
+        let presence = SignedUserPresenceAttestation::sign_agile(
+            &kp_auth,
+            UserPresenceBody {
+                authenticator: 301,
+                subject: 2,
+                challenge_cid: chal_cid,
+                attested_at: 98,
+                user_verified: true,
+            },
+        )
+        .expect("hybrid presence");
+
+        let bundle = CapabilityBundle {
+            chain: vec![d1],
+            witnesses: vec![w1, w2],
+            history_merkle_root: Some(epoch_cid),
+            presence: Some(presence),
+        };
+        let bytes = bundle.encode_dag_cbor().expect("encode pq bundle");
+        let decoded = CapabilityBundle::decode_dag_cbor(&bytes).expect("decode pq bundle");
+        assert_eq!(decoded, bundle);
+
+        // Effective SigAlg across Hybrid + MlDsa44 + Hybrid + Hybrid is MlDsa44 (weakest PQ alg).
+        let eff = decoded.verify_all_agile(&reg).expect("verify_all_agile");
+        assert_eq!(eff, SigAlg::MlDsa44);
+        assert!(eff.is_post_quantum());
+
+        // End-to-end symbolic projection + PolicyKernel::admit!
+        let (sym_chain, sym_wits, sym_pres, oracle) =
+            decoded.verify_to_symbolic_with_presence_agile(&reg);
+        let anchor_hash = Hash::from(epoch_cid);
+        let st = NodeState {
+            local_clock: 100,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![10, 11],
+            trusted_authenticators: vec![301],
+            known_epochs: vec![EpochHeader {
+                author: 1,
+                seq: 0,
+                parents: vec![],
+                witness_countersigs: vec![],
+                timestamp: 90,
+                root_hash: anchor_hash,
+                sig: Sig {
+                    signer: 1,
+                    payload_hash: Hash::ZERO,
+                    tag: 0,
+                },
+            }],
+            equivocators: vec![],
+            quorum_k: 2,
+            max_chain_depth: 5,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 30,
+            active_root_epoch: 0,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            current_checkpoint_epoch: 0,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            known_root_manifests: vec![],
+        };
+        let req = IntentRequest {
+            request_id: 77,
+            invoker: 2,
+            tier: Tier::High,
+            required_scope: vec![ScopeEntry {
+                action: 1,
+                resource_mask: 0x03,
+            }],
+            now: 100,
+            chain: sym_chain,
+            witnesses: sym_wits,
+            causal_anchor: Some(anchor_hash),
+            intent_challenge_hash: Hash::from(chal_cid),
+            presence: sym_pres,
+            policy_forbid_flag: false,
+            intent_root_epoch: 0,
+            manifest_epoch: 0,
+        };
+        assert_eq!(admit(&oracle, &st, &req), Decision::Permit);
+
+        // Also test SignedGuardianApproval, SignedRecoveryVeto, and SignedRevocation agile round-trips.
+        let app = SignedGuardianApproval::sign_agile(
+            &kp_w1,
+            GuardianApprovalBody {
+                guardian: 10,
+                target_epoch: 1,
+                target_manifest_cid: epoch_cid,
+            },
+        )
+        .expect("ml approval");
+        app.verify_agile_with_registry(&reg)
+            .expect("verify ml approval");
+
+        let veto = SignedRecoveryVeto::sign_agile(
+            &kp_root,
+            RecoveryVetoBody {
+                root_did: 1,
+                epoch: 0,
+                target_manifest_cid: epoch_cid,
+                veto_checkpoint_epoch: 12,
+            },
+        )
+        .expect("hybrid veto");
+        veto.verify_agile_with_registry(&reg)
+            .expect("verify hybrid veto");
+
+        let rev = SignedRevocation::sign_agile(
+            &kp_root,
+            RevocationBody {
+                target_cid: Some(epoch_cid),
+                target_did: None,
+                issuer: 1,
+                timestamp: 100,
+            },
+        )
+        .expect("hybrid rev");
+        rev.verify_agile_with_registry(&reg)
+            .expect("verify hybrid rev");
+    }
+
+    #[cfg(feature = "pq-mldsa")]
+    #[test]
+    fn miri_fast_pq_mldsa_single_sign_verify() {
+        // Minimal 1-keygen / 1-sign / 1-verify HybridEd25519MlDsa44 Miri smoke test
+        // (zero OS RNG syscalls; exercises fips204 ML-DSA-44 + Ed25519 AND-combiner under Miri).
+        let kp = AgileKeypair::from_seed(20, SigAlg::HybridEd25519MlDsa44, [0x22u8; 32])
+            .expect("hybrid kp");
+        let pk = kp.public_key();
+        let sig = kp
+            .sign_raw(b"daemon-mesh/miri-pq", b"hybrid-msg")
+            .expect("sign hybrid");
+        verify_agile_raw(&pk, b"daemon-mesh/miri-pq", b"hybrid-msg", &sig)
+            .expect("verify hybrid under Miri");
     }
 }

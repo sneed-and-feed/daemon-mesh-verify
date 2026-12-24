@@ -15,7 +15,7 @@
   "properties": {
     "schemaVersion": {
       "type": "string",
-      "const": "3.0.0"
+      "const": "4.0.0"
     },
     "leanToolchain": {
       "type": "string",
@@ -41,6 +41,10 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 18446744073709551615
+    },
+    "Hash256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "Tier": {
       "type": "string",
@@ -121,14 +125,14 @@
       "properties": {
         "epoch": { "$ref": "#/$defs/UInt64" },
         "rootDid": { "$ref": "#/$defs/UInt64" },
-        "manifestHash": { "$ref": "#/$defs/UInt64" },
+        "manifestHash": { "$ref": "#/$defs/Hash256Hex" },
         "prevManifestHash": {
           "oneOf": [
-            { "$ref": "#/$defs/UInt64" },
+            { "$ref": "#/$defs/Hash256Hex" },
             { "type": "null" }
           ]
         },
-        "successorCommitment": { "$ref": "#/$defs/UInt64" },
+        "successorCommitment": { "$ref": "#/$defs/Hash256Hex" },
         "guardians": {
           "type": "array",
           "items": { "$ref": "#/$defs/GuardianEntry" }
@@ -158,7 +162,7 @@
       "required": ["signer", "payloadHash", "tag"],
       "properties": {
         "signer": { "$ref": "#/$defs/UInt64" },
-        "payloadHash": { "$ref": "#/$defs/UInt64" },
+        "payloadHash": { "$ref": "#/$defs/Hash256Hex" },
         "tag": { "$ref": "#/$defs/UInt64" }
       }
     },
@@ -168,7 +172,7 @@
       "required": ["signer", "payloadHash"],
       "properties": {
         "signer": { "$ref": "#/$defs/UInt64" },
-        "payloadHash": { "$ref": "#/$defs/UInt64" }
+        "payloadHash": { "$ref": "#/$defs/Hash256Hex" }
       }
     },
     "Delegation": {
@@ -185,7 +189,7 @@
         "sig"
       ],
       "properties": {
-        "cid": { "$ref": "#/$defs/UInt64" },
+        "cid": { "$ref": "#/$defs/Hash256Hex" },
         "issuer": { "$ref": "#/$defs/UInt64" },
         "audience": { "$ref": "#/$defs/UInt64" },
         "scope": {
@@ -196,7 +200,7 @@
         "expiry": { "$ref": "#/$defs/UInt64" },
         "parentCid": {
           "oneOf": [
-            { "$ref": "#/$defs/UInt64" },
+            { "$ref": "#/$defs/Hash256Hex" },
             { "type": "null" }
           ]
         },
@@ -217,7 +221,7 @@
       "properties": {
         "witness": { "$ref": "#/$defs/UInt64" },
         "subject": { "$ref": "#/$defs/UInt64" },
-        "epochHash": { "$ref": "#/$defs/UInt64" },
+        "epochHash": { "$ref": "#/$defs/Hash256Hex" },
         "distanceCm": { "$ref": "#/$defs/UInt64" },
         "timestamp": { "$ref": "#/$defs/UInt64" },
         "sig": { "$ref": "#/$defs/Sig" }
@@ -240,14 +244,14 @@
         "seq": { "$ref": "#/$defs/UInt64" },
         "parents": {
           "type": "array",
-          "items": { "$ref": "#/$defs/UInt64" }
+          "items": { "$ref": "#/$defs/Hash256Hex" }
         },
         "witnessCountersigs": {
           "type": "array",
           "items": { "$ref": "#/$defs/WitnessReceipt" }
         },
         "timestamp": { "$ref": "#/$defs/UInt64" },
-        "rootHash": { "$ref": "#/$defs/UInt64" },
+        "rootHash": { "$ref": "#/$defs/Hash256Hex" },
         "sig": { "$ref": "#/$defs/Sig" }
       }
     },
@@ -265,7 +269,7 @@
       "properties": {
         "authenticator": { "$ref": "#/$defs/UInt64" },
         "subject": { "$ref": "#/$defs/UInt64" },
-        "challengeHash": { "$ref": "#/$defs/UInt64" },
+        "challengeHash": { "$ref": "#/$defs/Hash256Hex" },
         "attestedAt": { "$ref": "#/$defs/UInt64" },
         "userVerified": { "type": "boolean" },
         "sig": { "$ref": "#/$defs/Sig" }
@@ -303,7 +307,7 @@
         "localClock": { "$ref": "#/$defs/UInt64" },
         "revokedCids": {
           "type": "array",
-          "items": { "$ref": "#/$defs/UInt64" }
+          "items": { "$ref": "#/$defs/Hash256Hex" }
         },
         "revokedDids": {
           "type": "array",
@@ -331,8 +335,8 @@
         "maxWitnessAgeSec": { "$ref": "#/$defs/UInt64" },
         "maxPresenceAgeSec": { "$ref": "#/$defs/UInt64" },
         "activeRootEpoch": { "$ref": "#/$defs/UInt64" },
-        "activeManifestHash": { "$ref": "#/$defs/UInt64" },
-        "activeSuccessorCommitment": { "$ref": "#/$defs/UInt64" },
+        "activeManifestHash": { "$ref": "#/$defs/Hash256Hex" },
+        "activeSuccessorCommitment": { "$ref": "#/$defs/Hash256Hex" },
         "rootEquivocated": { "type": "boolean" },
         "recoveryPending": { "type": "boolean" },
         "recoveryStartEpoch": { "$ref": "#/$defs/UInt64" },
@@ -388,11 +392,11 @@
         },
         "causalAnchor": {
           "oneOf": [
-            { "$ref": "#/$defs/UInt64" },
+            { "$ref": "#/$defs/Hash256Hex" },
             { "type": "null" }
           ]
         },
-        "intentChallengeHash": { "$ref": "#/$defs/UInt64" },
+        "intentChallengeHash": { "$ref": "#/$defs/Hash256Hex" },
         "presence": {
           "oneOf": [
             { "$ref": "#/$defs/UserPresenceAttestation" },

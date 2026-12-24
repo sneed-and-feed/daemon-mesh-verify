@@ -9,16 +9,20 @@ use sim_core::{
     DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_DELEGATION, DOMAIN_EPOCH, DOMAIN_GUARDIAN_APPROVAL,
     DOMAIN_RECOVERY_VETO, DOMAIN_REVOCATION, DOMAIN_ROOT_MANIFEST, DOMAIN_USER_PRESENCE,
     DOMAIN_WITNESS, DaemonKeypair, Delegation, DelegationBody, EpochHeader, EpochHeaderBody,
-    GuardianApprovalBody, GuardianClass, GuardianEntry, KeyRegistry, NodeState, RecoveryVetoBody,
-    RevocationBody, RootManifestBody, ScopeEntry, Sig, SignedDelegation, SignedEpochHeader,
-    SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedRootManifest,
-    SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody, WitnessReceipt,
-    WitnessReceiptBody, blake3_cid, compute_successor_commitment, from_dag_cbor, merge_state,
-    security_sets_eq, to_dag_cbor, verify_cid, verify_successor_commitment,
+    GuardianApprovalBody, GuardianClass, GuardianEntry, Hash, KeyRegistry, NodeState,
+    RecoveryVetoBody, RevocationBody, RootManifestBody, ScopeEntry, Sig, SignedDelegation,
+    SignedEpochHeader, SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation,
+    SignedRootManifest, SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody,
+    WitnessReceipt, WitnessReceiptBody, blake3_cid, compute_successor_commitment, from_dag_cbor,
+    merge_state, security_sets_eq, to_dag_cbor, verify_cid, verify_successor_commitment,
 };
 
 fn arb_cid() -> impl Strategy<Value = Cid> {
     prop::array::uniform32(any::<u8>()).prop_map(Cid)
+}
+
+fn arb_hash() -> impl Strategy<Value = Hash> {
+    prop::array::uniform32(any::<u8>()).prop_map(Hash)
 }
 
 fn arb_scope_entry() -> impl Strategy<Value = ScopeEntry> {
@@ -33,7 +37,7 @@ fn arb_scope() -> impl Strategy<Value = Vec<ScopeEntry>> {
 }
 
 fn arb_sig() -> impl Strategy<Value = Sig> {
-    (any::<u64>(), any::<u64>(), any::<u64>()).prop_map(|(signer, payload_hash, tag)| Sig {
+    (any::<u64>(), arb_hash(), any::<u64>()).prop_map(|(signer, payload_hash, tag)| Sig {
         signer,
         payload_hash,
         tag,
@@ -42,13 +46,13 @@ fn arb_sig() -> impl Strategy<Value = Sig> {
 
 fn arb_delegation() -> impl Strategy<Value = Delegation> {
     (
-        any::<u64>(),
+        arb_hash(),
         any::<u64>(),
         any::<u64>(),
         arb_scope(),
         any::<u64>(),
         any::<u64>(),
-        proptest::option::of(any::<u64>()),
+        proptest::option::of(arb_hash()),
         arb_sig(),
     )
         .prop_map(
@@ -69,7 +73,7 @@ fn arb_witness_receipt() -> impl Strategy<Value = WitnessReceipt> {
     (
         any::<u64>(),
         any::<u64>(),
-        any::<u64>(),
+        arb_hash(),
         any::<u64>(),
         any::<u64>(),
         arb_sig(),
@@ -90,10 +94,10 @@ fn arb_epoch_header() -> impl Strategy<Value = EpochHeader> {
     (
         any::<u64>(),
         any::<u64>(),
-        prop::collection::vec(any::<u64>(), 0..4),
+        prop::collection::vec(arb_hash(), 0..4),
         prop::collection::vec(arb_witness_receipt(), 0..4),
         any::<u64>(),
-        any::<u64>(),
+        arb_hash(),
         arb_sig(),
     )
         .prop_map(
@@ -209,7 +213,7 @@ fn arb_user_presence_body() -> impl Strategy<Value = UserPresenceBody> {
 fn arb_node_state() -> impl Strategy<Value = NodeState> {
     (
         0u64..1_000_000,
-        prop::collection::vec(0u64..32, 0..16),
+        prop::collection::vec((0u64..32).prop_map(Hash::from_u64), 0..16),
         prop::collection::vec(0u64..32, 0..16),
         prop::collection::vec(0u64..32, 0..16),
     )
@@ -228,8 +232,8 @@ fn arb_node_state() -> impl Strategy<Value = NodeState> {
                 max_witness_age_sec: 30,
                 max_presence_age_sec: 60,
                 active_root_epoch: 0,
-                active_manifest_hash: 0,
-                active_successor_commitment: 1,
+                active_manifest_hash: Hash::ZERO,
+                active_successor_commitment: Hash::ONE,
                 root_equivocated: false,
                 recovery_pending: false,
                 recovery_start_epoch: 0,
@@ -428,10 +432,10 @@ proptest! {
         let wit_kp = DaemonKeypair::from_u64_seed(wit_body.witness, seed);
         let signed_wit = SignedWitnessReceipt::sign(&wit_kp, wit_body).expect("sign witness");
         prop_assert!(signed_wit.verify(&wit_kp.verifying_key()).is_ok());
-        let mut t_wit_sig = signed_wit;
+        let mut t_wit_sig = signed_wit.clone();
         t_wit_sig.signature[sig_byte_idx] ^= mask;
         prop_assert!(t_wit_sig.verify(&wit_kp.verifying_key()).is_err());
-        let mut t_wit_cid = signed_wit;
+        let mut t_wit_cid = signed_wit.clone();
         t_wit_cid.cid.0[cid_byte_idx] ^= mask;
         prop_assert!(t_wit_cid.verify(&wit_kp.verifying_key()).is_err());
         let mut wit_cbor = to_dag_cbor(&signed_wit.body).expect("wit body cbor");
@@ -458,7 +462,7 @@ proptest! {
         let rev_kp = DaemonKeypair::from_u64_seed(rev_body.issuer, seed.wrapping_add(2));
         let signed_rev = SignedRevocation::sign(&rev_kp, rev_body).expect("sign rev");
         prop_assert!(signed_rev.verify(&rev_kp.verifying_key()).is_ok());
-        let mut t_rev_sig = signed_rev;
+        let mut t_rev_sig = signed_rev.clone();
         t_rev_sig.signature[sig_byte_idx] ^= mask;
         prop_assert!(t_rev_sig.verify(&rev_kp.verifying_key()).is_err());
         let mut rev_cbor = to_dag_cbor(&signed_rev.body).expect("rev body cbor");
@@ -665,7 +669,7 @@ proptest! {
         let bytes2 = signed.encode_dag_cbor().expect("deterministic encode presence");
         prop_assert_eq!(&bytes1, &bytes2);
         let decoded = SignedUserPresenceAttestation::decode_dag_cbor(&bytes1).expect("decode presence");
-        prop_assert_eq!(decoded, signed);
+        prop_assert_eq!(&decoded, &signed);
 
         let mut with_trailing = bytes1;
         with_trailing.push(0x00);
@@ -674,17 +678,17 @@ proptest! {
         let mask = 1u8 << bit_idx;
 
         // 1. Single-bit mutation in Ed25519 signature MUST fail verification.
-        let mut t_sig = signed;
+        let mut t_sig = signed.clone();
         t_sig.signature[sig_byte_idx] ^= mask;
         prop_assert!(t_sig.verify(&vk).is_err());
 
         // 2. Single-bit mutation in BLAKE3 CID MUST fail verification.
-        let mut t_cid = signed;
+        let mut t_cid = signed.clone();
         t_cid.cid.0[cid_byte_idx] ^= mask;
         prop_assert!(t_cid.verify(&vk).is_err());
 
         // 3. Single-bit mutation in body MUST fail verification.
-        let mut t_body = signed;
+        let mut t_body = signed.clone();
         t_body.body.user_verified = !t_body.body.user_verified;
         prop_assert!(t_body.verify(&vk).is_err());
 
@@ -757,10 +761,10 @@ proptest! {
         prop_assert!(approval.verify(&g_kp.verifying_key()).is_ok());
         let app_bytes = approval.encode_dag_cbor().expect("encode approval");
         prop_assert_eq!(
-            SignedGuardianApproval::decode_dag_cbor(&app_bytes).expect("decode approval"),
-            approval
+            &SignedGuardianApproval::decode_dag_cbor(&app_bytes).expect("decode approval"),
+            &approval
         );
-        let mut t_app = approval;
+        let mut t_app = approval.clone();
         t_app.signature[sig_byte_idx] ^= mask;
         prop_assert!(t_app.verify(&g_kp.verifying_key()).is_err());
         let mut app_cbor = to_dag_cbor(&approval.body).expect("app body");
@@ -782,10 +786,10 @@ proptest! {
         prop_assert!(veto.verify(&root_vk).is_ok());
         let veto_bytes = veto.encode_dag_cbor().expect("encode veto");
         prop_assert_eq!(
-            SignedRecoveryVeto::decode_dag_cbor(&veto_bytes).expect("decode veto"),
-            veto
+            &SignedRecoveryVeto::decode_dag_cbor(&veto_bytes).expect("decode veto"),
+            &veto
         );
-        let mut t_veto = veto;
+        let mut t_veto = veto.clone();
         t_veto.signature[sig_byte_idx] ^= mask;
         prop_assert!(t_veto.verify(&root_vk).is_err());
         let mut veto_cbor = to_dag_cbor(&veto.body).expect("veto body");

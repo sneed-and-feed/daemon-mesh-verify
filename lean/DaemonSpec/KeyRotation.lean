@@ -23,12 +23,14 @@ structure KeyRotationRecord where
   sigByRoot : Option Sig
   deriving Repr, DecidableEq
 
-private def keyRotationFnvOffset : UInt64 := 14695981039346656037
-
 def keyRotationPayloadHash (rec : KeyRotationRecord) : Hash :=
-  let h := fnvMixNat (fnvMixNat keyRotationFnvOffset 11) rec.did
-  let h := fnvMixNat (fnvMixNat (fnvMixNat (fnvMixNat h rec.seq) rec.oldPubkey) rec.newPubkey) rec.timestamp
-  h.toNat % 0x20000000000000
+  hash256FromWords
+    [ UInt64.ofNat 11,
+      UInt64.ofNat rec.did,
+      UInt64.ofNat rec.seq,
+      UInt64.ofNat rec.oldPubkey,
+      UInt64.ofNat rec.newPubkey,
+      UInt64.ofNat rec.timestamp ]
 
 structure KeyRotationLedger where
   rootDid : Did

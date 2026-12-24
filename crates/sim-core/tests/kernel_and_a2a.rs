@@ -78,10 +78,10 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: 90,
-            root_hash: 500,
+            root_hash: Hash::from_u64(500),
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -101,7 +101,7 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         max_witness_age_sec: 30,
         max_presence_age_sec: 30,
         active_root_epoch: 2,
-        active_manifest_hash: 50002,
+        active_manifest_hash: Hash::from_u64(50002),
         active_successor_commitment: successor_commitment_hash(101),
         root_equivocated: false,
         recovery_pending: false,
@@ -116,7 +116,7 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
     let d1 = sign_delegation_sym(
         &mut oracle,
         Delegation {
-            cid: 101,
+            cid: Hash::from_u64(101),
             issuer: 1,
             audience: 2,
             scope: vec![ScopeEntry {
@@ -128,7 +128,7 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
             parent_cid: None,
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -137,7 +137,7 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
     let d2 = sign_delegation_sym(
         &mut oracle,
         Delegation {
-            cid: 102,
+            cid: Hash::from_u64(102),
             issuer: 2,
             audience: 3,
             scope: vec![ScopeEntry {
@@ -146,10 +146,10 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
             }],
             not_before: 60,
             expiry: 180,
-            parent_cid: Some(101),
+            parent_cid: Some(Hash::from_u64(101)),
             sig: Sig {
                 signer: 2,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -160,12 +160,12 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         WitnessReceipt {
             witness: 10,
             subject: 3,
-            epoch_hash: 500,
+            epoch_hash: Hash::from_u64(500),
             distance_cm: 120,
             timestamp: 95,
             sig: Sig {
                 signer: 10,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -176,12 +176,12 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         WitnessReceipt {
             witness: 11,
             subject: 3,
-            epoch_hash: 500,
+            epoch_hash: Hash::from_u64(500),
             distance_cm: 250,
             timestamp: 98,
             sig: Sig {
                 signer: 11,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -192,12 +192,12 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         UserPresenceAttestation {
             authenticator: 301,
             subject: 3,
-            challenge_hash: 7777,
+            challenge_hash: Hash::from_u64(7777),
             attested_at: 96,
             user_verified: true,
             sig: Sig {
                 signer: 301,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -214,8 +214,8 @@ fn valid_high_fixture() -> (ListOracle, NodeState, IntentRequest) {
         now: 100,
         chain: vec![d1, d2],
         witnesses: vec![w1, w2],
-        causal_anchor: Some(500),
-        intent_challenge_hash: 7777,
+        causal_anchor: Some(Hash::from_u64(500)),
+        intent_challenge_hash: Hash::from_u64(7777),
         presence: Some(presence),
         policy_forbid_flag: false,
         intent_root_epoch: 2,
@@ -245,7 +245,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
     let d1 = sign_delegation_sym(
         &mut o2,
         Delegation {
-            cid: 101,
+            cid: Hash::from_u64(101),
             issuer: 1,
             audience: 2,
             scope: vec![ScopeEntry {
@@ -257,7 +257,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
             parent_cid: None,
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -265,7 +265,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
     let d2_dup = sign_delegation_sym(
         &mut o2,
         Delegation {
-            cid: 101, // duplicate cid!
+            cid: Hash::from_u64(101), // duplicate cid!
             issuer: 2,
             audience: 3,
             scope: vec![ScopeEntry {
@@ -274,10 +274,10 @@ fn all_23_deny_reasons_and_canonical_precedence() {
             }],
             not_before: 60,
             expiry: 180,
-            parent_cid: Some(101),
+            parent_cid: Some(Hash::from_u64(101)),
             sig: Sig {
                 signer: 2,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -299,7 +299,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
 
     // 4. InvalidSignature (chain) beats RevokedCid
     let mut st = base_st.clone();
-    st.revoked_cids.push(101);
+    st.revoked_cids.push(Hash::from_u64(101));
     assert_eq!(
         admit(&empty_oracle, &st, &base_req),
         Decision::Deny(DenyReason::InvalidSignature)
@@ -307,7 +307,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
 
     // 5. RevokedCid beats RevokedIssuer
     let mut st = base_st.clone();
-    st.revoked_cids.push(102);
+    st.revoked_cids.push(Hash::from_u64(102));
     st.revoked_dids.push(1);
     assert_eq!(
         admit(&oracle, &st, &base_req),
@@ -367,7 +367,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
 
     // 11. MissingCausalAnchor beats witness checks on High and Medium
     let mut req = base_req.clone();
-    req.causal_anchor = Some(999_999);
+    req.causal_anchor = Some(Hash::from_u64(999_999));
     req.witnesses.clear();
     assert_eq!(
         admit(&oracle, &base_st, &req),
@@ -386,7 +386,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
     let mut st = base_st.clone();
     st.quorum_k = 0;
     let mut req = base_req.clone();
-    req.witnesses[0].sig.payload_hash ^= 1;
+    req.witnesses[0].sig.payload_hash.0[31] ^= 1;
     assert_eq!(
         admit(&oracle, &st, &req),
         Decision::Deny(DenyReason::InsufficientWitnessQuorum)
@@ -396,7 +396,7 @@ fn all_23_deny_reasons_and_canonical_precedence() {
     let mut st = base_st.clone();
     st.revoked_dids.push(11);
     let mut req = base_req.clone();
-    req.witnesses[0].sig.payload_hash ^= 1;
+    req.witnesses[0].sig.payload_hash.0[31] ^= 1;
     assert_eq!(
         admit(&oracle, &st, &req),
         Decision::Deny(DenyReason::InvalidSignature)
@@ -485,12 +485,12 @@ fn all_23_deny_reasons_and_canonical_precedence() {
         UserPresenceAttestation {
             authenticator: 301,
             subject: 3,
-            challenge_hash: 9999, // mismatch
-            attested_at: 10,      // also stale
+            challenge_hash: Hash::from_u64(9999), // mismatch
+            attested_at: 10,                      // also stale
             user_verified: true,
             sig: Sig {
                 signer: 301,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -514,12 +514,12 @@ fn all_23_deny_reasons_and_canonical_precedence() {
         UserPresenceAttestation {
             authenticator: 301,
             subject: 3,
-            challenge_hash: 7777,
+            challenge_hash: Hash::from_u64(7777),
             attested_at: 69, // age 31 > max 30
             user_verified: true,
             sig: Sig {
                 signer: 301,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -610,13 +610,13 @@ fn causal_dag_anchoring_and_equivocation_quarantine() {
         EpochHeader {
             author: 1,
             seq: 1,
-            parents: vec![500],
+            parents: vec![Hash::from_u64(500)],
             witness_countersigs: vec![],
             timestamp: 100,
-            root_hash: 501,
+            root_hash: Hash::from_u64(501),
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -629,12 +629,12 @@ fn causal_dag_anchoring_and_equivocation_quarantine() {
         WitnessReceipt {
             witness: 10,
             subject: 1,
-            epoch_hash: 501,
+            epoch_hash: Hash::from_u64(501),
             distance_cm: 100,
             timestamp: 99,
             sig: Sig {
                 signer: 10,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -644,13 +644,13 @@ fn causal_dag_anchoring_and_equivocation_quarantine() {
         EpochHeader {
             author: 1,
             seq: 1,
-            parents: vec![500],
+            parents: vec![Hash::from_u64(500)],
             witness_countersigs: vec![counter_wit],
             timestamp: 100,
-            root_hash: 501,
+            root_hash: Hash::from_u64(501),
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -666,13 +666,13 @@ fn causal_dag_anchoring_and_equivocation_quarantine() {
         EpochHeader {
             author: 1,
             seq: 1,
-            parents: vec![500],
+            parents: vec![Hash::from_u64(500)],
             witness_countersigs: vec![],
             timestamp: 101,
-            root_hash: 999,
+            root_hash: Hash::from_u64(999),
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         },
@@ -683,8 +683,8 @@ fn causal_dag_anchoring_and_equivocation_quarantine() {
         Some(FaultEvidence {
             actor: 1,
             seq: 1,
-            root_hash1: 501,
-            root_hash2: 999,
+            root_hash1: Hash::from_u64(501),
+            root_hash2: Hash::from_u64(999),
         })
     );
     assert!(state2.equivocators.contains(&1));
@@ -776,7 +776,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
 
     let bundle_no_presence = CapabilityBundle {
         chain: vec![d1.clone(), d2.clone()],
-        witnesses: vec![w1, w2],
+        witnesses: vec![w1.clone(), w2.clone()],
         history_merkle_root: Some(epoch_cid),
         presence: None,
     };
@@ -830,7 +830,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
 
     let (sym_chain, sym_witnesses, sym_presence, oracle) =
         decoded.verify_to_symbolic_with_presence(&registry);
-    let anchor_hash: Hash = epoch_cid.to_hash53();
+    let anchor_hash: Hash = Hash::from(epoch_cid);
     let state = NodeState {
         local_clock: 100,
         revoked_cids: vec![],
@@ -846,7 +846,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
             root_hash: anchor_hash,
             sig: Sig {
                 signer: 1,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 0,
             },
         }],
@@ -857,7 +857,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
         max_witness_age_sec: 30,
         max_presence_age_sec: 30,
         active_root_epoch: 2,
-        active_manifest_hash: 50002,
+        active_manifest_hash: Hash::from_u64(50002),
         active_successor_commitment: successor_commitment_hash(101),
         root_equivocated: false,
         recovery_pending: false,
@@ -881,7 +881,7 @@ fn real_crypto_wire_bundle_admission_and_byte_budget() {
         chain: sym_chain,
         witnesses: sym_witnesses,
         causal_anchor: Some(anchor_hash),
-        intent_challenge_hash: challenge_cid.to_hash53(),
+        intent_challenge_hash: Hash::from(challenge_cid),
         presence: sym_presence,
         policy_forbid_flag: false,
         intent_root_epoch: 2,
@@ -947,7 +947,7 @@ fn a2a_agent_card_and_jsonrpc_frame_validation() {
         json!({ "doorId": 1 }),
         &[del],
         vec![],
-        Some(12345),
+        Some(Hash::from_u64(12345)),
         Some(PolicyReceipt {
             request_id: 10,
             decision: DecisionKind::Permit,
@@ -997,7 +997,7 @@ fn golden_vector_suite_schema_deserialization_and_evaluation() {
     let (oracle, state, req) = valid_high_fixture();
     let expected_receipt = evaluate_intent(&oracle, &state, &req);
     let suite_json = serde_json::to_string_pretty(&json!({
-        "schemaVersion": "3.0.0",
+        "schemaVersion": "4.0.0",
         "leanToolchain": "leanprover/lean4:v4.36.0",
         "seed": 20261214u64,
         "vectorCount": 1,

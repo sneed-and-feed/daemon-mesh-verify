@@ -24,6 +24,7 @@ cedar-policy = "4.15.0"
 cedar-policy-symcc = "0.9.1"
 
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-44"] }
 blake3 = "1"
 ciborium = "0.2"
 
@@ -37,6 +38,9 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 
 plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series", "point_series", "area_series"] }
+
+noq = { version = "1.7.0", default-features = false, features = ["rustls", "ring", "ring-ml-kem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 proptest = "1"
 criterion = "0.5"

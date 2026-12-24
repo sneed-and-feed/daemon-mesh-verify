@@ -311,7 +311,7 @@ pub fn sample_witness_receipts(
                 timestamp: now_sec,
                 sig: Sig {
                     signer: witness_did,
-                    payload_hash: 0,
+                    payload_hash: Hash::ZERO,
                     tag: 1,
                 },
             };

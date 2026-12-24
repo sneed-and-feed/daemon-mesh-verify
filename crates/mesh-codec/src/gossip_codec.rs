@@ -1,5 +1,6 @@
-//! Zero-dependency canonical compact binary codec for all five CRDT gossip delta
-//! variants (`Revocation`, `Fault`, `KeyRotation`, `RootFault`, `RecoveryVeto`).
+//! Zero-dependency canonical compact binary codec for all six CRDT gossip delta
+//! variants (`Revocation`, `Fault`, `KeyRotation`, `RootFault`, `RecoveryVeto`,
+//! `CidAnnounce`).
 //!
 //! Matches the exact wire layout of `mesh-iroh::gossip::GossipDelta::{encode_compact,
 //! decode_compact}` while enforcing strict canonicality (canonical unsigned LEB128,
@@ -22,6 +23,25 @@ pub const DELTA_TAG_ROTATION: u8 = 0x03;
 pub const DELTA_TAG_ROOT_FAULT: u8 = 0x04;
 /// Wire delta tag for `RecoveryVeto`.
 pub const DELTA_TAG_RECOVERY_VETO: u8 = 0x05;
+/// Wire delta tag for `CidAnnounce`.
+pub const DELTA_TAG_CID_ANNOUNCE: u8 = 0x06;
+
+/// `CidAnnounce` kind discriminant for `Revocation` (`1`).
+pub const CID_ANNOUNCE_KIND_REVOCATION: u8 = 1;
+/// `CidAnnounce` kind discriminant for `Fault` (`2`).
+pub const CID_ANNOUNCE_KIND_FAULT: u8 = 2;
+/// `CidAnnounce` kind discriminant for `KeyRotation` (`3`).
+pub const CID_ANNOUNCE_KIND_KEY_ROTATION: u8 = 3;
+/// `CidAnnounce` kind discriminant for `RootFault` (`4`).
+pub const CID_ANNOUNCE_KIND_ROOT_FAULT: u8 = 4;
+/// `CidAnnounce` kind discriminant for `RecoveryVeto` (`5`).
+pub const CID_ANNOUNCE_KIND_RECOVERY_VETO: u8 = 5;
+/// `CidAnnounce` kind discriminant for `RootManifest` (`6`).
+pub const CID_ANNOUNCE_KIND_ROOT_MANIFEST: u8 = 6;
+/// Minimum valid `CidAnnounce` kind discriminant (`1`).
+pub const CID_ANNOUNCE_KIND_MIN: u8 = CID_ANNOUNCE_KIND_REVOCATION;
+/// Maximum valid `CidAnnounce` kind discriminant (`6`).
+pub const CID_ANNOUNCE_KIND_MAX: u8 = CID_ANNOUNCE_KIND_ROOT_MANIFEST;
 
 /// Errors produced when compact-encoding or decoding gossip deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,12 +50,16 @@ pub enum GossipCodecError {
     PayloadTooLarge { size: usize, limit: usize },
     /// Input buffer ended before the expected field could be read.
     UnexpectedEof { needed: usize, remaining: usize },
-    /// Leading delta tag byte is not one of `0x01..=0x05`.
+    /// Leading delta tag byte is not one of `0x01..=0x06`.
     UnknownDeltaTag(u8),
     /// Reserved flag bits were set for `tag`.
     InvalidFlags { tag: u8, flags: u8 },
     /// Boolean flag byte in `RootFault` was outside `0..=1`.
     InvalidBoolFlag(u8),
+    /// `CidAnnounce` kind byte was outside the valid domain `1..=6`.
+    InvalidCidAnnounceKind(u8),
+    /// `CidAnnounce` byte length was `0` or exceeded `u32::MAX`.
+    InvalidCidAnnounceByteLen(u64),
     /// `KeyRotation` had flag `0x01` set (`has_retiring_sig`) but its 64-byte signature was all zeros.
     NonCanonicalRotationSignature,
     /// Input contained unconsumed trailing bytes after the delta payload.
@@ -69,6 +93,16 @@ impl fmt::Display for GossipCodecError {
                 write!(f, "invalid flags 0x{flags:02x} for delta tag 0x{tag:02x}")
             }
             Self::InvalidBoolFlag(v) => write!(f, "invalid root fault flag 0x{v:02x}"),
+            Self::InvalidCidAnnounceKind(kind) => {
+                write!(f, "invalid cid announce kind {kind} (expected 1..=6)")
+            }
+            Self::InvalidCidAnnounceByteLen(len) => {
+                write!(
+                    f,
+                    "invalid cid announce byte_len {len} (expected 1..={})",
+                    u32::MAX
+                )
+            }
             Self::NonCanonicalRotationSignature => f.write_str(
                 "non-canonical key rotation: flag 0x01 set with all-zero retiring signature",
             ),
@@ -89,7 +123,7 @@ impl Error for GossipCodecError {
     }
 }
 
-/// Zero-dependency compact wire representation of all five gossip delta variants.
+/// Zero-dependency compact wire representation of all six gossip delta variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactGossipDelta {
     /// `0x01`: Signed CID/DID revocation notice.
@@ -101,14 +135,14 @@ pub enum CompactGossipDelta {
         timestamp: u64,
         signature: [u8; 64],
     },
-    /// `0x02`: Signed equivocation fault evidence notice.
+    /// `0x02`: Signed equivocation fault evidence notice (256-bit root hashes).
     Fault {
         cid: [u8; 32],
         reporter: u64,
         actor: u64,
         seq: u64,
-        root_hash1: u64,
-        root_hash2: u64,
+        root_hash1: [u8; 32],
+        root_hash2: [u8; 32],
         timestamp: u64,
         signature: [u8; 64],
     },
@@ -122,14 +156,14 @@ pub enum CompactGossipDelta {
         sig_by_retiring: [u8; 64],
         sig_by_root: Option<[u8; 64]>,
     },
-    /// `0x04`: Signed owner-root equivocation or veto fault evidence notice.
+    /// `0x04`: Signed owner-root equivocation or veto fault evidence notice (256-bit manifest hashes).
     RootFault {
         cid: [u8; 32],
         is_equivocation: bool,
         reporter: u64,
         epoch: u64,
-        manifest_hash1: u64,
-        manifest_hash2: u64,
+        manifest_hash1: [u8; 32],
+        manifest_hash2: [u8; 32],
         root_did: u64,
         timestamp: u64,
         signature: [u8; 64],
@@ -143,6 +177,13 @@ pub enum CompactGossipDelta {
         veto_checkpoint_epoch: u64,
         signature: [u8; 64],
     },
+    /// `0x06`: Compact CID announcement for out-of-band object hydration (e.g. PQ-signed gossip objects).
+    CidAnnounce {
+        kind: u8,
+        root_epoch: Option<u64>,
+        cid: [u8; 32],
+        byte_len: u32,
+    },
 }
 
 impl CompactGossipDelta {
@@ -155,6 +196,7 @@ impl CompactGossipDelta {
             Self::KeyRotation { .. } => DELTA_TAG_ROTATION,
             Self::RootFault { .. } => DELTA_TAG_ROOT_FAULT,
             Self::RecoveryVeto { .. } => DELTA_TAG_RECOVERY_VETO,
+            Self::CidAnnounce { .. } => DELTA_TAG_CID_ANNOUNCE,
         }
     }
 
@@ -164,6 +206,7 @@ impl CompactGossipDelta {
     pub const fn root_epoch_tag(&self) -> Option<u64> {
         match self {
             Self::RootFault { epoch, .. } | Self::RecoveryVeto { epoch, .. } => Some(*epoch),
+            Self::CidAnnounce { root_epoch, .. } => *root_epoch,
             Self::Revocation { .. } | Self::Fault { .. } | Self::KeyRotation { .. } => None,
         }
     }
@@ -244,8 +287,8 @@ impl CompactGossipDelta {
                 w.push_leb(*reporter);
                 w.push_leb(*actor);
                 w.push_leb(*seq);
-                w.push_leb(*root_hash1);
-                w.push_leb(*root_hash2);
+                w.push_slice(root_hash1);
+                w.push_slice(root_hash2);
                 w.push_leb(*timestamp);
                 w.push_slice(signature);
             }
@@ -297,8 +340,8 @@ impl CompactGossipDelta {
                 w.push_u8(u8::from(*is_equivocation));
                 w.push_leb(*reporter);
                 w.push_leb(*epoch);
-                w.push_leb(*manifest_hash1);
-                w.push_leb(*manifest_hash2);
+                w.push_slice(manifest_hash1);
+                w.push_slice(manifest_hash2);
                 w.push_leb(*root_did);
                 w.push_leb(*timestamp);
                 w.push_slice(signature);
@@ -318,6 +361,14 @@ impl CompactGossipDelta {
                 w.push_slice(target_manifest_cid);
                 w.push_leb(*veto_checkpoint_epoch);
                 w.push_slice(signature);
+            }
+            Self::CidAnnounce {
+                kind,
+                root_epoch,
+                cid,
+                byte_len,
+            } => {
+                return encode_cid_announce_into_slice(*kind, *root_epoch, cid, *byte_len, buf);
             }
         }
 
@@ -374,8 +425,8 @@ pub enum CompactGossipDeltaBorrowed<'a> {
         reporter: u64,
         actor: u64,
         seq: u64,
-        root_hash1: u64,
-        root_hash2: u64,
+        root_hash1: &'a [u8],
+        root_hash2: &'a [u8],
         timestamp: u64,
         signature: &'a [u8],
     },
@@ -393,8 +444,8 @@ pub enum CompactGossipDeltaBorrowed<'a> {
         is_equivocation: bool,
         reporter: u64,
         epoch: u64,
-        manifest_hash1: u64,
-        manifest_hash2: u64,
+        manifest_hash1: &'a [u8],
+        manifest_hash2: &'a [u8],
         root_did: u64,
         timestamp: u64,
         signature: &'a [u8],
@@ -406,6 +457,12 @@ pub enum CompactGossipDeltaBorrowed<'a> {
         target_manifest_cid: &'a [u8],
         veto_checkpoint_epoch: u64,
         signature: &'a [u8],
+    },
+    CidAnnounce {
+        kind: u8,
+        root_epoch: Option<u64>,
+        cid: &'a [u8],
+        byte_len: u32,
     },
 }
 
@@ -419,6 +476,7 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
             Self::KeyRotation { .. } => DELTA_TAG_ROTATION,
             Self::RootFault { .. } => DELTA_TAG_ROOT_FAULT,
             Self::RecoveryVeto { .. } => DELTA_TAG_RECOVERY_VETO,
+            Self::CidAnnounce { .. } => DELTA_TAG_CID_ANNOUNCE,
         }
     }
 
@@ -427,6 +485,7 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
     pub const fn root_epoch_tag(&self) -> Option<u64> {
         match self {
             Self::RootFault { epoch, .. } | Self::RecoveryVeto { epoch, .. } => Some(*epoch),
+            Self::CidAnnounce { root_epoch, .. } => *root_epoch,
             Self::Revocation { .. } | Self::Fault { .. } | Self::KeyRotation { .. } => None,
         }
     }
@@ -441,7 +500,7 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
         }
         let mut pos = 0usize;
         let tag = take_u8_at(bytes, &mut pos)?;
-        if !(DELTA_TAG_REVOCATION..=DELTA_TAG_RECOVERY_VETO).contains(&tag) {
+        if !(DELTA_TAG_REVOCATION..=DELTA_TAG_CID_ANNOUNCE).contains(&tag) {
             return Err(GossipCodecError::UnknownDeltaTag(tag));
         }
         let body = &bytes[pos..];
@@ -451,7 +510,8 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
             DELTA_TAG_ROTATION => Self::decode_key_rotation_body(body),
             DELTA_TAG_ROOT_FAULT => Self::decode_root_fault_body(body),
             DELTA_TAG_RECOVERY_VETO => Self::decode_recovery_veto_body(body),
-            _ => unreachable!("range check guarantees 0x01..=0x05"),
+            DELTA_TAG_CID_ANNOUNCE => Self::decode_cid_announce_body(body),
+            _ => unreachable!("range check guarantees 0x01..=0x06"),
         }
     }
 
@@ -499,8 +559,8 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
         let reporter = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
         let actor = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
         let seq = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
-        let root_hash1 = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
-        let root_hash2 = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
+        let root_hash1 = take_slice_at(bytes, &mut pos, 32)?;
+        let root_hash2 = take_slice_at(bytes, &mut pos, 32)?;
         let timestamp = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
         let signature = take_slice_at(bytes, &mut pos, 64)?;
         if pos != bytes.len() {
@@ -573,8 +633,8 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
         };
         let reporter = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
         let epoch = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
-        let manifest_hash1 = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
-        let manifest_hash2 = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
+        let manifest_hash1 = take_slice_at(bytes, &mut pos, 32)?;
+        let manifest_hash2 = take_slice_at(bytes, &mut pos, 32)?;
         let root_did = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
         let timestamp = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
         let signature = take_slice_at(bytes, &mut pos, 64)?;
@@ -616,6 +676,41 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
         })
     }
 
+    /// Decode `0x06 CidAnnounce` body bytes (after the leading tag byte).
+    pub fn decode_cid_announce_body(bytes: &'a [u8]) -> Result<Self, GossipCodecError> {
+        let mut pos = 0usize;
+        let kind = take_u8_at(bytes, &mut pos)?;
+        if !(CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX).contains(&kind) {
+            return Err(GossipCodecError::InvalidCidAnnounceKind(kind));
+        }
+        let epoch_flag = take_u8_at(bytes, &mut pos)?;
+        let root_epoch = match epoch_flag {
+            0x00 => None,
+            0x01 => Some(crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?),
+            other => {
+                return Err(GossipCodecError::InvalidFlags {
+                    tag: DELTA_TAG_CID_ANNOUNCE,
+                    flags: other,
+                });
+            }
+        };
+        let cid = take_slice_at(bytes, &mut pos, 32)?;
+        let byte_len_u64 = crate::leb128::decode_u64_leb128_at(bytes, &mut pos)?;
+        if byte_len_u64 == 0 || byte_len_u64 > u64::from(u32::MAX) {
+            return Err(GossipCodecError::InvalidCidAnnounceByteLen(byte_len_u64));
+        }
+        let byte_len = byte_len_u64 as u32;
+        if pos != bytes.len() {
+            return Err(GossipCodecError::TrailingBytes(bytes.len() - pos));
+        }
+        Ok(Self::CidAnnounce {
+            kind,
+            root_epoch,
+            cid,
+            byte_len,
+        })
+    }
+
     /// Materialize this borrowed delta into an owned [`CompactGossipDelta`].
     #[must_use]
     pub fn into_owned(self) -> CompactGossipDelta {
@@ -649,8 +744,8 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
                 reporter,
                 actor,
                 seq,
-                root_hash1,
-                root_hash2,
+                root_hash1: copy_fixed::<32>(root_hash1),
+                root_hash2: copy_fixed::<32>(root_hash2),
                 timestamp,
                 signature: copy_fixed::<64>(signature),
             },
@@ -686,8 +781,8 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
                 is_equivocation,
                 reporter,
                 epoch,
-                manifest_hash1,
-                manifest_hash2,
+                manifest_hash1: copy_fixed::<32>(manifest_hash1),
+                manifest_hash2: copy_fixed::<32>(manifest_hash2),
                 root_did,
                 timestamp,
                 signature: copy_fixed::<64>(signature),
@@ -707,8 +802,115 @@ impl<'a> CompactGossipDeltaBorrowed<'a> {
                 veto_checkpoint_epoch,
                 signature: copy_fixed::<64>(signature),
             },
+            Self::CidAnnounce {
+                kind,
+                root_epoch,
+                cid,
+                byte_len,
+            } => CompactGossipDelta::CidAnnounce {
+                kind,
+                root_epoch,
+                cid: copy_fixed::<32>(cid),
+                byte_len,
+            },
         }
     }
+}
+
+/// Zero-allocation canonical encoder for a `0x06 CidAnnounce` delta into `dst`.
+///
+/// Used directly by [`CompactGossipDelta::encode_compact_into`] and Kani proofs so
+/// production encoding and formal partial-bijection verification share one exact code path.
+pub fn encode_cid_announce_into_slice(
+    kind: u8,
+    root_epoch: Option<u64>,
+    cid: &[u8],
+    byte_len: u32,
+    dst: &mut [u8],
+) -> Result<usize, GossipCodecError> {
+    if !(CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX).contains(&kind) {
+        return Err(GossipCodecError::InvalidCidAnnounceKind(kind));
+    }
+    if byte_len == 0 {
+        return Err(GossipCodecError::InvalidCidAnnounceByteLen(0));
+    }
+    if cid.len() != 32 {
+        return Err(GossipCodecError::UnexpectedEof {
+            needed: 32,
+            remaining: cid.len(),
+        });
+    }
+
+    let limit = if dst.len() < BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES {
+        dst.len()
+    } else {
+        BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES
+    };
+    if limit < 36 {
+        return Err(GossipCodecError::PayloadTooLarge { size: 36, limit });
+    }
+
+    dst[0] = DELTA_TAG_CID_ANNOUNCE;
+    dst[1] = kind;
+    let mut pos = 3usize;
+    if let Some(epoch) = root_epoch {
+        dst[2] = 0x01;
+        if epoch < 0x80 {
+            if pos + 1 + 32 + 1 > limit {
+                return Err(GossipCodecError::PayloadTooLarge {
+                    size: pos + 34,
+                    limit,
+                });
+            }
+            dst[pos] = epoch as u8;
+            pos += 1;
+        } else {
+            let (epoch_buf, epoch_len) = encode_u64_leb128_array(epoch);
+            if pos + epoch_len + 32 + 1 > limit {
+                return Err(GossipCodecError::PayloadTooLarge {
+                    size: pos + epoch_len + 33,
+                    limit,
+                });
+            }
+            let mut i = 0usize;
+            while i < epoch_len {
+                dst[pos] = epoch_buf[i];
+                pos += 1;
+                i += 1;
+            }
+        }
+    } else {
+        dst[2] = 0x00;
+    }
+
+    dst[pos..pos + 32].copy_from_slice(cid);
+    pos += 32;
+
+    if byte_len < 0x80 {
+        if pos + 1 > limit {
+            return Err(GossipCodecError::PayloadTooLarge {
+                size: pos + 1,
+                limit,
+            });
+        }
+        dst[pos] = byte_len as u8;
+        pos += 1;
+    } else {
+        let (len_buf, len_bytes) = encode_u64_leb128_array(u64::from(byte_len));
+        if pos + len_bytes > limit {
+            return Err(GossipCodecError::PayloadTooLarge {
+                size: pos + len_bytes,
+                limit,
+            });
+        }
+        let mut i = 0usize;
+        while i < len_bytes {
+            dst[pos] = len_buf[i];
+            pos += 1;
+            i += 1;
+        }
+    }
+    Ok(pos)
 }
 
 fn copy_fixed<const N: usize>(slice: &[u8]) -> [u8; N] {
@@ -801,8 +1003,8 @@ mod tests {
                 reporter: 2,
                 actor: 9,
                 seq: 12,
-                root_hash1: 0x1234,
-                root_hash2: 0x5678,
+                root_hash1: [0x12; 32],
+                root_hash2: [0x56; 32],
                 timestamp: 1_700_000_001,
                 signature: [0x55; 64],
             },
@@ -829,8 +1031,8 @@ mod tests {
                 is_equivocation: true,
                 reporter: 3,
                 epoch: 5,
-                manifest_hash1: 100,
-                manifest_hash2: 200,
+                manifest_hash1: [0xA1; 32],
+                manifest_hash2: [0xB2; 32],
                 root_did: 1,
                 timestamp: 1_700_000_004,
                 signature: [0xDD; 64],
@@ -843,24 +1045,168 @@ mod tests {
                 veto_checkpoint_epoch: 9,
                 signature: [0xFE; 64],
             },
+            CompactGossipDelta::CidAnnounce {
+                kind: CID_ANNOUNCE_KIND_ROOT_MANIFEST,
+                root_epoch: Some(11),
+                cid: [0x7A; 32],
+                byte_len: 12_288,
+            },
+            CompactGossipDelta::CidAnnounce {
+                kind: CID_ANNOUNCE_KIND_KEY_ROTATION,
+                root_epoch: None,
+                cid: [0x8B; 32],
+                byte_len: 4_096,
+            },
         ]
     }
 
     #[test]
-    fn all_five_variants_roundtrip_and_epoch_tags() {
-        for delta in sample_deltas() {
+    fn all_six_variants_roundtrip_and_epoch_tags() {
+        let deltas = sample_deltas();
+        for delta in &deltas {
             let encoded = delta.encode_compact().expect("encode");
             assert!(encoded.len() <= BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES);
             assert_eq!(encoded[0], delta.tag());
             let decoded = CompactGossipDelta::decode_compact(&encoded).expect("decode");
-            assert_eq!(decoded, delta);
+            assert_eq!(&decoded, delta);
         }
 
-        assert_eq!(sample_deltas()[0].root_epoch_tag(), None);
-        assert_eq!(sample_deltas()[1].root_epoch_tag(), None);
-        assert_eq!(sample_deltas()[2].root_epoch_tag(), None);
-        assert_eq!(sample_deltas()[4].root_epoch_tag(), Some(5));
-        assert_eq!(sample_deltas()[5].root_epoch_tag(), Some(6));
+        assert_eq!(deltas[0].root_epoch_tag(), None);
+        assert_eq!(deltas[1].root_epoch_tag(), None);
+        assert_eq!(deltas[2].root_epoch_tag(), None);
+        assert_eq!(deltas[4].root_epoch_tag(), Some(5));
+        assert_eq!(deltas[5].root_epoch_tag(), Some(6));
+        assert_eq!(deltas[6].root_epoch_tag(), Some(11));
+        assert_eq!(deltas[7].root_epoch_tag(), None);
+    }
+
+    #[test]
+    fn fault_and_root_fault_256bit_worst_case_fit_blinded_budget() {
+        let max_fault = CompactGossipDelta::Fault {
+            cid: [0xFF; 32],
+            reporter: u64::MAX,
+            actor: u64::MAX,
+            seq: u64::MAX,
+            root_hash1: [0xAA; 32],
+            root_hash2: [0xBB; 32],
+            timestamp: u64::MAX,
+            signature: [0xCC; 64],
+        };
+        let enc_fault = max_fault.encode_compact().expect("max fault fits");
+        assert_eq!(enc_fault.len(), 201);
+        assert!(enc_fault.len() <= BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES);
+        assert_eq!(
+            CompactGossipDelta::decode_compact(&enc_fault),
+            Ok(max_fault)
+        );
+
+        let max_root_fault = CompactGossipDelta::RootFault {
+            cid: [0xFF; 32],
+            is_equivocation: true,
+            reporter: u64::MAX,
+            epoch: u64::MAX,
+            manifest_hash1: [0x11; 32],
+            manifest_hash2: [0x22; 32],
+            root_did: u64::MAX,
+            timestamp: u64::MAX,
+            signature: [0xDD; 64],
+        };
+        let enc_rf = max_root_fault
+            .encode_compact()
+            .expect("max root fault fits");
+        assert_eq!(enc_rf.len(), 202);
+        assert!(enc_rf.len() <= BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES);
+        assert_eq!(
+            CompactGossipDelta::decode_compact(&enc_rf),
+            Ok(max_root_fault)
+        );
+    }
+
+    #[test]
+    fn cid_announce_validation_and_worst_case_bounds() {
+        for kind in CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX {
+            let delta = CompactGossipDelta::CidAnnounce {
+                kind,
+                root_epoch: Some(u64::MAX),
+                cid: [kind; 32],
+                byte_len: u32::MAX,
+            };
+            let enc = delta.encode_compact().expect("valid cid announce");
+            assert_eq!(enc.len(), 50);
+            assert!(enc.len() <= BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES);
+            assert_eq!(CompactGossipDelta::decode_compact(&enc), Ok(delta));
+        }
+
+        // Invalid kind on encode and decode.
+        for bad_kind in [0u8, 7u8, 255u8] {
+            let bad = CompactGossipDelta::CidAnnounce {
+                kind: bad_kind,
+                root_epoch: None,
+                cid: [0x11; 32],
+                byte_len: 128,
+            };
+            assert_eq!(
+                bad.encode_compact(),
+                Err(GossipCodecError::InvalidCidAnnounceKind(bad_kind))
+            );
+            let mut raw = vec![DELTA_TAG_CID_ANNOUNCE, bad_kind, 0x00];
+            raw.extend_from_slice(&[0x11; 32]);
+            raw.push(1);
+            assert_eq!(
+                CompactGossipDelta::decode_compact(&raw),
+                Err(GossipCodecError::InvalidCidAnnounceKind(bad_kind))
+            );
+        }
+
+        // Invalid root_epoch presence flag (> 1).
+        let mut bad_flag = vec![DELTA_TAG_CID_ANNOUNCE, CID_ANNOUNCE_KIND_FAULT, 0x02];
+        bad_flag.extend_from_slice(&[0x22; 32]);
+        bad_flag.push(1);
+        assert_eq!(
+            CompactGossipDelta::decode_compact(&bad_flag),
+            Err(GossipCodecError::InvalidFlags {
+                tag: DELTA_TAG_CID_ANNOUNCE,
+                flags: 0x02,
+            })
+        );
+
+        // Invalid byte_len == 0 on encode and decode.
+        let zero_len = CompactGossipDelta::CidAnnounce {
+            kind: CID_ANNOUNCE_KIND_REVOCATION,
+            root_epoch: None,
+            cid: [0x33; 32],
+            byte_len: 0,
+        };
+        assert_eq!(
+            zero_len.encode_compact(),
+            Err(GossipCodecError::InvalidCidAnnounceByteLen(0))
+        );
+        let mut raw_zero = vec![DELTA_TAG_CID_ANNOUNCE, CID_ANNOUNCE_KIND_REVOCATION, 0x00];
+        raw_zero.extend_from_slice(&[0x33; 32]);
+        encode_u64_leb128(0, &mut raw_zero);
+        assert_eq!(
+            CompactGossipDelta::decode_compact(&raw_zero),
+            Err(GossipCodecError::InvalidCidAnnounceByteLen(0))
+        );
+
+        // Invalid byte_len > u32::MAX on decode.
+        let over_u32 = u64::from(u32::MAX) + 1;
+        let mut raw_over = vec![DELTA_TAG_CID_ANNOUNCE, CID_ANNOUNCE_KIND_REVOCATION, 0x00];
+        raw_over.extend_from_slice(&[0x33; 32]);
+        encode_u64_leb128(over_u32, &mut raw_over);
+        assert_eq!(
+            CompactGossipDelta::decode_compact(&raw_over),
+            Err(GossipCodecError::InvalidCidAnnounceByteLen(over_u32))
+        );
+
+        // Non-canonical LEB128 in byte_len must be rejected.
+        let mut raw_noncanon = vec![DELTA_TAG_CID_ANNOUNCE, CID_ANNOUNCE_KIND_REVOCATION, 0x00];
+        raw_noncanon.extend_from_slice(&[0x33; 32]);
+        raw_noncanon.extend_from_slice(&[0x81, 0x00]); // non-canonical encoding of 1
+        assert_eq!(
+            CompactGossipDelta::decode_compact(&raw_noncanon),
+            Err(GossipCodecError::Leb128(Leb128Error::NonCanonical))
+        );
     }
 
     #[test]
@@ -891,6 +1237,10 @@ mod tests {
         );
 
         assert_eq!(
+            CompactGossipDelta::decode_compact(&[0x07]),
+            Err(GossipCodecError::UnknownDeltaTag(0x07))
+        );
+        assert_eq!(
             CompactGossipDelta::decode_compact(&[0x99]),
             Err(GossipCodecError::UnknownDeltaTag(0x99))
         );
@@ -911,6 +1261,39 @@ mod tests {
             if let Ok(delta) = CompactGossipDelta::decode_compact(&bytes) {
                 let reencoded = delta.encode_compact().expect("decoded canonical delta must re-encode");
                 prop_assert_eq!(reencoded, bytes);
+            }
+        }
+
+        #[test]
+        fn prop_cid_announce_roundtrip(
+            kind in CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX,
+            root_epoch in prop::option::of(any::<u64>()),
+            cid in any::<[u8; 32]>(),
+            byte_len in 1u32..=u32::MAX,
+        ) {
+            let delta = CompactGossipDelta::CidAnnounce {
+                kind,
+                root_epoch,
+                cid,
+                byte_len,
+            };
+            let encoded = delta.encode_compact().expect("valid CidAnnounce encodes");
+            prop_assert_eq!(encoded[0], DELTA_TAG_CID_ANNOUNCE);
+            prop_assert!(encoded.len() <= 50);
+            let decoded = CompactGossipDelta::decode_compact(&encoded).expect("decodes");
+            prop_assert_eq!(decoded, delta);
+        }
+
+        #[test]
+        fn prop_cid_announce_arbitrary_bytes_partial_bijection(
+            body in prop::collection::vec(any::<u8>(), 0..=64)
+        ) {
+            let mut framed = Vec::with_capacity(1 + body.len());
+            framed.push(DELTA_TAG_CID_ANNOUNCE);
+            framed.extend_from_slice(&body);
+            if let Ok(delta) = CompactGossipDelta::decode_compact(&framed) {
+                let reencoded = delta.encode_compact().expect("re-encodes");
+                prop_assert_eq!(reencoded, framed);
             }
         }
     }

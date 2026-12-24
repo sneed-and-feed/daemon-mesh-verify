@@ -11,22 +11,27 @@
 
 use iroh::endpoint::{RecvStream, SendStream};
 use mesh_codec::wire_cell::{
-    InvokeMetaWire, TierTag, WireCodecError, encode_padded_tagged_frame,
-    encode_raw_tagged_frame as codec_encode_raw_tagged_frame, expected_padded_frame_len,
-    split_padded_tagged_frame, split_raw_tagged_frame as codec_split_raw_tagged_frame,
+    InvokeMetaWire, TierTag, WireCodecError, encode_padded_tagged_frame_with_profile,
+    encode_raw_tagged_frame as codec_encode_raw_tagged_frame,
+    expected_padded_frame_len_for_profile, split_padded_tagged_frame_with_profile,
+    split_raw_tagged_frame as codec_split_raw_tagged_frame,
 };
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    Cid, Decision, DecisionKind, DenyReason, Did, Scope, ScopeEntry, Tier, WireError, blake3_cid,
-    from_dag_cbor, to_dag_cbor,
+    Cid, Decision, DecisionKind, DenyReason, Did, Scope, ScopeEntry, SignatureMaterial, Tier,
+    WireError, blake3_cid, from_dag_cbor, to_dag_cbor,
 };
 use sim_policy::CedarPolicyReceipt;
 use thiserror::Error;
 
 pub use mesh_codec::wire_cell::{
-    CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_WARM_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
-    TAG_COLD_BUNDLE, TAG_HYDRATE_BLOBS, TAG_NEED_CID_RESPONSE, TAG_POLICY_RECEIPT, TAG_WARM_BUNDLE,
+    CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_PQ_COLD_BYTES, CELL_PQ_MAX_BYTES, CELL_PQ_WARM_BYTES,
+    CELL_WARM_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES, TAG_COLD_BUNDLE, TAG_HYDRATE_BLOBS,
+    TAG_NEED_CID_RESPONSE, TAG_POLICY_RECEIPT, TAG_WARM_BUNDLE, WireProfile,
 };
+
+/// Leading 1-byte wire tag for an optional L7 TLS-exporter session-binding proof frame (`0x06`).
+pub const TAG_EXPORTER_BINDING_PROOF: u8 = 0x06;
 
 /// ALPN identifier for offline-first daemon capability admission over Iroh QUIC.
 pub const DAEMON_AUTH_ALPN: &[u8] = b"/sneed-daemon/auth-cbor/1";
@@ -262,25 +267,134 @@ struct HydrateBlobsWire {
     blobs: Vec<serde_bytes::ByteBuf>,
 }
 
+/// Opt-in Post-Quantum warm invocation payload carried inside `TAG_WARM_BUNDLE` (`0x01`)
+/// under `WireProfile::PostQuantum` (`8192 B` fixed cell).
+///
+/// Elides recomputable domain-separated BLAKE3 CIDs and redundant 64-byte classic signature
+/// copies so a PQ `Tier::High` warm bundle (Hybrid/ML-DSA-44 delegation + witness + presence)
+/// fits cleanly inside `CELL_PQ_WARM_BYTES` (`8192 B`) alongside `Tier::Low` warm bundles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PqWarmBundle {
+    pub chain: Vec<(sim_core::DelegationBody, SignatureMaterial)>,
+    pub witnesses: Vec<(sim_core::WitnessReceiptBody, SignatureMaterial)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_merkle_root: Option<Cid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<(sim_core::UserPresenceBody, SignatureMaterial)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_card_cid: Option<Cid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_set_cid: Option<Cid>,
+}
+
+impl PqWarmBundle {
+    /// Compress a `CapabilityBundle` (preserving full `SignatureMaterial` on every artifact)
+    /// into a `PqWarmBundle` referencing cached `issuer_card_cid` / `witness_set_cid` blobs.
+    #[must_use]
+    pub fn from_capability_bundle(
+        bundle: &sim_core::CapabilityBundle,
+        issuer_card_cid: Option<Cid>,
+        witness_set_cid: Option<Cid>,
+    ) -> Self {
+        Self {
+            chain: bundle
+                .chain
+                .iter()
+                .map(|d| (d.body.clone(), d.signature_material()))
+                .collect(),
+            witnesses: bundle
+                .witnesses
+                .iter()
+                .map(|w| (w.body, w.signature_material()))
+                .collect(),
+            history_merkle_root: bundle.history_merkle_root,
+            presence: bundle
+                .presence
+                .as_ref()
+                .map(|p| (p.body, p.signature_material())),
+            issuer_card_cid,
+            witness_set_cid,
+        }
+    }
+
+    /// Reconstruct the full `CapabilityBundle` by recomputing canonical domain-separated BLAKE3
+    /// CIDs and splitting each `SignatureMaterial` into `(signature, pq_signature)`.
+    pub fn to_capability_bundle(&self) -> Result<sim_core::CapabilityBundle, WireError> {
+        let mut chain = Vec::with_capacity(self.chain.len());
+        for (body, sig_mat) in &self.chain {
+            let body_cbor = to_dag_cbor(body)?;
+            let cid = blake3_cid(sim_core::DOMAIN_DELEGATION, &body_cbor);
+            let (signature, pq_signature) =
+                crate::enrollment::split_agile_signature(sig_mat.clone());
+            chain.push(sim_core::SignedDelegation {
+                cid,
+                body: body.clone(),
+                signature,
+                pq_signature,
+            });
+        }
+
+        let mut witnesses = Vec::with_capacity(self.witnesses.len());
+        for (body, sig_mat) in &self.witnesses {
+            let body_cbor = to_dag_cbor(body)?;
+            let cid = blake3_cid(sim_core::DOMAIN_WITNESS, &body_cbor);
+            let (signature, pq_signature) =
+                crate::enrollment::split_agile_signature(sig_mat.clone());
+            witnesses.push(sim_core::SignedWitnessReceipt {
+                cid,
+                body: *body,
+                signature,
+                pq_signature,
+            });
+        }
+
+        let presence = match &self.presence {
+            Some((body, sig_mat)) => {
+                let body_cbor = to_dag_cbor(body)?;
+                let cid = blake3_cid(sim_core::DOMAIN_USER_PRESENCE, &body_cbor);
+                let (signature, pq_signature) =
+                    crate::enrollment::split_agile_signature(sig_mat.clone());
+                Some(sim_core::SignedUserPresenceAttestation {
+                    cid,
+                    body: *body,
+                    signature,
+                    pq_signature,
+                })
+            }
+            None => None,
+        };
+
+        Ok(sim_core::CapabilityBundle {
+            chain,
+            witnesses,
+            history_merkle_root: self.history_merkle_root,
+            presence,
+        })
+    }
+}
+
 /// Tagged bidirectional QUIC stream frame for `DAEMON_AUTH_ALPN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireFrame {
-    /// `0x01`: Warm CID-referenced `CompactCborBundle` invocation (~452 B inner payload, padded to 640 B cell).
+    /// `0x01`: Warm CID-referenced `CompactCborBundle` invocation (~452 B inner payload, padded to 640 B / 8192 B cell).
     WarmBundle {
         meta: InvokeMeta,
         compact_bundle_bytes: Vec<u8>,
     },
-    /// `0x02`: Cold self-contained `CapabilityBundle` invocation (~944 B inner payload, padded to 1280 B cell).
+    /// `0x02`: Cold self-contained `CapabilityBundle` invocation (~944 B inner payload, padded to 1280 B / 16384 B cell).
     ColdBundle {
         meta: InvokeMeta,
         bundle_bytes: Vec<u8>,
     },
-    /// `0x03`: Server request for missing content-addressed CBOR blobs (padded to 640 B cell).
+    /// `0x03`: Server request for missing content-addressed CBOR blobs (padded to warm cell).
     NeedCidResponse(NeedCidResponse),
     /// `0x04`: Terminal `CedarPolicyReceipt` + canonical `DecisionKind` / `DenyReason` (padded to fixed cell).
     PolicyReceipt(PolicyReceiptFrame),
-    /// `0x05`: Client blobs-only 1-RTT hydration response carrying ONLY requested CID blobs (padded to 640 B cell).
+    /// `0x05`: Client blobs-only 1-RTT hydration response carrying ONLY requested CID blobs (padded to warm cell).
     HydrateBlobs(HydrateBlobs),
+    /// `0x06`: Optional client L7 TLS-exporter session-binding proof (`SignatureMaterial`) preceding an invocation.
+    ExporterBindingProof(SignatureMaterial),
 }
 
 impl WireFrame {
@@ -293,12 +407,19 @@ impl WireFrame {
             Self::NeedCidResponse(_) => TAG_NEED_CID_RESPONSE,
             Self::PolicyReceipt(_) => TAG_POLICY_RECEIPT,
             Self::HydrateBlobs(_) => TAG_HYDRATE_BLOBS,
+            Self::ExporterBindingProof(_) => TAG_EXPORTER_BINDING_PROOF,
         }
     }
 
-    /// Encode this frame into a uniform zero-padded fixed wire cell (`640 B`, `1280 B`, or `2048 B`),
-    /// enforcing `MAX_FRAME_BYTES`.
+    /// Encode this frame into a uniform zero-padded fixed wire cell under `WireProfile::ClassicBle`
+    /// (`640 B`, `1280 B`, or `2048 B`), enforcing `MAX_FRAME_BYTES`.
     pub fn encode(&self) -> Result<Vec<u8>, WireFrameError> {
+        self.encode_with_profile(WireProfile::ClassicBle)
+    }
+
+    /// Encode this frame into a uniform zero-padded fixed wire cell under `profile`
+    /// (`ClassicBle`: `640/1280/2048 B`, `PostQuantum`: `8192/16384/32768 B`).
+    pub fn encode_with_profile(&self, profile: WireProfile) -> Result<Vec<u8>, WireFrameError> {
         let mut payload = Vec::new();
         match self {
             Self::WarmBundle {
@@ -335,20 +456,34 @@ impl WireFrame {
                 };
                 payload = to_dag_cbor(&wire)?;
             }
+            Self::ExporterBindingProof(proof) => {
+                payload = to_dag_cbor(proof)?;
+            }
         }
 
-        encode_padded_tagged_frame(self.tag(), &payload).map_err(Into::into)
+        encode_padded_tagged_frame_with_profile(profile, self.tag(), &payload).map_err(Into::into)
     }
 
-    /// Decode a complete padded fixed-cell wire frame, strictly enforcing `MAX_FRAME_BYTES`,
-    /// minimal cell sizing, and all-zero padding BEFORE any CBOR decode.
+    /// Decode a complete padded fixed-cell wire frame under `WireProfile::ClassicBle`,
+    /// strictly enforcing `MAX_FRAME_BYTES`, minimal cell sizing, and all-zero padding
+    /// BEFORE any CBOR decode.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireFrameError> {
-        let (tag, payload) = split_padded_tagged_frame(bytes)?;
-        Self::decode_payload(tag, payload)
+        Self::decode_with_profile(bytes, WireProfile::ClassicBle)
     }
 
-    fn decode_payload(tag: u8, payload: &[u8]) -> Result<Self, WireFrameError> {
-        if FRAME_HEADER_BYTES + payload.len() > MAX_FRAME_BYTES {
+    /// Decode a complete padded fixed-cell wire frame under `profile`, strictly enforcing
+    /// `profile.max_frame_bytes()`, minimal cell sizing, and all-zero padding BEFORE any CBOR decode.
+    pub fn decode_with_profile(bytes: &[u8], profile: WireProfile) -> Result<Self, WireFrameError> {
+        let (tag, payload) = split_padded_tagged_frame_with_profile(profile, bytes)?;
+        Self::decode_payload_with_profile(tag, payload, profile)
+    }
+
+    fn decode_payload_with_profile(
+        tag: u8,
+        payload: &[u8],
+        profile: WireProfile,
+    ) -> Result<Self, WireFrameError> {
+        if FRAME_HEADER_BYTES + payload.len() > profile.max_frame_bytes() {
             return Err(WireFrameError::FrameTooLarge {
                 size: FRAME_HEADER_BYTES + payload.len(),
             });
@@ -394,6 +529,10 @@ impl WireFrame {
                     .map(serde_bytes::ByteBuf::into_vec)
                     .collect();
                 Ok(Self::HydrateBlobs(HydrateBlobs { blobs }))
+            }
+            TAG_EXPORTER_BINDING_PROOF => {
+                let proof: SignatureMaterial = from_dag_cbor(payload)?;
+                Ok(Self::ExporterBindingProof(proof))
             }
             other => Err(WireFrameError::UnknownTag(other)),
         }
@@ -450,13 +589,22 @@ pub async fn read_raw_tagged_frame(
     Ok((tag, payload, total_len))
 }
 
-/// Write a uniform padded fixed-cell `WireFrame` to a QUIC `SendStream`, returning the exact
-/// padded cell byte count written (`640`, `1280`, or `2048`).
+/// Write a uniform padded fixed-cell `WireFrame` under `WireProfile::ClassicBle` (`640/1280/2048 B`).
 pub async fn write_frame(
     send: &mut SendStream,
     frame: &WireFrame,
 ) -> Result<usize, WireFrameError> {
-    let encoded = frame.encode()?;
+    write_frame_with_profile(send, frame, WireProfile::ClassicBle).await
+}
+
+/// Write a uniform padded fixed-cell `WireFrame` under `profile` (`ClassicBle` or `PostQuantum`),
+/// returning the exact padded cell byte count written.
+pub async fn write_frame_with_profile(
+    send: &mut SendStream,
+    frame: &WireFrame,
+    profile: WireProfile,
+) -> Result<usize, WireFrameError> {
+    let encoded = frame.encode_with_profile(profile)?;
     let len = encoded.len();
     send.write_all(&encoded)
         .await
@@ -464,17 +612,26 @@ pub async fn write_frame(
     Ok(len)
 }
 
-/// Read a single uniform padded fixed-cell `WireFrame` from a QUIC `RecvStream`, enforcing
-/// `expected_padded_frame_len(header)` and `MAX_FRAME_BYTES` BEFORE allocating, then validating
-/// all-zero cell padding via `split_padded_tagged_frame` before decoding CBOR.
+/// Read a single uniform padded fixed-cell `WireFrame` under `WireProfile::ClassicBle` (`640/1280/2048 B`).
 pub async fn read_frame(recv: &mut RecvStream) -> Result<(WireFrame, usize), WireFrameError> {
+    read_frame_with_profile(recv, WireProfile::ClassicBle).await
+}
+
+/// Read a single uniform padded fixed-cell `WireFrame` under `profile`, enforcing
+/// `expected_padded_frame_len_for_profile(profile, header)` and `profile.max_frame_bytes()`
+/// BEFORE allocating, then validating all-zero cell padding before decoding CBOR.
+pub async fn read_frame_with_profile(
+    recv: &mut RecvStream,
+    profile: WireProfile,
+) -> Result<(WireFrame, usize), WireFrameError> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
     recv.read_exact(&mut header)
         .await
         .map_err(|e| WireFrameError::StreamRead(e.to_string()))?;
 
-    let (_tag, _payload_len, total_cell_len) = expected_padded_frame_len(header)?;
-    if total_cell_len > MAX_FRAME_BYTES {
+    let (_tag, _payload_len, total_cell_len) =
+        expected_padded_frame_len_for_profile(profile, header)?;
+    if total_cell_len > profile.max_frame_bytes() {
         return Err(WireFrameError::FrameTooLarge {
             size: total_cell_len,
         });
@@ -488,8 +645,8 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<(WireFrame, usize), Wir
             .map_err(|e| WireFrameError::StreamRead(e.to_string()))?;
     }
 
-    let (tag, payload) = split_padded_tagged_frame(&cell)?;
-    let frame = WireFrame::decode_payload(tag, payload)?;
+    let (tag, payload) = split_padded_tagged_frame_with_profile(profile, &cell)?;
+    let frame = WireFrame::decode_payload_with_profile(tag, payload, profile)?;
     Ok((frame, total_cell_len))
 }
 

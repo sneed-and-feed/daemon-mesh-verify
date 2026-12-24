@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Offline-first Iroh 1.7 + iroh-gossip + LAN mDNS transport shell over verified sim-core and sim-policy"
 
+[features]
+default = []
+pq-mldsa = ["sim-core/pq-mldsa"]
+
 [dependencies]
 mesh-codec.workspace = true
 sim-core.workspace = true
@@ -13,6 +17,8 @@ sim-policy.workspace = true
 iroh = "1.7.0"
 iroh-gossip = "0.101.0"
 iroh-mdns-address-lookup = "0.6.1"
+noq.workspace = true
+rustls.workspace = true
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 n0-future = "0.3"

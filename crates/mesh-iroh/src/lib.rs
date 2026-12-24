@@ -8,6 +8,7 @@ pub mod cache;
 pub mod enrollment;
 pub mod gossip;
 pub mod handler;
+pub mod pq_transport;
 pub mod root_recovery;
 pub mod rotation;
 pub mod transport;
@@ -27,9 +28,9 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::Gossip;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use sim_core::{
-    CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did, NodeState,
-    RootFaultEvidence, SignedRecoveryVeto, SignedRevocation, SignedUserPresenceAttestation,
-    Timestamp, UserPresenceBody,
+    AgileKeypair, CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did,
+    NodeState, PublicKeyMaterial, RootFaultEvidence, SigAlg, SignatureMaterial, SignedRecoveryVeto,
+    SignedRevocation, SignedUserPresenceAttestation, Timestamp, UserPresenceBody, to_dag_cbor,
 };
 use sim_policy::PolicyEngine;
 use thiserror::Error;
@@ -39,16 +40,26 @@ pub use mesh_codec::session::{
     AuthSessionEvent, AuthSessionMachine, AuthSessionOutput, AuthSessionState, ByteCidAuthSession,
     WitnessOutcome, WitnessSessionEvent, WitnessSessionMachine, WitnessSessionState,
 };
-pub use mesh_codec::wire_cell::{CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_WARM_BYTES};
+pub use mesh_codec::wire_cell::{
+    CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_PQ_COLD_BYTES, CELL_PQ_MAX_BYTES, CELL_PQ_WARM_BYTES,
+    CELL_WARM_BYTES, WireProfile,
+};
 
 use crate::cache::CidCache;
 use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
 use crate::gossip::{
-    GossipError, GossipHandle, GossipKeyRing, SignedFaultEvidence, SignedRootFaultEvidence,
-    revocation_topic_id,
+    ArtifactFetchHandler, ArtifactStore, CID_ANNOUNCE_KIND_REVOCATION, DAEMON_ARTIFACT_ALPN,
+    GossipError, GossipHandle, GossipKeyRing, MAX_ARTIFACT_BYTES, SignedFaultEvidence,
+    SignedRootFaultEvidence, revocation_topic_id,
 };
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
 pub use crate::handler::{Ed25519SessionBindingVerifier, SessionBinding, SessionBindingVerifier};
+pub use crate::pq_transport::{
+    DOMAIN_TLS_EXPORTER_BINDING, PqEnforcementPolicy, PqTransportError, TLS_EXPORTER_LABEL,
+    TlsExporterSessionBindingVerifier, classical_only_crypto_provider,
+    export_session_binding_token, is_pq_kem_negotiated, negotiated_kx_group,
+    pq_only_crypto_provider, sign_tls_exporter_binding, verify_tls_exporter_binding,
+};
 use crate::root_recovery::{
     GuardianRecoveryProposal, RootRecoveryError, RootSuccessorRotation, RootTransitionBundle,
     RootTransitionOutcome, RootTrustLedger, advance_checkpoint_epoch, apply_recovery_veto,
@@ -59,11 +70,11 @@ use crate::rotation::{
     KeyRotationLedger, KeyRotationRecord, RotationError, RotationOutcome, apply_key_rotation,
 };
 use crate::transport::{
-    TransportAdapterHook, TransportError, TransportMode, bind_offline_endpoint,
+    TransportAdapterHook, TransportError, TransportMode, bind_offline_endpoint_with_crypto_provider,
 };
 use crate::wire::{
-    DAEMON_AUTH_ALPN, HydrateBlobs, InvokeMeta, PolicyReceiptFrame, WireFrame, WireFrameError,
-    read_frame, write_frame,
+    DAEMON_AUTH_ALPN, HydrateBlobs, InvokeMeta, PolicyReceiptFrame, PqWarmBundle, WireFrame,
+    WireFrameError, read_frame_with_profile, write_frame_with_profile,
 };
 use crate::witness::{
     Clock, DAEMON_WITNESS_ALPN, DEFAULT_MAX_BOUND_RTT_NS, RangingSensor, StaticRangingSensor,
@@ -78,6 +89,10 @@ pub enum NodeError {
     Enrollment(#[from] EnrollmentError),
     #[error("transport setup failed: {0}")]
     Transport(#[from] TransportError),
+    #[error("post-quantum transport error: {0}")]
+    PqTransport(#[from] PqTransportError),
+    #[error("cryptographic signing or verification error: {0}")]
+    Crypto(#[from] CryptoError),
     #[error("policy engine initialization failed: {0}")]
     Policy(#[from] sim_policy::PolicyError),
     #[error("gossip initialization or broadcast failed: {0}")]
@@ -143,6 +158,14 @@ pub struct DaemonNodeConfig {
     /// Optional upper bound on timed nonce-echo distance-bounding RTT in nanoseconds
     /// (defaults to `DEFAULT_MAX_BOUND_RTT_NS`).
     pub max_bound_rtt_ns: Option<u64>,
+    /// Optional pluggable L7 channel-binding verifier (defaults to `Ed25519SessionBindingVerifier`).
+    pub session_binding_verifier: Option<Arc<dyn SessionBindingVerifier>>,
+    /// Opt-in post-quantum transport, root, signature-tier, and wire-framing enforcement policy
+    /// (defaults to `PqEnforcementPolicy::default()` / `WireProfile::ClassicBle`).
+    pub pq_policy: PqEnforcementPolicy,
+    /// Optional custom `rustls::crypto::CryptoProvider`. When `None` and `pq_policy.require_pq_kem`
+    /// is `true`, automatically configures `pq_only_crypto_provider()`.
+    pub crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
 }
 
 impl fmt::Debug for DaemonNodeConfig {
@@ -154,14 +177,20 @@ impl fmt::Debug for DaemonNodeConfig {
             .field("gossip_bootstrap", &self.gossip_bootstrap)
             .field("has_ranging_sensor", &self.ranging_sensor.is_some())
             .field("max_bound_rtt_ns", &self.max_bound_rtt_ns)
+            .field(
+                "has_session_binding_verifier",
+                &self.session_binding_verifier.is_some(),
+            )
+            .field("pq_policy", &self.pq_policy)
+            .field("has_crypto_provider", &self.crypto_provider.is_some())
             .finish_non_exhaustive()
     }
 }
 
 /// High-level facade owning an offline Iroh 1.7 `Endpoint`, single shared `Router`
-/// (`DAEMON_AUTH_ALPN` + `DAEMON_WITNESS_ALPN` + `iroh_gossip::ALPN`), blinded CRDT
-/// `GossipHandle`, `CidCache`, synchronized `KeyRotationLedger`, verified `VerifiedTrustManifest`,
-/// and unmodified `sim-core` / `sim-policy` state.
+/// (`DAEMON_AUTH_ALPN` + `DAEMON_WITNESS_ALPN` + `DAEMON_ARTIFACT_ALPN` + `iroh_gossip::ALPN`),
+/// blinded CRDT `GossipHandle`, `CidCache`, synchronized `KeyRotationLedger`, verified
+/// `VerifiedTrustManifest`, and unmodified `sim-core` / `sim-policy` state.
 #[derive(Debug)]
 pub struct DaemonNode {
     did: Did,
@@ -178,8 +207,8 @@ pub struct DaemonNode {
 impl DaemonNode {
     /// Bind an offline Iroh endpoint, bootstrap `KeyRegistry`, `trusted_witnesses`,
     /// `trusted_authenticators`, and `mesh_gossip_key` from `config.trust_manifest`, spawn
-    /// `Gossip` + `DaemonAuthHandler` + `WitnessHandler` on one shared `Router`, and start
-    /// the background blinded CRDT gossip & key-rotation worker.
+    /// `Gossip` + `DaemonAuthHandler` + `WitnessHandler` + `ArtifactFetchHandler` on one
+    /// shared `Router`, and start the background blinded CRDT gossip & key-rotation worker.
     pub async fn spawn(config: DaemonNodeConfig) -> Result<Self, NodeError> {
         let keypair = DaemonKeypair::from_seed(config.did, config.secret_seed);
         let iroh_secret = SecretKey::from_bytes(&config.secret_seed);
@@ -194,9 +223,20 @@ impl DaemonNode {
             .ranging_sensor
             .unwrap_or_else(|| Arc::new(StaticRangingSensor::unavailable()));
 
-        let bound =
-            bind_offline_endpoint(iroh_secret, config.transport_mode, config.transport_hook)
-                .await?;
+        let crypto_provider = config.crypto_provider.or_else(|| {
+            config
+                .pq_policy
+                .require_pq_kem
+                .then(pq_only_crypto_provider)
+        });
+
+        let bound = bind_offline_endpoint_with_crypto_provider(
+            iroh_secret,
+            config.transport_mode,
+            config.transport_hook,
+            crypto_provider,
+        )
+        .await?;
 
         // Bootstrap all cryptographic trust exclusively from the verified owner-root manifest.
         let registry = config.trust_manifest.build_key_registry();
@@ -211,6 +251,10 @@ impl DaemonNode {
         let root_ledger = Arc::new(RwLock::new(RootTrustLedger::new(
             config.trust_manifest.clone(),
         )));
+        let artifact_store = Arc::new(RwLock::new(ArtifactStore::new()));
+        let session_binding_verifier = config
+            .session_binding_verifier
+            .unwrap_or_else(|| Arc::new(Ed25519SessionBindingVerifier));
 
         let ctx = SharedDaemonContext {
             state: Arc::new(RwLock::new(initial_state)),
@@ -219,11 +263,13 @@ impl DaemonNode {
             root_ledger: Arc::clone(&root_ledger),
             gossip_key_ring: Arc::clone(&gossip_key_ring),
             cache: Arc::new(RwLock::new(CidCache::new())),
+            artifact_store: Arc::clone(&artifact_store),
             policy_engine,
             clock: config.clock,
             permitted_epochs: Arc::new(RwLock::new(BTreeSet::new())),
             revoked_full_cids: Arc::new(RwLock::new(BTreeSet::new())),
-            session_binding_verifier: Arc::new(Ed25519SessionBindingVerifier),
+            session_binding_verifier,
+            pq_policy: config.pq_policy,
         };
 
         let gossip_proto = Gossip::builder().spawn(bound.endpoint.clone());
@@ -235,15 +281,21 @@ impl DaemonNode {
             ranging_sensor,
             max_bound_rtt_ns,
         );
+        let artifact_handler = ArtifactFetchHandler::new(
+            Arc::clone(&ctx.artifact_store),
+            config.pq_policy.require_pq_kem,
+        );
 
         let router = Router::builder(bound.endpoint.clone())
             .accept(DAEMON_AUTH_ALPN, auth_handler)
             .accept(DAEMON_WITNESS_ALPN, witness_handler)
+            .accept(DAEMON_ARTIFACT_ALPN, artifact_handler)
             .accept(iroh_gossip::ALPN, gossip_proto.clone())
             .spawn();
 
         let gossip = GossipHandle::subscribe_and_spawn(
             gossip_proto,
+            bound.endpoint.clone(),
             topic_id,
             config.gossip_bootstrap,
             bound.endpoint.id(),
@@ -254,6 +306,7 @@ impl DaemonNode {
             root_ledger,
             Arc::clone(&ctx.cache),
             Arc::clone(&ctx.revoked_full_cids),
+            artifact_store,
         )
         .await?;
 
@@ -298,6 +351,21 @@ impl DaemonNode {
             .root_ledger
             .read()
             .map_or(0, |rl| rl.active_epoch())
+    }
+
+    /// Return the currently active owner-root signature algorithm (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    #[must_use]
+    pub fn active_root_alg(&self) -> SigAlg {
+        self.ctx
+            .root_ledger
+            .read()
+            .map_or(SigAlg::Ed25519, |rl| rl.active_root_alg())
+    }
+
+    /// Return this node's configured `PqEnforcementPolicy`.
+    #[must_use]
+    pub const fn pq_policy(&self) -> PqEnforcementPolicy {
+        self.ctx.pq_policy
     }
 
     /// Return all recorded `sim_core::RootFaultEvidence` entries observed by this node.
@@ -373,6 +441,16 @@ impl DaemonNode {
             .and_then(|r| r.get(did).copied())
     }
 
+    /// Return the currently active crypto-agile `PublicKeyMaterial` for `did` from this node's `KeyRegistry`.
+    #[must_use]
+    pub fn registry_agile_key(&self, did: Did) -> Option<PublicKeyMaterial> {
+        self.ctx
+            .registry
+            .read()
+            .ok()
+            .and_then(|r| r.get_agile(did).cloned())
+    }
+
     /// Return the latest accepted key-rotation sequence number for `did` (`0` if unrotated).
     #[must_use]
     pub fn rotation_seq(&self, did: Did) -> u64 {
@@ -401,7 +479,7 @@ impl DaemonNode {
     }
 
     /// Record a full 256-bit delegation `Cid` as revoked locally (without mutating `NodeState`'s
-    /// 53-bit `revoked_cids` set), verifying full 256-bit defense-in-depth admission enforcement.
+    /// native 256-bit `Hash` `revoked_cids` set), verifying full 256-bit defense-in-depth admission enforcement.
     pub fn record_revoked_full_cid(&self, cid: Cid) {
         if let Ok(mut set) = self.ctx.revoked_full_cids.write() {
             set.insert(cid);
@@ -444,12 +522,55 @@ impl DaemonNode {
     }
 
     /// Broadcast a signed revocation notice via `iroh-gossip` (sealed in a 256 B blinded envelope).
+    ///
+    /// Automatically routes PQ-signed revocations (`pq_signature.is_some()`) via `0x06 CidAnnounce`
+    /// + bounded `DAEMON_ARTIFACT_ALPN` QUIC fetch.
     pub async fn broadcast_revocation(
         &self,
         revocation: SignedRevocation,
     ) -> Result<(), NodeError> {
+        if revocation.pq_signature.is_some() {
+            let _ = self.broadcast_pq_revocation(revocation).await?;
+            return Ok(());
+        }
         self.gossip.broadcast_revocation(revocation).await?;
         Ok(())
+    }
+
+    /// Publish a PQ-signed `SignedRevocation` into the local bounded `ArtifactStore` and broadcast
+    /// a compact `0x06 CidAnnounce` inside an exact 256 B `BlindedGossipEnvelope`.
+    pub async fn broadcast_pq_revocation(
+        &self,
+        revocation: SignedRevocation,
+    ) -> Result<Cid, NodeError> {
+        let raw = to_dag_cbor(&revocation)?;
+        self.broadcast_cid_announce(CID_ANNOUNCE_KIND_REVOCATION, None, raw)
+            .await
+    }
+
+    /// Store a raw CBOR artifact (`<= MAX_ARTIFACT_BYTES`) in the local `ArtifactStore` and
+    /// broadcast its `0x06 CidAnnounce` notice inside an exact 256 B `BlindedGossipEnvelope`.
+    pub async fn broadcast_cid_announce(
+        &self,
+        kind: u8,
+        root_epoch: Option<u64>,
+        raw_artifact: Vec<u8>,
+    ) -> Result<Cid, NodeError> {
+        if raw_artifact.is_empty() || raw_artifact.len() > MAX_ARTIFACT_BYTES {
+            return Err(NodeError::Gossip(GossipError::PayloadTooLarge {
+                size: raw_artifact.len(),
+                limit: MAX_ARTIFACT_BYTES,
+            }));
+        }
+        let cid = ArtifactStore::compute_cid(&raw_artifact);
+        let byte_len = raw_artifact.len() as u32;
+        if let Ok(mut store) = self.ctx.artifact_store.write() {
+            store.insert_verified(cid, raw_artifact)?;
+        }
+        self.gossip
+            .broadcast_cid_announce(kind, root_epoch, cid, byte_len)
+            .await?;
+        Ok(cid)
     }
 
     /// Broadcast signed equivocation `FaultEvidence` via `iroh-gossip` (sealed in a 256 B blinded envelope).
@@ -617,12 +738,25 @@ impl DaemonNode {
         .await
     }
 
-    /// Send a `0x02` Cold self-contained `CapabilityBundle` to `target`.
+    /// Send a `0x02` Cold self-contained `CapabilityBundle` to `target` using this node's
+    /// configured `pq_policy.wire_profile` (`WireProfile::ClassicBle` by default).
     pub async fn invoke_cold(
         &self,
         target: impl Into<EndpointAddr>,
         meta: InvokeMeta,
         bundle: &CapabilityBundle,
+    ) -> Result<InvokeOutcome, NodeError> {
+        self.invoke_cold_with_profile(target, meta, bundle, self.ctx.pq_policy.wire_profile)
+            .await
+    }
+
+    /// Send a `0x02` Cold self-contained `CapabilityBundle` to `target` under an explicit `WireProfile`.
+    pub async fn invoke_cold_with_profile(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        bundle: &CapabilityBundle,
+        profile: WireProfile,
     ) -> Result<InvokeOutcome, NodeError> {
         let bundle_bytes = bundle.encode_dag_cbor()?;
         let frame = WireFrame::ColdBundle { meta, bundle_bytes };
@@ -637,10 +771,132 @@ impl DaemonNode {
             .await
             .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
 
-        let initial_wire_bytes = write_frame(&mut send, &frame).await?;
+        let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
         let _ = send.finish();
 
-        let (reply, _) = read_frame(&mut recv).await?;
+        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+        let receipt = match reply {
+            WireFrame::PolicyReceipt(r) => r,
+            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+        };
+
+        let connection_close = if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            conn.close(0u32.into(), b"done");
+            None
+        };
+
+        Ok(InvokeOutcome {
+            receipt,
+            initial_wire_bytes,
+            hydration_wire_bytes: None,
+            hydrated_cids: Vec::new(),
+            connection_close,
+        })
+    }
+
+    /// Send a `0x02` Cold `CapabilityBundle` preceded by a live QUIC `0x06 ExporterBindingProof`
+    /// signed by `agile_keypair` over the connection's exported TLS keying material and ALPN.
+    ///
+    /// Authenticates any L7 crypto-agile identity (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`)
+    /// against `TlsExporterSessionBindingVerifier` independently of the QUIC `EndpointId`.
+    pub async fn invoke_cold_with_exporter_binding(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        bundle: &CapabilityBundle,
+        agile_keypair: &AgileKeypair,
+    ) -> Result<InvokeOutcome, NodeError> {
+        let profile = self.ctx.pq_policy.wire_profile;
+        let bundle_bytes = bundle.encode_dag_cbor()?;
+        let cold_frame = WireFrame::ColdBundle { meta, bundle_bytes };
+
+        let conn = self
+            .endpoint()
+            .connect(target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
+        let exporter_token = export_session_binding_token(&conn)?;
+        let proof = sign_tls_exporter_binding(agile_keypair, conn.alpn(), &exporter_token)?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+
+        let _binding_wire_bytes =
+            write_frame_with_profile(&mut send, &WireFrame::ExporterBindingProof(proof), profile)
+                .await?;
+        let initial_wire_bytes = write_frame_with_profile(&mut send, &cold_frame, profile).await?;
+        let _ = send.finish();
+
+        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+        let receipt = match reply {
+            WireFrame::PolicyReceipt(r) => r,
+            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+        };
+
+        let connection_close = if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            conn.close(0u32.into(), b"done");
+            None
+        };
+
+        Ok(InvokeOutcome {
+            receipt,
+            initial_wire_bytes,
+            hydration_wire_bytes: None,
+            hydrated_cids: Vec::new(),
+            connection_close,
+        })
+    }
+
+    /// Send a `0x02` Cold `CapabilityBundle` with a caller-supplied `0x06 ExporterBindingProof`
+    /// (useful for negative tests submitting tampered or mismatched exporter proofs).
+    pub async fn invoke_cold_with_custom_exporter_proof(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        bundle: &CapabilityBundle,
+        proof: SignatureMaterial,
+    ) -> Result<InvokeOutcome, NodeError> {
+        let profile = self.ctx.pq_policy.wire_profile;
+        let bundle_bytes = bundle.encode_dag_cbor()?;
+        let cold_frame = WireFrame::ColdBundle { meta, bundle_bytes };
+
+        let conn = self
+            .endpoint()
+            .connect(target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+
+        let _ =
+            write_frame_with_profile(&mut send, &WireFrame::ExporterBindingProof(proof), profile)
+                .await?;
+        let initial_wire_bytes = write_frame_with_profile(&mut send, &cold_frame, profile).await?;
+        let _ = send.finish();
+
+        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
         let receipt = match reply {
             WireFrame::PolicyReceipt(r) => r,
             other => return Err(NodeError::UnexpectedFrame(other.tag())),
@@ -687,6 +943,30 @@ impl DaemonNode {
         .await
     }
 
+    /// Send a `0x01` Warm `CompactCborBundle` to `target` under an explicit `WireProfile`.
+    pub async fn invoke_warm_with_profile(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        compact: &CompactCborBundle,
+        local_blobs: &BTreeMap<[u8; 32], Vec<u8>>,
+        profile: WireProfile,
+    ) -> Result<InvokeOutcome, NodeError> {
+        self.invoke_warm_with_hydrator_and_profile(
+            target,
+            meta,
+            compact,
+            |missing| {
+                missing
+                    .iter()
+                    .filter_map(|cid| local_blobs.get(cid).cloned())
+                    .collect()
+            },
+            profile,
+        )
+        .await
+    }
+
     /// Send a `0x01` Warm `CompactCborBundle` with a custom blobs-only hydration callback
     /// (useful for testing tampered or partial hydration payloads).
     pub async fn invoke_warm_with_hydrator<F>(
@@ -694,7 +974,29 @@ impl DaemonNode {
         target: impl Into<EndpointAddr>,
         meta: InvokeMeta,
         compact: &CompactCborBundle,
+        hydrate_fn: F,
+    ) -> Result<InvokeOutcome, NodeError>
+    where
+        F: FnMut(&[[u8; 32]]) -> Vec<Vec<u8>>,
+    {
+        self.invoke_warm_with_hydrator_and_profile(
+            target,
+            meta,
+            compact,
+            hydrate_fn,
+            self.ctx.pq_policy.wire_profile,
+        )
+        .await
+    }
+
+    /// Send a `0x01` Warm `CompactCborBundle` with a custom hydrator under an explicit `WireProfile`.
+    pub async fn invoke_warm_with_hydrator_and_profile<F>(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        compact: &CompactCborBundle,
         mut hydrate_fn: F,
+        profile: WireProfile,
     ) -> Result<InvokeOutcome, NodeError>
     where
         F: FnMut(&[[u8; 32]]) -> Vec<Vec<u8>>,
@@ -715,9 +1017,9 @@ impl DaemonNode {
             .await
             .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
 
-        let initial_wire_bytes = write_frame(&mut send, &frame).await?;
+        let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
 
-        let (reply, _) = read_frame(&mut recv).await?;
+        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
         let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
             WireFrame::PolicyReceipt(r) => {
                 let _ = send.finish();
@@ -726,10 +1028,89 @@ impl DaemonNode {
             WireFrame::NeedCidResponse(need) => {
                 let blobs = hydrate_fn(&need.missing_cids);
                 let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
-                let hydrate_bytes = write_frame(&mut send, &hydrate_frame).await?;
+                let hydrate_bytes =
+                    write_frame_with_profile(&mut send, &hydrate_frame, profile).await?;
                 let _ = send.finish();
 
-                let (final_reply, _) = read_frame(&mut recv).await?;
+                let (final_reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+                match final_reply {
+                    WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
+                    other => return Err(NodeError::UnexpectedFrame(other.tag())),
+                }
+            }
+            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+        };
+
+        let connection_close = if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            conn.close(0u32.into(), b"done");
+            None
+        };
+
+        Ok(InvokeOutcome {
+            receipt,
+            initial_wire_bytes,
+            hydration_wire_bytes,
+            hydrated_cids,
+            connection_close,
+        })
+    }
+
+    /// Send an opt-in Post-Quantum `0x01` Warm [`PqWarmBundle`] under `WireProfile::PostQuantum`
+    /// (`8192 B` fixed cell), preserving full `pq_signature` fields and completing 1-RTT
+    /// blobs-only `0x03 NeedCidResponse` -> `0x05 HydrateBlobs` hydration if needed.
+    pub async fn invoke_warm_pq(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        pq_warm: &PqWarmBundle,
+        local_blobs: &BTreeMap<[u8; 32], Vec<u8>>,
+    ) -> Result<InvokeOutcome, NodeError> {
+        let profile = WireProfile::PostQuantum;
+        let compact_bundle_bytes = to_dag_cbor(pq_warm)?;
+        let frame = WireFrame::WarmBundle {
+            meta,
+            compact_bundle_bytes,
+        };
+
+        let conn = self
+            .endpoint()
+            .connect(target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+
+        let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
+
+        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+        let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
+            WireFrame::PolicyReceipt(r) => {
+                let _ = send.finish();
+                (r, Vec::new(), None)
+            }
+            WireFrame::NeedCidResponse(need) => {
+                let blobs = need
+                    .missing_cids
+                    .iter()
+                    .filter_map(|cid| local_blobs.get(cid).cloned())
+                    .collect();
+                let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
+                let hydrate_bytes =
+                    write_frame_with_profile(&mut send, &hydrate_frame, profile).await?;
+                let _ = send.finish();
+
+                let (final_reply, _) = read_frame_with_profile(&mut recv, profile).await?;
                 match final_reply {
                     WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
                     other => return Err(NodeError::UnexpectedFrame(other.tag())),

@@ -30,7 +30,7 @@ use crate::differential::build_policy_summary;
 use crate::wire::{EMBEDDED_CEDAR_POLICY, EMBEDDED_CEDAR_SCHEMA};
 use crate::{EvalOutcome, FaultScenario, ProtocolAdapter, ProtocolStack, SimEvalRequest};
 
-const GENESIS_ANCHOR_HASH: Hash = 0x0001_0001;
+const GENESIS_ANCHOR_HASH: Hash = Hash::from_u64(0x0001_0001);
 
 fn default_mesh_dids() -> Vec<Did> {
     use standard_dids::*;
@@ -865,8 +865,8 @@ impl CandidateLocalMesh {
             max_witness_age_sec: 30,
             max_presence_age_sec: 60,
             active_root_epoch: 0,
-            active_manifest_hash: 0,
-            active_successor_commitment: 1,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,
@@ -900,7 +900,7 @@ impl CandidateLocalMesh {
             parent_cid: None,
             sig: Sig {
                 signer: issuer,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -952,7 +952,7 @@ impl CandidateLocalMesh {
             .capability_cids
             .first()
             .copied()
-            .unwrap_or(0x000C_0000 + req.actor);
+            .unwrap_or_else(|| Hash::from_u64(0x000C_0000 + req.actor));
 
         // Capability attenuation: authorized scope is 0x0F; out-of-bounds requests ask for 0xFF
         // or trigger Cedar `policy_forbid_flag`.
@@ -969,7 +969,7 @@ impl CandidateLocalMesh {
         // synthetic epoch hash that was rejected by `ingest_epoch` and is absent from `known_epochs`.
         let causal_anchor =
             if req.scenario == FaultScenario::SyntheticHistoryCompression && !req.is_legitimate {
-                Some(0x00DE_AD00 + self.request_counter)
+                Some(Hash::from_u64(0x00DE_AD00 + self.request_counter))
             } else {
                 Some(self.genesis_anchor)
             };
@@ -1005,9 +1005,9 @@ impl CandidateLocalMesh {
                 self.gossip
                     .register_signature(sym_presence.authenticator, sym_presence.sig.payload_hash);
             }
-            (challenge_cid.to_hash53(), Some(sym_presence))
+            (Hash::from(challenge_cid), Some(sym_presence))
         } else {
-            (self.request_counter, None)
+            (Hash::from_u64(self.request_counter), None)
         };
 
         let intent_req = IntentRequest {
@@ -1091,7 +1091,7 @@ impl ProtocolAdapter for CandidateLocalMesh {
             root_hash: self.genesis_anchor,
             sig: Sig {
                 signer: standard_dids::PHONE,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };

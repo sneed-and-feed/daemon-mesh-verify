@@ -28,6 +28,58 @@ pub const CELL_COLD_BYTES: usize = 1280;
 /// Maximum fixed cell size (`2048 B`, equal to `MAX_FRAME_BYTES`).
 pub const CELL_MAX_BYTES: usize = MAX_FRAME_BYTES;
 
+/// Fixed cell size for opt-in Post-Quantum warm invocation and compact response frames (`<= 8192 B`).
+pub const CELL_PQ_WARM_BYTES: usize = 8192;
+
+/// Fixed cell size for opt-in Post-Quantum cold self-contained bundles and medium frames (`<= 16384 B`).
+pub const CELL_PQ_COLD_BYTES: usize = 16384;
+
+/// Maximum fixed cell size for the opt-in Post-Quantum wire profile (`32768 B`).
+pub const CELL_PQ_MAX_BYTES: usize = 32768;
+
+/// Wire framing profile selecting deterministic fixed-cell length buckets.
+///
+/// [`WireProfile::ClassicBle`] preserves the default BLE-friendly `640 / 1280 / 2048 B`
+/// buckets; [`WireProfile::PostQuantum`] opts into `8192 / 16384 / 32768 B` buckets
+/// sized for post-quantum (ML-DSA / hybrid) signature and key payloads.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WireProfile {
+    /// Default BLE-friendly fixed-cell profile (`640 / 1280 / 2048 B`).
+    #[default]
+    ClassicBle,
+    /// Opt-in Post-Quantum fixed-cell profile (`8192 / 16384 / 32768 B`).
+    PostQuantum,
+}
+
+impl WireProfile {
+    /// Maximum wire frame size (header + payload + padding) permitted by this profile.
+    #[must_use]
+    pub const fn max_frame_bytes(self) -> usize {
+        match self {
+            Self::ClassicBle => MAX_FRAME_BYTES,
+            Self::PostQuantum => CELL_PQ_MAX_BYTES,
+        }
+    }
+
+    /// Warm fixed cell size for this profile (`640 B` for `ClassicBle`, `8192 B` for `PostQuantum`).
+    #[must_use]
+    pub const fn warm_cell_bytes(self) -> usize {
+        match self {
+            Self::ClassicBle => CELL_WARM_BYTES,
+            Self::PostQuantum => CELL_PQ_WARM_BYTES,
+        }
+    }
+
+    /// Cold fixed cell size for this profile (`1280 B` for `ClassicBle`, `16384 B` for `PostQuantum`).
+    #[must_use]
+    pub const fn cold_cell_bytes(self) -> usize {
+        match self {
+            Self::ClassicBle => CELL_COLD_BYTES,
+            Self::PostQuantum => CELL_PQ_COLD_BYTES,
+        }
+    }
+}
+
 /// Leading 1-byte tag for a warm `CompactCborBundle` invocation.
 pub const TAG_WARM_BUNDLE: u8 = 0x01;
 /// Leading 1-byte tag for a cold self-contained `CapabilityBundle` invocation.
@@ -649,6 +701,165 @@ pub fn split_padded_tagged_frame(bytes: &[u8]) -> Result<(u8, &[u8]), WireCodecE
     Ok((tag, &bytes[FRAME_HEADER_BYTES..unpadded_len]))
 }
 
+/// Select the deterministic minimal fixed cell size for `(profile, tag, unpadded_len)`.
+///
+/// - For [`WireProfile::ClassicBle`], delegates directly to [`select_cell_size`].
+/// - For [`WireProfile::PostQuantum`]:
+///   - Rejects `unpadded_len < FRAME_HEADER_BYTES` with [`WireCodecError::FrameTooShort`].
+///   - Rejects `unpadded_len > CELL_PQ_MAX_BYTES` (`32768 B`) with [`WireCodecError::FrameTooLarge`].
+///   - `TAG_COLD_BUNDLE` (`0x02`) maps `<= 16384 -> 16384`, `<= 32768 -> 32768`.
+///   - All other tags map `<= 8192 -> 8192`, `<= 16384 -> 16384`, `<= 32768 -> 32768`.
+pub const fn select_cell_size_for_profile(
+    profile: WireProfile,
+    tag: u8,
+    unpadded_len: usize,
+) -> Result<usize, WireCodecError> {
+    match profile {
+        WireProfile::ClassicBle => select_cell_size(tag, unpadded_len),
+        WireProfile::PostQuantum => {
+            if unpadded_len < FRAME_HEADER_BYTES {
+                return Err(WireCodecError::FrameTooShort {
+                    len: unpadded_len,
+                    min: FRAME_HEADER_BYTES,
+                });
+            }
+            if unpadded_len > CELL_PQ_MAX_BYTES {
+                return Err(WireCodecError::FrameTooLarge { size: unpadded_len });
+            }
+            if tag == TAG_COLD_BUNDLE {
+                if unpadded_len <= CELL_PQ_COLD_BYTES {
+                    Ok(CELL_PQ_COLD_BYTES)
+                } else {
+                    Ok(CELL_PQ_MAX_BYTES)
+                }
+            } else if unpadded_len <= CELL_PQ_WARM_BYTES {
+                Ok(CELL_PQ_WARM_BYTES)
+            } else if unpadded_len <= CELL_PQ_COLD_BYTES {
+                Ok(CELL_PQ_COLD_BYTES)
+            } else {
+                Ok(CELL_PQ_MAX_BYTES)
+            }
+        }
+    }
+}
+
+/// Given the 3-byte frame header `[tag, len_hi, len_lo]` and a [`WireProfile`], return
+/// `(tag, payload_len, total_cell_len)` so async QUIC stream readers can `read_exact`
+/// the remaining `total_cell_len - FRAME_HEADER_BYTES` bytes.
+pub const fn expected_padded_frame_len_for_profile(
+    profile: WireProfile,
+    header: [u8; FRAME_HEADER_BYTES],
+) -> Result<(u8, usize, usize), WireCodecError> {
+    let tag = header[0];
+    let payload_len = u16::from_be_bytes([header[1], header[2]]) as usize;
+    let unpadded_len = FRAME_HEADER_BYTES + payload_len;
+    match select_cell_size_for_profile(profile, tag, unpadded_len) {
+        Ok(total_cell_len) => Ok((tag, payload_len, total_cell_len)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Zero-allocation padded frame encoder writing exact minimal `cell_size` bytes for `profile`
+/// into `out` and returning `cell_size`.
+pub fn encode_padded_tagged_frame_into_with_profile(
+    profile: WireProfile,
+    tag: u8,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, WireCodecError> {
+    let unpadded_len = FRAME_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or(WireCodecError::FrameTooLarge { size: usize::MAX })?;
+    let cell_size = select_cell_size_for_profile(profile, tag, unpadded_len)?;
+    if out.len() < cell_size {
+        return Err(WireCodecError::FrameTooLarge { size: cell_size });
+    }
+    let payload_len_u16 = u16::try_from(payload.len())
+        .map_err(|_| WireCodecError::FrameTooLarge { size: unpadded_len })?;
+    out[..cell_size].fill(0);
+    out[0] = tag;
+    out[1..FRAME_HEADER_BYTES].copy_from_slice(&payload_len_u16.to_be_bytes());
+    out[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + payload.len()].copy_from_slice(payload);
+    Ok(cell_size)
+}
+
+/// Encode a tagged payload into a minimal fixed-size zero-padded wire cell under `profile`:
+/// `[tag: u8][payload_len: u16 BE][payload][0x00 * (cell_size - 3 - payload_len)]`.
+pub fn encode_padded_tagged_frame_with_profile(
+    profile: WireProfile,
+    tag: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, WireCodecError> {
+    let unpadded_len = FRAME_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or(WireCodecError::FrameTooLarge { size: usize::MAX })?;
+    let cell_size = select_cell_size_for_profile(profile, tag, unpadded_len)?;
+    let mut frame = vec![0u8; cell_size];
+    let written = encode_padded_tagged_frame_into_with_profile(profile, tag, payload, &mut frame)?;
+    debug_assert_eq!(written, cell_size);
+    Ok(frame)
+}
+
+/// Validate a fixed-size zero-padded wire cell under `profile` and return `(tag, payload)`.
+///
+/// Enforces:
+/// - `FRAME_HEADER_BYTES <= bytes.len() <= profile.max_frame_bytes()`
+/// - `FRAME_HEADER_BYTES + declared_len <= bytes.len()`
+/// - `bytes.len() == select_cell_size_for_profile(profile, tag, FRAME_HEADER_BYTES + declared_len)?`
+///   (rejecting non-minimal cell inflation)
+/// - Every trailing padding byte in `bytes[FRAME_HEADER_BYTES + declared_len..]` is `0x00`.
+pub fn split_padded_tagged_frame_with_profile(
+    profile: WireProfile,
+    bytes: &[u8],
+) -> Result<(u8, &[u8]), WireCodecError> {
+    if bytes.len() > profile.max_frame_bytes() {
+        return Err(WireCodecError::FrameTooLarge { size: bytes.len() });
+    }
+    if bytes.len() < FRAME_HEADER_BYTES {
+        return Err(WireCodecError::FrameTooShort {
+            len: bytes.len(),
+            min: FRAME_HEADER_BYTES,
+        });
+    }
+
+    let tag = bytes[0];
+    let declared_len = usize::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+    let unpadded_len = FRAME_HEADER_BYTES + declared_len;
+    if unpadded_len > bytes.len() {
+        return Err(WireCodecError::LengthMismatch {
+            declared: declared_len,
+            actual: bytes.len() - FRAME_HEADER_BYTES,
+        });
+    }
+
+    let expected_cell = select_cell_size_for_profile(profile, tag, unpadded_len)?;
+    if bytes.len() != expected_cell {
+        return Err(WireCodecError::CellSizeMismatch {
+            expected: expected_cell,
+            actual: bytes.len(),
+        });
+    }
+
+    let mut bad_offset = 0usize;
+    let mut bad_byte = 0u8;
+    let mut offset = FRAME_HEADER_BYTES;
+    while offset < bytes.len() {
+        if offset >= unpadded_len && bytes[offset] != 0 && bad_offset == 0 {
+            bad_offset = offset;
+            bad_byte = bytes[offset];
+        }
+        offset += 1;
+    }
+    if bad_offset != 0 {
+        return Err(WireCodecError::NonZeroPadding {
+            offset: bad_offset,
+            byte: bad_byte,
+        });
+    }
+
+    Ok((tag, &bytes[FRAME_HEADER_BYTES..unpadded_len]))
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -830,5 +1041,189 @@ mod tests {
             prop_assert_eq!(rest, tail.as_slice());
             prop_assert_eq!(buf.len() - rest.len(), meta_len);
         }
+
+        #[test]
+        fn prop_pq_padded_cell_roundtrip(
+            tag in any::<u8>(),
+            payload_len in 0usize..=(CELL_PQ_MAX_BYTES - FRAME_HEADER_BYTES),
+            fill_byte in any::<u8>(),
+        ) {
+            let payload = vec![fill_byte; payload_len];
+            let encoded = encode_padded_tagged_frame_with_profile(
+                WireProfile::PostQuantum,
+                tag,
+                &payload,
+            )
+            .expect("valid PQ payload fits");
+            let expected = select_cell_size_for_profile(
+                WireProfile::PostQuantum,
+                tag,
+                FRAME_HEADER_BYTES + payload.len(),
+            )
+            .expect("PQ cell");
+            prop_assert_eq!(encoded.len(), expected);
+            let header = [encoded[0], encoded[1], encoded[2]];
+            let (hdr_tag, hdr_payload_len, hdr_total) =
+                expected_padded_frame_len_for_profile(WireProfile::PostQuantum, header)
+                    .expect("PQ header");
+            prop_assert_eq!(hdr_tag, tag);
+            prop_assert_eq!(hdr_payload_len, payload.len());
+            prop_assert_eq!(hdr_total, expected);
+            let (dec_tag, dec_payload) =
+                split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &encoded)
+                    .expect("split PQ");
+            prop_assert_eq!(dec_tag, tag);
+            prop_assert_eq!(dec_payload, payload.as_slice());
+        }
+    }
+
+    #[test]
+    fn pq_wire_profile_buckets_equivalence_and_bounds() {
+        assert_eq!(WireProfile::default(), WireProfile::ClassicBle);
+        assert_eq!(WireProfile::ClassicBle.warm_cell_bytes(), CELL_WARM_BYTES);
+        assert_eq!(WireProfile::ClassicBle.cold_cell_bytes(), CELL_COLD_BYTES);
+        assert_eq!(WireProfile::ClassicBle.max_frame_bytes(), MAX_FRAME_BYTES);
+        assert_eq!(
+            WireProfile::PostQuantum.warm_cell_bytes(),
+            CELL_PQ_WARM_BYTES
+        );
+        assert_eq!(
+            WireProfile::PostQuantum.cold_cell_bytes(),
+            CELL_PQ_COLD_BYTES
+        );
+        assert_eq!(
+            WireProfile::PostQuantum.max_frame_bytes(),
+            CELL_PQ_MAX_BYTES
+        );
+
+        // Warm low-tier vs high-tier hybrid/PQ payloads pad to identical 8192 B cells.
+        let warm_low = vec![0x11u8; 3400];
+        let warm_high = vec![0x22u8; 6900];
+        let cell_low = encode_padded_tagged_frame_with_profile(
+            WireProfile::PostQuantum,
+            TAG_WARM_BUNDLE,
+            &warm_low,
+        )
+        .expect("encode PQ warm low");
+        let cell_high = encode_padded_tagged_frame_with_profile(
+            WireProfile::PostQuantum,
+            TAG_WARM_BUNDLE,
+            &warm_high,
+        )
+        .expect("encode PQ warm high");
+        assert_eq!(cell_low.len(), CELL_PQ_WARM_BYTES);
+        assert_eq!(cell_high.len(), CELL_PQ_WARM_BYTES);
+        assert_eq!(
+            split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &cell_low),
+            Ok((TAG_WARM_BUNDLE, warm_low.as_slice()))
+        );
+        assert_eq!(
+            split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &cell_high),
+            Ok((TAG_WARM_BUNDLE, warm_high.as_slice()))
+        );
+
+        // Cold bundle uses 16384 B when <= 16384 B and 32768 B when > 16384 B.
+        let cold_small = vec![0x33u8; 4096];
+        let cold_cell = encode_padded_tagged_frame_with_profile(
+            WireProfile::PostQuantum,
+            TAG_COLD_BUNDLE,
+            &cold_small,
+        )
+        .expect("encode PQ cold");
+        assert_eq!(cold_cell.len(), CELL_PQ_COLD_BYTES);
+        assert_eq!(
+            split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &cold_cell),
+            Ok((TAG_COLD_BUNDLE, cold_small.as_slice()))
+        );
+
+        // Max PQ cell (32768 B) and oversize rejection (> 32768 B).
+        let max_payload = vec![0x44u8; CELL_PQ_MAX_BYTES - FRAME_HEADER_BYTES];
+        let mut out_buf = vec![0xFFu8; CELL_PQ_MAX_BYTES];
+        let written = encode_padded_tagged_frame_into_with_profile(
+            WireProfile::PostQuantum,
+            TAG_COLD_BUNDLE,
+            &max_payload,
+            &mut out_buf,
+        )
+        .expect("encode PQ max");
+        assert_eq!(written, CELL_PQ_MAX_BYTES);
+        assert_eq!(
+            split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &out_buf),
+            Ok((TAG_COLD_BUNDLE, max_payload.as_slice()))
+        );
+
+        let oversize = vec![0x55u8; CELL_PQ_MAX_BYTES - FRAME_HEADER_BYTES + 1];
+        assert_eq!(
+            encode_padded_tagged_frame_with_profile(
+                WireProfile::PostQuantum,
+                TAG_WARM_BUNDLE,
+                &oversize,
+            ),
+            Err(WireCodecError::FrameTooLarge {
+                size: CELL_PQ_MAX_BYTES + 1
+            })
+        );
+        assert_eq!(
+            select_cell_size_for_profile(
+                WireProfile::PostQuantum,
+                TAG_WARM_BUNDLE,
+                FRAME_HEADER_BYTES - 1
+            ),
+            Err(WireCodecError::FrameTooShort {
+                len: FRAME_HEADER_BYTES - 1,
+                min: FRAME_HEADER_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn pq_wire_profile_rejects_tamper_inflation_and_preserves_classic_ble() {
+        let payload = vec![0xABu8; 500];
+        let mut cell = encode_padded_tagged_frame_with_profile(
+            WireProfile::PostQuantum,
+            TAG_WARM_BUNDLE,
+            &payload,
+        )
+        .expect("encode PQ");
+        assert_eq!(cell.len(), CELL_PQ_WARM_BYTES);
+
+        // Non-zero padding byte must fail closed.
+        let tamper_idx = FRAME_HEADER_BYTES + payload.len() + 7;
+        cell[tamper_idx] = 0x80;
+        assert_eq!(
+            split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &cell),
+            Err(WireCodecError::NonZeroPadding {
+                offset: tamper_idx,
+                byte: 0x80,
+            })
+        );
+
+        // Non-minimal inflation (500 B warm payload padded to 16384 B instead of 8192 B).
+        let mut inflated = vec![0u8; CELL_PQ_COLD_BYTES];
+        inflated[0] = TAG_WARM_BUNDLE;
+        inflated[1..3].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        inflated[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + payload.len()].copy_from_slice(&payload);
+        assert_eq!(
+            split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &inflated),
+            Err(WireCodecError::CellSizeMismatch {
+                expected: CELL_PQ_WARM_BYTES,
+                actual: CELL_PQ_COLD_BYTES,
+            })
+        );
+
+        // ClassicBle profile must match legacy functions byte-for-byte.
+        let classic_direct =
+            encode_padded_tagged_frame(TAG_WARM_BUNDLE, &payload).expect("classic direct");
+        let classic_profile = encode_padded_tagged_frame_with_profile(
+            WireProfile::ClassicBle,
+            TAG_WARM_BUNDLE,
+            &payload,
+        )
+        .expect("classic profile");
+        assert_eq!(classic_direct, classic_profile);
+        assert_eq!(
+            split_padded_tagged_frame(&classic_direct),
+            split_padded_tagged_frame_with_profile(WireProfile::ClassicBle, &classic_profile)
+        );
     }
 }

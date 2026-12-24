@@ -31,6 +31,7 @@ use tracing::{debug, warn};
 use crate::handler::{
     CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON, SessionBinding, SharedDaemonContext,
 };
+use crate::pq_transport::is_pq_kem_negotiated;
 use crate::wire::{MAX_FRAME_BYTES, WireFrameError, read_raw_tagged_frame, write_raw_tagged_frame};
 
 /// ALPN identifier for live peer-to-peer proximity witness attestation over Iroh QUIC.
@@ -207,14 +208,14 @@ pub struct WitnessChallenge {
 }
 
 impl WitnessChallenge {
-    /// Construct a canonical `WitnessChallenge` binding `epoch_hash = epoch_cid.to_hash53()`.
+    /// Construct a canonical `WitnessChallenge` binding `epoch_hash = Hash::from(epoch_cid)`.
     #[must_use]
     pub const fn new(subject: Did, nonce: [u8; 16], epoch_cid: Cid, timestamp: Timestamp) -> Self {
         Self {
             subject,
             nonce,
             epoch_cid,
-            epoch_hash: epoch_cid.to_hash53(),
+            epoch_hash: Hash(epoch_cid.0),
             timestamp,
         }
     }
@@ -254,6 +255,7 @@ pub const fn enforce_distance_bound(
 }
 
 /// Response returned by a witness `DaemonNode` over `DAEMON_WITNESS_ALPN`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum WitnessResponse {
@@ -370,6 +372,14 @@ impl WitnessHandler {
 impl ProtocolHandler for WitnessHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote_id = conn.remote_id();
+        if self.ctx.pq_policy.require_pq_kem && !is_pq_kem_negotiated(&conn) {
+            warn!(
+                remote = %remote_id.fmt_short(),
+                "witness pq-kem-required: rejecting QUIC connection without X25519MLKEM768"
+            );
+            conn.close(CHANNEL_BINDING_CLOSE_CODE.into(), b"pq-kem-required");
+            return Ok(());
+        }
         let session_binding = SessionBinding::Ed25519EndpointId(*remote_id.as_bytes());
         let (mut send, mut recv) = conn.accept_bi().await?;
         let mut session = WitnessSessionMachine::new(self.max_bound_rtt_ns);
@@ -439,7 +449,7 @@ impl ProtocolHandler for WitnessHandler {
         });
 
         // 2. Verify epoch hash binding, non-self witnessing, and non-revoked/non-equivocating status.
-        let rejection = if challenge.epoch_hash != challenge.epoch_cid.to_hash53() {
+        let rejection = if challenge.epoch_hash != Hash::from(challenge.epoch_cid) {
             Some((400, "epoch-hash-mismatch".to_owned()))
         } else if challenge.subject == self.keypair.did() {
             Some((403, "self-witnessing-forbidden".to_owned()))

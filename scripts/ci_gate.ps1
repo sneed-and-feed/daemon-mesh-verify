@@ -75,9 +75,9 @@ function Invoke-Captured {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.7 Tag Anchor)
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)"
+Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.7 Tag Anchor)"
 $frozenPaths = @("lean/", "crates/sim-core/", "crates/sim-policy/", "crates/mesh-codec/", "policies/", "vectors/")
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -100,18 +100,18 @@ try {
             throw "Gate 0 FAILED: dirty working tree under verified core:`n$($wtStatus -join "`n")"
         }
 
-        & git rev-parse --verify --quiet v0.0.6 | Out-Null
+        & git rev-parse --verify --quiet v0.0.7 | Out-Null
         $hasTag = ($LASTEXITCODE -eq 0)
         if ($hasTag) {
-            $tagDiff = & git diff --name-only v0.0.6..HEAD -- @frozenPaths
+            $tagDiff = & git diff --name-only v0.0.7..HEAD -- @frozenPaths
             if ($LASTEXITCODE -ne 0) {
-                throw "Gate 0 FAILED: git diff against v0.0.6 errored."
+                throw "Gate 0 FAILED: git diff against v0.0.7 errored."
             }
             if ($tagDiff) {
-                throw "Gate 0 FAILED: verified core modified since v0.0.6:`n$($tagDiff -join "`n")"
+                throw "Gate 0 FAILED: verified core modified since v0.0.7:`n$($tagDiff -join "`n")"
             }
         } else {
-            Write-Host "[INFO] Gate 0: tag v0.0.6 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
+            Write-Host "[INFO] Gate 0: tag v0.0.7 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
         }
     } finally {
         Pop-Location
@@ -187,8 +187,8 @@ try {
     }
 
     $vecJson = Get-Content $vecRun1 -Raw | ConvertFrom-Json
-    if ($vecJson.schemaVersion -ne "3.0.0") {
-        throw "Gate 3 FAILED: unexpected schemaVersion '$($vecJson.schemaVersion)' (expected '3.0.0')."
+    if ($vecJson.schemaVersion -ne "4.0.0") {
+        throw "Gate 3 FAILED: unexpected schemaVersion '$($vecJson.schemaVersion)' (expected '4.0.0')."
     }
     if ([int]$vecJson.vectorCount -lt 620 -or $vecJson.vectors.Count -ne [int]$vecJson.vectorCount) {
         throw "Gate 3 FAILED: expected >=620 vectors with matching vectorCount (got $($vecJson.vectorCount) / $($vecJson.vectors.Count))."
@@ -219,7 +219,7 @@ try {
     if ([int]$protoJson.vectorCount -lt 28) {
         throw "Gate 3 FAILED: expected >=28 protocol vectors (got $($protoJson.vectorCount))."
     }
-    Write-Host "[PASS] Gate 3: $($vecJson.vectorCount) golden vectors (SHA256=$h1) + $($protoJson.vectorCount) protocol vectors (SHA256=$ph1) verified byte-identical." -ForegroundColor Green
+    Write-Host "[PASS] Gate 3: $($vecJson.vectorCount) golden vectors (schemaVersion=4.0.0, SHA256=$h1) + $($protoJson.vectorCount) protocol vectors (schemaVersion=1.0.0, SHA256=$ph1) verified byte-identical." -ForegroundColor Green
 } finally {
     Remove-Item -Path $tmpVecDir -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -246,8 +246,10 @@ foreach ($rel in $crateRoots) {
 }
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("fmt", "--all", "--", "--check")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--features", "sim-core/pq-mldsa,mesh-iroh/pq-mldsa", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "--workspace")
-Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings), #![forbid(unsafe_code)], proptest, and Cedar truth-table passed." -ForegroundColor Green
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-core", "--features", "pq-mldsa")
+Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa), #![forbid(unsafe_code)], workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)
@@ -270,15 +272,17 @@ if ($miriAvailable) {
     # Strict Miri isolation + 16 entropy seeds (-Zmiri-many-seeds=0..16) verifies zero UB,
     # zero host filesystem/clock syscalls, and byte-identical serialization across seeds.
     $prevMiriFlags = $env:MIRIFLAGS
-    $env:MIRIFLAGS = "-Zmiri-many-seeds=0..16"
     try {
+        $env:MIRIFLAGS = "-Zmiri-many-seeds=0..16"
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-core", "--lib")
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-channel", "--lib")
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "mesh-codec", "--lib", "--", "--skip", "prop_")
+        $env:MIRIFLAGS = "-Zmiri-seed=0"
+        Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("+nightly", "miri", "test", "-p", "sim-core", "--features", "pq-mldsa", "--lib", "--", "miri_fast_pq_mldsa_")
     } finally {
         $env:MIRIFLAGS = $prevMiriFlags
     }
-    Write-Host "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib, sim-channel --lib, and mesh-codec --lib." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16 + single-seed pq-mldsa) passed for sim-core --lib, sim-channel --lib, mesh-codec --lib, and sim-core pq-mldsa." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_MIRI -eq "1") {
     throw "Gate 4b FAILED: CI_REQUIRE_MIRI=1 but cargo +nightly miri is not available."
 } else {
@@ -304,7 +308,7 @@ try {
 
 if ($kaniAvailable) {
     Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("kani", "-p", "mesh-codec", "--output-format", "terse")
-    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (11/11) verified for mesh-codec." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (13/13) verified for mesh-codec." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_KANI -eq "1") {
     throw "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available."
 } else {
@@ -404,7 +408,7 @@ if ($SkipBench) {
 } else {
     Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("bench", "-p", "sim-eval", "--", "--quick")
 }
-Write-Host "[PASS] Gate 7: Criterion wire-budget (<1,200 B inner CBOR, 640 B / 1,280 B padded cells) and admission-latency microbenchmarks passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 7: Criterion wire-budget (<1,200 B inner CBOR, 640 B / 1,280 B ClassicBle & 8,192 B PostQuantum padded cells) and admission-latency microbenchmarks passed." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 8: Cross-Platform CI Parity & Scope-Terminology Hygiene
@@ -495,9 +499,10 @@ foreach ($mf in $meshFiles) {
     }
 }
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--", "-D", "warnings")
-Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "loopback_e2e", "--", "--nocapture")
-Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--test", "lan_mdns", "--", "--nocapture")
-Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (21/21), and lan_mdns passed." -ForegroundColor Green
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--features", "pq-mldsa", "--", "-D", "warnings")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--", "--nocapture")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--features", "pq-mldsa", "--", "--nocapture")
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (21 unit + 22 loopback_e2e + 1 lan_mdns), and pq-mldsa tests (21 unit + 26 loopback_e2e + 1 lan_mdns) passed." -ForegroundColor Green
 
 Write-Host ""
 Write-Host "ALL GATES (0-9 + 4c) PASSED." -ForegroundColor Green

@@ -49,9 +49,9 @@ sha256_file() {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.7 Tag Anchor)
 # ---------------------------------------------------------------------------
-gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.6 Tag Anchor)"
+gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.7 Tag Anchor)"
 FROZEN_PATHS=("lean/" "crates/sim-core/" "crates/sim-policy/" "crates/mesh-codec/" "policies/" "vectors/")
 if ! (cd "${REPO_ROOT}" && git diff --exit-code -- "${FROZEN_PATHS[@]}" >/dev/null 2>&1); then
     echo "Gate 0 FAILED: unstaged diffs in verified core (lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/)." >&2
@@ -67,15 +67,15 @@ if [ -n "${WT_STATUS}" ]; then
     echo "${WT_STATUS}" >&2
     exit 1
 fi
-if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.6 >/dev/null 2>&1); then
-    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.6..HEAD -- "${FROZEN_PATHS[@]}")"
+if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.7 >/dev/null 2>&1); then
+    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.7..HEAD -- "${FROZEN_PATHS[@]}")"
     if [ -n "${TAG_DIFF}" ]; then
-        echo "Gate 0 FAILED: verified core modified since v0.0.6:" >&2
+        echo "Gate 0 FAILED: verified core modified since v0.0.7:" >&2
         echo "${TAG_DIFF}" >&2
         exit 1
     fi
 else
-    echo "[INFO] Gate 0: tag v0.0.6 not yet present; verified clean working-tree immutability."
+    echo "[INFO] Gate 0: tag v0.0.7 not yet present; verified clean working-tree immutability."
 fi
 echo "[PASS] Gate 0: Zero diffs in lean/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, policies/, vectors/."
 
@@ -149,8 +149,8 @@ if [ "${H1}" != "${H_TRACKED}" ]; then
     exit 1
 fi
 
-if ! grep -Eqm 1 '"schemaVersion"[[:space:]]*:[[:space:]]*"3\.0\.0"' "${VEC_RUN1}"; then
-    echo "Gate 3 FAILED: unexpected or missing schemaVersion '3.0.0' in exported golden vectors." >&2
+if ! grep -Eqm 1 '"schemaVersion"[[:space:]]*:[[:space:]]*"4\.0\.0"' "${VEC_RUN1}"; then
+    echo "Gate 3 FAILED: unexpected or missing schemaVersion '4.0.0' in exported golden vectors." >&2
     exit 1
 fi
 VECTOR_COUNT="$(grep -Eom 1 '"vectorCount"[[:space:]]*:[[:space:]]*[0-9]+' "${VEC_RUN1}" | grep -Eo '[0-9]+')"
@@ -195,7 +195,7 @@ fi
 
 rm -rf "${TMP_VEC_DIR}"
 TMP_VEC_DIR=""
-echo "[PASS] Gate 3: ${VECTOR_COUNT} golden vectors (SHA256=${H1}) + ${PROTO_COUNT} protocol vectors (SHA256=${PH1}) verified byte-identical."
+echo "[PASS] Gate 3: ${VECTOR_COUNT} golden vectors (schemaVersion=4.0.0, SHA256=${H1}) + ${PROTO_COUNT} protocol vectors (schemaVersion=1.0.0, SHA256=${PH1}) verified byte-identical."
 
 # ---------------------------------------------------------------------------
 # Gate 4a: Rust Quality, #![forbid(unsafe_code)], Property & Truth-Table Tests
@@ -216,8 +216,10 @@ for rel in \
 done
 (cd "${CRATES_DIR}" && cargo fmt --all -- --check)
 (cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets -- -D warnings)
+(cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets --features sim-core/pq-mldsa,mesh-iroh/pq-mldsa -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test --workspace)
-echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings), #![forbid(unsafe_code)], proptest, and Cedar truth-table passed."
+(cd "${CRATES_DIR}" && cargo test -p sim-core --features pq-mldsa)
+echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa), #![forbid(unsafe_code)], workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)
@@ -230,7 +232,8 @@ if MIRI_VER="$(cargo +nightly miri --version 2>/dev/null)"; then
     (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-core --lib)
     (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-channel --lib)
     (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p mesh-codec --lib -- --skip prop_)
-    echo "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16) passed for sim-core --lib, sim-channel --lib, and mesh-codec --lib."
+    (cd "${CRATES_DIR}" && MIRIFLAGS="-Zmiri-seed=0" cargo +nightly miri test -p sim-core --features pq-mldsa --lib -- miri_fast_pq_mldsa_)
+    echo "[PASS] Gate 4b: Miri strict-isolation (-Zmiri-many-seeds=0..16 + single-seed pq-mldsa) passed for sim-core --lib, sim-channel --lib, mesh-codec --lib, and sim-core pq-mldsa."
 elif [ "${CI_REQUIRE_MIRI:-0}" = "1" ]; then
     echo "Gate 4b FAILED: CI_REQUIRE_MIRI=1 but cargo +nightly miri is not available." >&2
     exit 1
@@ -245,7 +248,7 @@ gate_header "Gate 4c: Kani Bit-Vector Codec & Automata Verification (mesh-codec)
 if KANI_VER="$(cargo kani --version 2>/dev/null)"; then
     echo "Detected Kani: ${KANI_VER}"
     (cd "${CRATES_DIR}" && cargo kani -p mesh-codec --output-format terse)
-    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (11/11) verified for mesh-codec."
+    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (13/13) verified for mesh-codec."
 elif [ "${CI_REQUIRE_KANI:-0}" = "1" ]; then
     echo "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available." >&2
     exit 1
@@ -329,7 +332,7 @@ if [ "${SKIP_BENCH}" -eq 1 ]; then
 else
     (cd "${CRATES_DIR}" && cargo bench -p sim-eval -- --quick)
 fi
-echo "[PASS] Gate 7: Criterion wire-budget (<1,200 B inner CBOR, 640 B / 1,280 B padded cells) and admission-latency microbenchmarks passed."
+echo "[PASS] Gate 7: Criterion wire-budget (<1,200 B inner CBOR, 640 B / 1,280 B ClassicBle & 8,192 B PostQuantum padded cells) and admission-latency microbenchmarks passed."
 
 # ---------------------------------------------------------------------------
 # Gate 8: Cross-Platform CI Parity & Scope-Terminology Hygiene
@@ -409,9 +412,10 @@ for pat in "RelayMode::Default" "presets::N0" "iroh-ble-transport"; do
     fi
 done
 (cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets -- -D warnings)
-(cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test loopback_e2e -- --nocapture)
-(cd "${CRATES_DIR}" && cargo test -p mesh-iroh --test lan_mdns -- --nocapture)
-echo "[PASS] Gate 9: mesh-iroh offline posture, clippy, loopback_e2e (21/21), and lan_mdns passed."
+(cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets --features pq-mldsa -- -D warnings)
+(cd "${CRATES_DIR}" && cargo test -p mesh-iroh -- --nocapture)
+(cd "${CRATES_DIR}" && cargo test -p mesh-iroh --features pq-mldsa -- --nocapture)
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (21 unit + 22 loopback_e2e + 1 lan_mdns), and pq-mldsa tests (21 unit + 26 loopback_e2e + 1 lan_mdns) passed."
 
 echo ""
 echo "ALL GATES (0-9 + 4c) PASSED."

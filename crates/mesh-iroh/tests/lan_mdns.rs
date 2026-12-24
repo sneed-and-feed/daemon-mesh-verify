@@ -22,12 +22,15 @@ use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest};
 use mesh_iroh::transport::TransportMode;
 use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{LoopbackWitnessProvider, VirtualClock, WitnessProvider};
-use mesh_iroh::{CELL_COLD_BYTES, CELL_WARM_BYTES, DaemonNode, DaemonNodeConfig};
+use mesh_iroh::{
+    CELL_COLD_BYTES, CELL_WARM_BYTES, DaemonNode, DaemonNodeConfig, PqEnforcementPolicy,
+};
 use n0_future::StreamExt;
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
-    Did, EpochHeader, NodeState, ScopeEntry, Sig, SignedDelegation, SignedUserPresenceAttestation,
-    Tier, UserPresenceBody, blake3_cid, compute_successor_commitment, epoch_payload_hash,
+    Did, EpochHeader, Hash, NodeState, ScopeEntry, Sig, SignedDelegation,
+    SignedUserPresenceAttestation, Tier, UserPresenceBody, blake3_cid,
+    compute_successor_commitment, epoch_payload_hash,
 };
 use tokio::time::timeout;
 
@@ -155,10 +158,10 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         parents: vec![],
         witness_countersigs: vec![],
         timestamp: NOW_TS - 10,
-        root_hash: epoch_cid.to_hash53(),
+        root_hash: Hash::from(epoch_cid),
         sig: Sig {
             signer: ROOT_DID,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -283,8 +286,8 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
         active_root_epoch: 0,
-        active_manifest_hash: 0,
-        active_successor_commitment: 1,
+        active_manifest_hash: Hash::ZERO,
+        active_successor_commitment: Hash::ONE,
         root_equivocated: false,
         recovery_pending: false,
         recovery_start_epoch: 0,
@@ -312,6 +315,9 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         policy_engine: None,
         ranging_sensor: None,
         max_bound_rtt_ns: None,
+        session_binding_verifier: None,
+        pq_policy: PqEnforcementPolicy::default(),
+        crypto_provider: None,
     })
     .await
     .expect("spawn LAN mDNS responder");
@@ -328,6 +334,9 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         policy_engine: None,
         ranging_sensor: None,
         max_bound_rtt_ns: None,
+        session_binding_verifier: None,
+        pq_policy: PqEnforcementPolicy::default(),
+        crypto_provider: None,
     })
     .await
     .expect("spawn LAN mDNS presenter");

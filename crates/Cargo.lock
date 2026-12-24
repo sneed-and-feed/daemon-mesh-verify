@@ -1228,6 +1228,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fips204"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "686fa7143ab7926c3e84a2bbe09714e91c21712da1ad03797faf7d5c6ce5e16f"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2590,6 +2601,8 @@ dependencies = [
  "iroh-mdns-address-lookup",
  "mesh-codec",
  "n0-future",
+ "noq",
+ "rustls",
  "serde",
  "serde_bytes",
  "sim-core",
@@ -4029,6 +4042,7 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak 0.1.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -4113,6 +4127,7 @@ dependencies = [
  "blake3",
  "ciborium",
  "ed25519-dalek 2.2.0",
+ "fips204",
  "proptest",
  "rand 0.8.8",
  "rand_chacha",

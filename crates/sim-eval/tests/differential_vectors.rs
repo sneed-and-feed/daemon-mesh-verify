@@ -36,7 +36,7 @@ use serde::Deserialize;
 use sim_core::{
     CapabilityBundle, CompactCborBundle, DOMAIN_EPOCH, DOMAIN_USER_PRESENCE, DaemonKeypair,
     DecisionKind, DelegationBody, DenyReason, EpochHeader, GuardianApprovalBody, GuardianClass,
-    GuardianEntry, IntentRequest, KeyRegistry, ListOracle, NodeState, OracleEntry,
+    GuardianEntry, Hash, IntentRequest, KeyRegistry, ListOracle, NodeState, OracleEntry,
     RecoveryVetoBody, RootManifestBody, ScopeEntry, Sig, SignedDelegation, SignedGuardianApproval,
     SignedRecoveryVeto, SignedRootManifest, SignedUserPresenceAttestation, SignedWitnessReceipt,
     Tier, UserPresenceBody, WitnessReceiptBody, apply_recovery_veto, blake3_cid,
@@ -122,7 +122,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
 
     let now = 1_000_000u64;
     let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"daemon-mesh/gate-5a/crypto-bridge-anchor");
-    let anchor_hash = epoch_cid.to_hash53();
+    let anchor_hash = Hash::from(epoch_cid);
     let intent_challenge_cid = blake3_cid(
         DOMAIN_USER_PRESENCE,
         b"daemon-mesh/gate-5a/intent-challenge",
@@ -137,7 +137,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         root_hash: anchor_hash,
         sig: Sig {
             signer: 1,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -157,8 +157,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
         active_root_epoch: 0,
-        active_manifest_hash: 0,
-        active_successor_commitment: 1,
+        active_manifest_hash: Hash::ZERO,
+        active_successor_commitment: Hash::ONE,
         root_equivocated: false,
         recovery_pending: false,
         recovery_start_epoch: 0,
@@ -238,13 +238,13 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
 
     let bundle_without_presence = CapabilityBundle {
         chain: vec![d1.clone(), d2.clone()],
-        witnesses: vec![w1, w2],
+        witnesses: vec![w1.clone(), w2],
         history_merkle_root: Some(epoch_cid),
         presence: None,
     };
 
     let valid_bundle = CapabilityBundle {
-        presence: Some(valid_presence),
+        presence: Some(valid_presence.clone()),
         ..bundle_without_presence.clone()
     };
 
@@ -312,8 +312,8 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
                 now: eval_now,
                 chain: sym_chain,
                 witnesses: sym_witnesses,
-                causal_anchor: bundle.history_merkle_root.map(|c| c.to_hash53()),
-                intent_challenge_hash: intent_challenge_cid.to_hash53(),
+                causal_anchor: bundle.history_merkle_root.map(Hash::from),
+                intent_challenge_hash: Hash::from(intent_challenge_cid),
                 presence: sym_presence,
                 policy_forbid_flag: false,
                 intent_root_epoch,
@@ -447,7 +447,7 @@ fn gate_5a_real_ed25519_blake3_crypto_binding_bridge() {
 
     // Case 7: Revoked BLAKE3 CID in local CRDT state
     let mut revoked_state = base_state.clone();
-    revoked_state.revoked_cids.push(d1.cid.to_hash53());
+    revoked_state.revoked_cids.push(Hash::from(d1.cid));
     assert_bridge_parity(
         "revoked-blake3-cid",
         &valid_bundle,

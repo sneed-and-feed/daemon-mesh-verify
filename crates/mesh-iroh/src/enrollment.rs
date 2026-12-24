@@ -17,9 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sim_core::{
-    Cid, CryptoError, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DaemonKeypair,
-    Did, GuardianClass, GuardianEntry, KeyRegistry, RootManifest, Sig, Timestamp, WireError,
-    blake3_cid, from_dag_cbor, root_manifest_payload_hash, to_dag_cbor, verify_ed25519,
+    AgileKeypair, Cid, CryptoError, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS,
+    DaemonKeypair, Did, GuardianClass, GuardianEntry, Hash, KeyRegistry, PublicKeyMaterial,
+    RootManifest, Sig, SigAlg, SignatureMaterial, Timestamp, WireError, blake3_cid, from_dag_cbor,
+    root_manifest_payload_hash, to_dag_cbor, verify_agile, verify_ed25519,
 };
 use thiserror::Error;
 
@@ -116,6 +117,59 @@ pub enum EnrollmentError {
     },
 }
 
+pub(crate) fn split_agile_signature(
+    sig: SignatureMaterial,
+) -> ([u8; 64], Option<SignatureMaterial>) {
+    match sig {
+        SignatureMaterial::Ed25519(s) => (s, None),
+        SignatureMaterial::MlDsa44(_) => ([0u8; 64], Some(sig)),
+        SignatureMaterial::HybridEd25519MlDsa44 { ed25519, .. } => (ed25519, Some(sig)),
+    }
+}
+
+pub(crate) fn split_agile_pubkey(pk: PublicKeyMaterial) -> ([u8; 32], Option<PublicKeyMaterial>) {
+    match pk {
+        PublicKeyMaterial::Ed25519(b) => (b, None),
+        PublicKeyMaterial::MlDsa44(_) => ([0u8; 32], Some(pk)),
+        PublicKeyMaterial::HybridEd25519MlDsa44 { ed25519, .. } => (ed25519, Some(pk)),
+    }
+}
+
+pub(crate) fn reconstruct_agile_pubkey(
+    did: Did,
+    classic_pubkey: [u8; 32],
+    pq_pubkey: Option<&PublicKeyMaterial>,
+) -> Result<PublicKeyMaterial, EnrollmentError> {
+    if let Some(pk) = pq_pubkey {
+        pk.validate()?;
+        match pk {
+            PublicKeyMaterial::Ed25519(b) if *b != classic_pubkey => {
+                return Err(EnrollmentError::InvalidPublicKey {
+                    did,
+                    reason: "pq_pubkey Ed25519 bytes do not match pubkey".to_owned(),
+                });
+            }
+            PublicKeyMaterial::HybridEd25519MlDsa44 { ed25519, .. }
+                if *ed25519 != classic_pubkey =>
+            {
+                return Err(EnrollmentError::InvalidPublicKey {
+                    did,
+                    reason: "hybrid Ed25519 prefix does not match pubkey".to_owned(),
+                });
+            }
+            _ => {}
+        }
+        return Ok(pk.clone());
+    }
+    let _ = VerifyingKey::from_bytes(&classic_pubkey).map_err(|e| {
+        EnrollmentError::InvalidPublicKey {
+            did,
+            reason: e.to_string(),
+        }
+    })?;
+    Ok(PublicKeyMaterial::Ed25519(classic_pubkey))
+}
+
 /// Unsigned canonical CBOR signing body for `EnrollmentRecord`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,10 +180,12 @@ struct EnrollmentBody {
     roles: BTreeSet<DeviceRole>,
     enrolled_at: Timestamp,
     root_did: Did,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_pubkey: Option<PublicKeyMaterial>,
 }
 
-/// Owner-root signed enrollment record binding a device's DID, Ed25519 public key,
-/// and deterministic set of `DeviceRole`s.
+/// Owner-root signed enrollment record binding a device's DID, public key (classic Ed25519
+/// or optional PQ/hybrid `pq_pubkey`), and deterministic set of `DeviceRole`s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollmentRecord {
@@ -141,6 +197,10 @@ pub struct EnrollmentRecord {
     pub root_did: Did,
     #[serde(with = "serde_bytes_64")]
     pub sig_by_root: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey: Option<PublicKeyMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig_by_root: Option<SignatureMaterial>,
 }
 
 impl EnrollmentRecord {
@@ -151,6 +211,7 @@ impl EnrollmentRecord {
             roles: self.roles.clone(),
             enrolled_at: self.enrolled_at,
             root_did: self.root_did,
+            pq_pubkey: self.pq_pubkey.clone(),
         }
     }
 
@@ -160,8 +221,21 @@ impl EnrollmentRecord {
         Ok((cid, body_cbor))
     }
 
-    /// Sign a new `EnrollmentRecord` under `root_keypair` using domain-separated DAG-CBOR
-    /// (`DOMAIN_ENROLLMENT`).
+    /// Reconstruct and validate the enrolled device's `PublicKeyMaterial`.
+    pub fn device_public_key(&self) -> Result<PublicKeyMaterial, EnrollmentError> {
+        reconstruct_agile_pubkey(self.did, self.pubkey, self.pq_pubkey.as_ref())
+    }
+
+    /// Return the root's `SignatureMaterial` covering this enrollment record.
+    #[must_use]
+    pub fn root_signature_material(&self) -> SignatureMaterial {
+        self.pq_sig_by_root
+            .clone()
+            .unwrap_or(SignatureMaterial::Ed25519(self.sig_by_root))
+    }
+
+    /// Sign a new classic Ed25519 `EnrollmentRecord` under `root_keypair` using domain-separated
+    /// DAG-CBOR (`DOMAIN_ENROLLMENT`).
     pub fn sign(
         root_keypair: &DaemonKeypair,
         did: Did,
@@ -184,6 +258,7 @@ impl EnrollmentRecord {
             roles: roles.clone(),
             enrolled_at,
             root_did,
+            pq_pubkey: None,
         };
         let (cid, body_cbor) = Self::signing_material(&body)?;
         let sig_by_root = root_keypair.sign_bytes(DOMAIN_ENROLLMENT, &cid, &body_cbor);
@@ -194,11 +269,51 @@ impl EnrollmentRecord {
             enrolled_at,
             root_did,
             sig_by_root,
+            pq_pubkey: None,
+            pq_sig_by_root: None,
+        })
+    }
+
+    /// Sign a crypto-agile `EnrollmentRecord` under `root_keypair` (supporting Ed25519,
+    /// ML-DSA-44, and Hybrid roots enrolling either classic Ed25519 or PQ/hybrid devices).
+    pub fn sign_agile(
+        root_keypair: &AgileKeypair,
+        did: Did,
+        device_pubkey: PublicKeyMaterial,
+        roles: BTreeSet<DeviceRole>,
+        enrolled_at: Timestamp,
+    ) -> Result<Self, EnrollmentError> {
+        if roles.is_empty() {
+            return Err(EnrollmentError::EmptyRoles { did });
+        }
+        device_pubkey.validate()?;
+        let (pubkey, pq_pubkey) = split_agile_pubkey(device_pubkey);
+        let root_did = root_keypair.did();
+        let body = EnrollmentBody {
+            did,
+            pubkey,
+            roles: roles.clone(),
+            enrolled_at,
+            root_did,
+            pq_pubkey: pq_pubkey.clone(),
+        };
+        let (cid, body_cbor) = Self::signing_material(&body)?;
+        let sig_mat = root_keypair.sign_bytes(DOMAIN_ENROLLMENT, &cid, &body_cbor)?;
+        let (sig_by_root, pq_sig_by_root) = split_agile_signature(sig_mat);
+        Ok(Self {
+            did,
+            pubkey,
+            roles,
+            enrolled_at,
+            root_did,
+            sig_by_root,
+            pq_pubkey,
+            pq_sig_by_root,
         })
     }
 
     /// Verify `pubkey` validity, non-empty roles, `root_did` match, and `sig_by_root`
-    /// under `root_verifying_key`.
+    /// under classic Ed25519 `root_verifying_key`.
     pub fn verify(
         &self,
         expected_root_did: Did,
@@ -232,6 +347,38 @@ impl EnrollmentRecord {
         )?;
         Ok(device_vk)
     }
+
+    /// Verify this enrollment record against a crypto-agile `root_pk`, returning the
+    /// validated `PublicKeyMaterial` for `self.did`.
+    pub fn verify_agile(
+        &self,
+        expected_root_did: Did,
+        root_pk: &PublicKeyMaterial,
+    ) -> Result<PublicKeyMaterial, EnrollmentError> {
+        if self.roles.is_empty() {
+            return Err(EnrollmentError::EmptyRoles { did: self.did });
+        }
+        if self.root_did != expected_root_did {
+            return Err(EnrollmentError::RootDidMismatch {
+                did: self.did,
+                expected: expected_root_did,
+                found: self.root_did,
+            });
+        }
+        let device_pk = self.device_public_key()?;
+        let body = self.canonical_body();
+        let (cid, body_cbor) = Self::signing_material(&body)?;
+        let sig_mat = self.root_signature_material();
+        verify_agile(
+            root_pk,
+            expected_root_did,
+            DOMAIN_ENROLLMENT,
+            &cid,
+            &body_cbor,
+            &sig_mat,
+        )?;
+        Ok(device_pk)
+    }
 }
 
 /// Unsigned canonical CBOR signing body for `GuardianEnrollment`.
@@ -244,9 +391,11 @@ struct GuardianEnrollmentBody {
     gclass: GuardianClass,
     enrolled_at: Timestamp,
     root_did: Did,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_pubkey: Option<PublicKeyMaterial>,
 }
 
-/// Owner-root signed recovery guardian enrollment binding a guardian DID, Ed25519 public key,
+/// Owner-root signed recovery guardian enrollment binding a guardian DID, public key,
 /// and `GuardianClass` (`Human` | `Device`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -259,6 +408,10 @@ pub struct GuardianEnrollment {
     pub root_did: Did,
     #[serde(with = "serde_bytes_64")]
     pub sig_by_root: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey: Option<PublicKeyMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig_by_root: Option<SignatureMaterial>,
 }
 
 impl GuardianEnrollment {
@@ -269,6 +422,7 @@ impl GuardianEnrollment {
             gclass: self.gclass,
             enrolled_at: self.enrolled_at,
             root_did: self.root_did,
+            pq_pubkey: self.pq_pubkey.clone(),
         }
     }
 
@@ -278,7 +432,20 @@ impl GuardianEnrollment {
         Ok((cid, body_cbor))
     }
 
-    /// Sign a new `GuardianEnrollment` under `root_keypair`.
+    /// Reconstruct and validate the guardian's `PublicKeyMaterial`.
+    pub fn guardian_public_key(&self) -> Result<PublicKeyMaterial, EnrollmentError> {
+        reconstruct_agile_pubkey(self.did, self.pubkey, self.pq_pubkey.as_ref())
+    }
+
+    /// Return the root's `SignatureMaterial` covering this guardian enrollment.
+    #[must_use]
+    pub fn root_signature_material(&self) -> SignatureMaterial {
+        self.pq_sig_by_root
+            .clone()
+            .unwrap_or(SignatureMaterial::Ed25519(self.sig_by_root))
+    }
+
+    /// Sign a new classic Ed25519 `GuardianEnrollment` under `root_keypair`.
     pub fn sign(
         root_keypair: &DaemonKeypair,
         did: Did,
@@ -298,6 +465,7 @@ impl GuardianEnrollment {
             gclass,
             enrolled_at,
             root_did,
+            pq_pubkey: None,
         };
         let (cid, body_cbor) = Self::signing_material(&body)?;
         let sig_by_root = root_keypair.sign_bytes(DOMAIN_GUARDIAN_ENROLLMENT, &cid, &body_cbor);
@@ -308,10 +476,46 @@ impl GuardianEnrollment {
             enrolled_at,
             root_did,
             sig_by_root,
+            pq_pubkey: None,
+            pq_sig_by_root: None,
         })
     }
 
-    /// Verify `pubkey`, `root_did`, and `sig_by_root` under `root_verifying_key`.
+    /// Sign a crypto-agile `GuardianEnrollment` under `root_keypair`.
+    pub fn sign_agile(
+        root_keypair: &AgileKeypair,
+        did: Did,
+        guardian_pubkey: PublicKeyMaterial,
+        gclass: GuardianClass,
+        enrolled_at: Timestamp,
+    ) -> Result<Self, EnrollmentError> {
+        guardian_pubkey.validate()?;
+        let (pubkey, pq_pubkey) = split_agile_pubkey(guardian_pubkey);
+        let root_did = root_keypair.did();
+        let body = GuardianEnrollmentBody {
+            did,
+            pubkey,
+            gclass,
+            enrolled_at,
+            root_did,
+            pq_pubkey: pq_pubkey.clone(),
+        };
+        let (cid, body_cbor) = Self::signing_material(&body)?;
+        let sig_mat = root_keypair.sign_bytes(DOMAIN_GUARDIAN_ENROLLMENT, &cid, &body_cbor)?;
+        let (sig_by_root, pq_sig_by_root) = split_agile_signature(sig_mat);
+        Ok(Self {
+            did,
+            pubkey,
+            gclass,
+            enrolled_at,
+            root_did,
+            sig_by_root,
+            pq_pubkey,
+            pq_sig_by_root,
+        })
+    }
+
+    /// Verify `pubkey`, `root_did`, and `sig_by_root` under classic Ed25519 `root_verifying_key`.
     pub fn verify(
         &self,
         expected_root_did: Did,
@@ -343,6 +547,34 @@ impl GuardianEnrollment {
         Ok(guardian_vk)
     }
 
+    /// Verify this guardian enrollment against a crypto-agile `root_pk`.
+    pub fn verify_agile(
+        &self,
+        expected_root_did: Did,
+        root_pk: &PublicKeyMaterial,
+    ) -> Result<PublicKeyMaterial, EnrollmentError> {
+        if self.root_did != expected_root_did {
+            return Err(EnrollmentError::RootDidMismatch {
+                did: self.did,
+                expected: expected_root_did,
+                found: self.root_did,
+            });
+        }
+        let guardian_pk = self.guardian_public_key()?;
+        let body = self.canonical_body();
+        let (cid, body_cbor) = Self::signing_material(&body)?;
+        let sig_mat = self.root_signature_material();
+        verify_agile(
+            root_pk,
+            expected_root_did,
+            DOMAIN_GUARDIAN_ENROLLMENT,
+            &cid,
+            &body_cbor,
+            &sig_mat,
+        )?;
+        Ok(guardian_pk)
+    }
+
     /// Project into `sim_core::GuardianEntry`.
     #[must_use]
     pub const fn to_entry(&self) -> GuardianEntry {
@@ -371,13 +603,15 @@ struct RootTrustManifestBody {
     guardian_threshold: u64,
     recovery_delay_epochs: u64,
     veto_cooldown_epochs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_pubkey: Option<PublicKeyMaterial>,
 }
 
 /// Unverified wire/storage owner-root trust manifest exchanged during onboarding and rotation.
 ///
 /// Call [`RootTrustManifest::verify`] to validate mandatory non-zero `successor_commitment`,
 /// `mesh_gossip_key`, every `EnrollmentRecord`, every `GuardianEnrollment`, and the manifest's
-/// Ed25519 `sig_by_root` to obtain a [`VerifiedTrustManifest`].
+/// `sig_by_root` / `pq_sig_by_root` to obtain a [`VerifiedTrustManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootTrustManifest {
@@ -388,7 +622,7 @@ pub struct RootTrustManifest {
     pub root_did_bytes: Vec<u8>,
     pub prev_manifest_cid: Option<Cid>,
     /// Mandatory non-zero BLAKE3 commitment to the next pre-committed successor public key
-    /// (`sim_core::compute_successor_commitment`).
+    /// (`sim_core::compute_successor_commitment` or `sim_core::compute_successor_commitment_agile`).
     pub successor_commitment: Cid,
     #[serde(with = "serde_bytes_32")]
     pub mesh_gossip_key: [u8; 32],
@@ -401,6 +635,10 @@ pub struct RootTrustManifest {
     pub veto_cooldown_epochs: u64,
     #[serde(with = "serde_bytes_64")]
     pub sig_by_root: [u8; 64],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey: Option<PublicKeyMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig_by_root: Option<SignatureMaterial>,
 }
 
 impl RootTrustManifest {
@@ -418,7 +656,21 @@ impl RootTrustManifest {
             guardian_threshold: self.guardian_threshold,
             recovery_delay_epochs: self.recovery_delay_epochs,
             veto_cooldown_epochs: self.veto_cooldown_epochs,
+            pq_pubkey: self.pq_pubkey.clone(),
         }
+    }
+
+    /// Reconstruct and validate the manifest's owner-root `PublicKeyMaterial`.
+    pub fn root_public_key(&self) -> Result<PublicKeyMaterial, EnrollmentError> {
+        reconstruct_agile_pubkey(self.root_did, self.root_pubkey, self.pq_pubkey.as_ref())
+    }
+
+    /// Return the owner-root `SignatureMaterial` covering this manifest body.
+    #[must_use]
+    pub fn root_signature_material(&self) -> SignatureMaterial {
+        self.pq_sig_by_root
+            .clone()
+            .unwrap_or(SignatureMaterial::Ed25519(self.sig_by_root))
     }
 
     /// Compute the deterministic BLAKE3 CID and canonical DAG-CBOR bytes of this manifest body.
@@ -433,16 +685,27 @@ impl RootTrustManifest {
         Ok(self.manifest_cid_and_body()?.0)
     }
 
-    /// Sign (or re-sign) this manifest body with `root_keypair`.
+    /// Sign (or re-sign) this manifest body with classic Ed25519 `root_keypair`.
     pub fn sign(&mut self, root_keypair: &DaemonKeypair) -> Result<Cid, EnrollmentError> {
         let (cid, body_cbor) = self.manifest_cid_and_body()?;
         self.sig_by_root = root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor);
+        self.pq_sig_by_root = None;
         Ok(cid)
     }
 
-    /// Create a genesis (`root_epoch == 0`) `RootTrustManifest` anchored at `root_keypair`
-    /// with mandatory pre-committed `successor_commitment`, default `72`-epoch recovery delay,
-    /// and default `24`-epoch veto cooldown.
+    /// Sign (or re-sign) this manifest body with crypto-agile `root_keypair`.
+    pub fn sign_agile(&mut self, root_keypair: &AgileKeypair) -> Result<Cid, EnrollmentError> {
+        let (cid, body_cbor) = self.manifest_cid_and_body()?;
+        let sig_mat = root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor)?;
+        let (sig_by_root, pq_sig_by_root) = split_agile_signature(sig_mat);
+        self.sig_by_root = sig_by_root;
+        self.pq_sig_by_root = pq_sig_by_root;
+        Ok(cid)
+    }
+
+    /// Create a genesis (`root_epoch == 0`) `RootTrustManifest` anchored at classic Ed25519
+    /// `root_keypair` with mandatory pre-committed `successor_commitment`, default `72`-epoch
+    /// recovery delay, and default `24`-epoch veto cooldown.
     #[must_use]
     pub fn new(
         root_keypair: &DaemonKeypair,
@@ -464,12 +727,44 @@ impl RootTrustManifest {
             recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
             veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
             sig_by_root: [0u8; 64],
+            pq_pubkey: None,
+            pq_sig_by_root: None,
         };
         if let Ok((cid, body_cbor)) = manifest.manifest_cid_and_body() {
             manifest.sig_by_root =
                 root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor);
         }
         manifest
+    }
+
+    /// Create a genesis (`root_epoch == 0`) `RootTrustManifest` anchored at a crypto-agile
+    /// `root_keypair` (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    pub fn new_agile(
+        root_keypair: &AgileKeypair,
+        root_did_bytes: Vec<u8>,
+        mesh_gossip_key: [u8; 32],
+        successor_commitment: Cid,
+    ) -> Result<Self, EnrollmentError> {
+        let (root_pubkey, pq_pubkey) = split_agile_pubkey(root_keypair.public_key());
+        let mut manifest = Self {
+            root_epoch: 0,
+            root_did: root_keypair.did(),
+            root_pubkey,
+            root_did_bytes,
+            prev_manifest_cid: None,
+            successor_commitment,
+            mesh_gossip_key,
+            enrollments: Vec::new(),
+            guardians: Vec::new(),
+            guardian_threshold: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            sig_by_root: [0u8; 64],
+            pq_pubkey,
+            pq_sig_by_root: None,
+        };
+        let _ = manifest.sign_agile(root_keypair)?;
+        Ok(manifest)
     }
 
     /// Create a rotated (`root_epoch > 0`) `RootTrustManifest` chained from `prev_manifest_cid`
@@ -497,12 +792,46 @@ impl RootTrustManifest {
             recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
             veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
             sig_by_root: [0u8; 64],
+            pq_pubkey: None,
+            pq_sig_by_root: None,
         };
         if let Ok((cid, body_cbor)) = manifest.manifest_cid_and_body() {
             manifest.sig_by_root =
                 root_keypair.sign_bytes(DOMAIN_ROOT_TRUST_MANIFEST, &cid, &body_cbor);
         }
         manifest
+    }
+
+    /// Create a rotated (`root_epoch > 0`) `RootTrustManifest` anchored at a crypto-agile
+    /// `root_keypair` (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    pub fn new_for_epoch_agile(
+        root_keypair: &AgileKeypair,
+        root_epoch: u64,
+        prev_manifest_cid: Cid,
+        root_did_bytes: Vec<u8>,
+        mesh_gossip_key: [u8; 32],
+        successor_commitment: Cid,
+    ) -> Result<Self, EnrollmentError> {
+        let (root_pubkey, pq_pubkey) = split_agile_pubkey(root_keypair.public_key());
+        let mut manifest = Self {
+            root_epoch,
+            root_did: root_keypair.did(),
+            root_pubkey,
+            root_did_bytes,
+            prev_manifest_cid: Some(prev_manifest_cid),
+            successor_commitment,
+            mesh_gossip_key,
+            enrollments: Vec::new(),
+            guardians: Vec::new(),
+            guardian_threshold: 0,
+            recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+            veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            sig_by_root: [0u8; 64],
+            pq_pubkey,
+            pq_sig_by_root: None,
+        };
+        let _ = manifest.sign_agile(root_keypair)?;
+        Ok(manifest)
     }
 
     /// Deterministically derive a non-zero 32-byte symmetric `mesh_gossip_key` using
@@ -537,8 +866,8 @@ impl RootTrustManifest {
         blake3::derive_key(DOMAIN_MESH_GOSSIP_KEY, &material)
     }
 
-    /// Sign and append a new `EnrollmentRecord` for `(did, pubkey, roles)` under `root_keypair`,
-    /// and re-sign the manifest body.
+    /// Sign and append a new classic Ed25519 `EnrollmentRecord` for `(did, pubkey, roles)`
+    /// under `root_keypair`, and re-sign the manifest body.
     pub fn enroll(
         &mut self,
         root_keypair: &DaemonKeypair,
@@ -554,8 +883,26 @@ impl RootTrustManifest {
         Ok(())
     }
 
-    /// Sign and append a new `GuardianEnrollment` (`Human` | `Device`) under `root_keypair`,
-    /// and re-sign the manifest body.
+    /// Sign and append a crypto-agile `EnrollmentRecord` for `(did, pubkey, roles)` under
+    /// `root_keypair`, and re-sign the manifest body.
+    pub fn enroll_agile(
+        &mut self,
+        root_keypair: &AgileKeypair,
+        did: Did,
+        device_pubkey: PublicKeyMaterial,
+        roles: impl IntoIterator<Item = DeviceRole>,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        let role_set: BTreeSet<DeviceRole> = roles.into_iter().collect();
+        let record =
+            EnrollmentRecord::sign_agile(root_keypair, did, device_pubkey, role_set, enrolled_at)?;
+        self.enrollments.push(record);
+        self.sign_agile(root_keypair)?;
+        Ok(())
+    }
+
+    /// Sign and append a new classic Ed25519 `GuardianEnrollment` (`Human` | `Device`)
+    /// under `root_keypair`, and re-sign the manifest body.
     pub fn enroll_guardian(
         &mut self,
         root_keypair: &DaemonKeypair,
@@ -570,8 +917,30 @@ impl RootTrustManifest {
         Ok(())
     }
 
+    /// Sign and append a crypto-agile `GuardianEnrollment` (`Human` | `Device`) under
+    /// `root_keypair`, and re-sign the manifest body.
+    pub fn enroll_guardian_agile(
+        &mut self,
+        root_keypair: &AgileKeypair,
+        did: Did,
+        guardian_pubkey: PublicKeyMaterial,
+        gclass: GuardianClass,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        let record = GuardianEnrollment::sign_agile(
+            root_keypair,
+            did,
+            guardian_pubkey,
+            gclass,
+            enrolled_at,
+        )?;
+        self.guardians.push(record);
+        self.sign_agile(root_keypair)?;
+        Ok(())
+    }
+
     /// Configure guardian threshold and checkpoint-epoch recovery timing parameters,
-    /// then re-sign the manifest body under `root_keypair`.
+    /// then re-sign the manifest body under classic Ed25519 `root_keypair`.
     pub fn set_recovery_policy(
         &mut self,
         root_keypair: &DaemonKeypair,
@@ -586,9 +955,24 @@ impl RootTrustManifest {
         Ok(())
     }
 
+    /// Configure guardian threshold and checkpoint-epoch recovery timing parameters,
+    /// then re-sign the manifest body under crypto-agile `root_keypair`.
+    pub fn set_recovery_policy_agile(
+        &mut self,
+        root_keypair: &AgileKeypair,
+        guardian_threshold: u64,
+        recovery_delay_epochs: u64,
+        veto_cooldown_epochs: u64,
+    ) -> Result<(), EnrollmentError> {
+        self.guardian_threshold = guardian_threshold;
+        self.recovery_delay_epochs = recovery_delay_epochs;
+        self.veto_cooldown_epochs = veto_cooldown_epochs;
+        self.sign_agile(root_keypair)?;
+        Ok(())
+    }
+
     /// Explicitly carry forward selected devices from `previous` into `self` by re-signing
-    /// each kept device's `EnrollmentRecord` under `new_root_keypair`. Any device omitted from
-    /// `keep_dids` is NOT carried forward and will be immediately dropped upon activation.
+    /// each kept device's `EnrollmentRecord` under classic Ed25519 `new_root_keypair`.
     pub fn carry_forward_devices(
         &mut self,
         new_root_keypair: &DaemonKeypair,
@@ -612,8 +996,34 @@ impl RootTrustManifest {
         Ok(())
     }
 
+    /// Explicitly carry forward selected devices (preserving each device's Ed25519 or PQ/hybrid
+    /// `PublicKeyMaterial`) by re-signing under crypto-agile `new_root_keypair`.
+    pub fn carry_forward_devices_agile(
+        &mut self,
+        new_root_keypair: &AgileKeypair,
+        previous: &VerifiedTrustManifest,
+        keep_dids: &BTreeSet<Did>,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        for rec in previous.enrollments() {
+            if keep_dids.contains(&rec.did) {
+                let device_pk = rec.device_public_key()?;
+                let re_signed = EnrollmentRecord::sign_agile(
+                    new_root_keypair,
+                    rec.did,
+                    device_pk,
+                    rec.roles.clone(),
+                    enrolled_at,
+                )?;
+                self.enrollments.push(re_signed);
+            }
+        }
+        self.sign_agile(new_root_keypair)?;
+        Ok(())
+    }
+
     /// Carry forward enrolled guardians from `previous` by re-signing each `GuardianEnrollment`
-    /// under `new_root_keypair`.
+    /// under classic Ed25519 `new_root_keypair`.
     pub fn carry_forward_guardians(
         &mut self,
         new_root_keypair: &DaemonKeypair,
@@ -632,6 +1042,32 @@ impl RootTrustManifest {
         Ok(())
     }
 
+    /// Carry forward enrolled guardians from `previous` by re-signing each `GuardianEnrollment`
+    /// under crypto-agile `new_root_keypair`.
+    pub fn carry_forward_guardians_agile(
+        &mut self,
+        new_root_keypair: &AgileKeypair,
+        previous: &VerifiedTrustManifest,
+        enrolled_at: Timestamp,
+    ) -> Result<(), EnrollmentError> {
+        for g in previous.guardians() {
+            let g_pk = g.guardian_public_key()?;
+            let re_signed = GuardianEnrollment::sign_agile(
+                new_root_keypair,
+                g.did,
+                g_pk,
+                g.gclass,
+                enrolled_at,
+            )?;
+            self.guardians.push(re_signed);
+        }
+        self.guardian_threshold = previous.guardian_threshold();
+        self.recovery_delay_epochs = previous.recovery_delay_epochs();
+        self.veto_cooldown_epochs = previous.veto_cooldown_epochs();
+        self.sign_agile(new_root_keypair)?;
+        Ok(())
+    }
+
     /// Encode this manifest to canonical DAG-CBOR.
     pub fn encode_dag_cbor(&self) -> Result<Vec<u8>, WireError> {
         to_dag_cbor(self)
@@ -642,9 +1078,10 @@ impl RootTrustManifest {
         from_dag_cbor(bytes)
     }
 
-    /// Cryptographically verify the mandatory non-zero `successor_commitment`, root key,
-    /// epoch chaining, symmetric gossip key, every `EnrollmentRecord`, every `GuardianEnrollment`,
-    /// guardian threshold bounds, and the manifest's `sig_by_root`.
+    /// Cryptographically verify the mandatory non-zero `successor_commitment`, root key
+    /// (classic Ed25519 or PQ/hybrid), epoch chaining, symmetric gossip key, every
+    /// `EnrollmentRecord`, every `GuardianEnrollment`, guardian threshold bounds, and
+    /// the manifest's `sig_by_root` / `pq_sig_by_root`.
     pub fn verify(&self) -> Result<VerifiedTrustManifest, EnrollmentError> {
         if self.root_did_bytes.is_empty() {
             return Err(EnrollmentError::EmptyRootTopicTag);
@@ -672,15 +1109,23 @@ impl RootTrustManifest {
             });
         }
 
-        let root_vk = VerifyingKey::from_bytes(&self.root_pubkey).map_err(|e| {
-            EnrollmentError::InvalidPublicKey {
-                did: self.root_did,
-                reason: e.to_string(),
-            }
-        })?;
+        let root_pk = self.root_public_key()?;
+        let root_vk = root_pk
+            .ed25519_bytes()
+            .map(|b| {
+                VerifyingKey::from_bytes(b).map_err(|e| EnrollmentError::InvalidPublicKey {
+                    did: self.root_did,
+                    reason: e.to_string(),
+                })
+            })
+            .transpose()?;
 
         let mut keys: BTreeMap<Did, VerifyingKey> = BTreeMap::new();
-        keys.insert(self.root_did, root_vk);
+        let mut agile_keys: BTreeMap<Did, PublicKeyMaterial> = BTreeMap::new();
+        if let Some(vk) = root_vk {
+            keys.insert(self.root_did, vk);
+        }
+        agile_keys.insert(self.root_did, root_pk.clone());
 
         let mut roles_by_did: BTreeMap<Did, BTreeSet<DeviceRole>> = BTreeMap::new();
         let mut witnesses: BTreeSet<Did> = BTreeSet::new();
@@ -691,13 +1136,18 @@ impl RootTrustManifest {
             if !seen_dids.insert(record.did) {
                 return Err(EnrollmentError::DuplicateEnrollment { did: record.did });
             }
-            if record.did == self.root_did && record.pubkey != self.root_pubkey {
+            let device_pk = record.verify_agile(self.root_did, &root_pk)?;
+            if record.did == self.root_did && device_pk != root_pk {
                 return Err(EnrollmentError::RootKeyConflict {
                     root_did: self.root_did,
                 });
             }
-            let device_vk = record.verify(self.root_did, &root_vk)?;
-            keys.insert(record.did, device_vk);
+            if let Some(ed_bytes) = device_pk.ed25519_bytes()
+                && let Ok(vk) = VerifyingKey::from_bytes(ed_bytes)
+            {
+                keys.insert(record.did, vk);
+            }
+            agile_keys.insert(record.did, device_pk);
             if record.roles.contains(&DeviceRole::ProximityWitness) {
                 witnesses.insert(record.did);
             }
@@ -711,29 +1161,36 @@ impl RootTrustManifest {
         }
 
         let mut guardian_keys: BTreeMap<Did, VerifyingKey> = BTreeMap::new();
+        let mut guardian_agile_keys: BTreeMap<Did, PublicKeyMaterial> = BTreeMap::new();
         let mut guardian_classes: BTreeMap<Did, GuardianClass> = BTreeMap::new();
         for guardian in &self.guardians {
-            if guardian_keys.contains_key(&guardian.did) {
+            if guardian_agile_keys.contains_key(&guardian.did) {
                 return Err(EnrollmentError::DuplicateGuardian { did: guardian.did });
             }
-            let guardian_vk = guardian.verify(self.root_did, &root_vk)?;
-            if let Some(existing_vk) = keys.get(&guardian.did)
-                && existing_vk.as_bytes() != guardian_vk.as_bytes()
+            let guardian_pk = guardian.verify_agile(self.root_did, &root_pk)?;
+            if let Some(existing_pk) = agile_keys.get(&guardian.did)
+                && existing_pk != &guardian_pk
             {
                 return Err(EnrollmentError::GuardianKeyConflict { did: guardian.did });
             }
-            guardian_keys.insert(guardian.did, guardian_vk);
+            if let Some(ed_bytes) = guardian_pk.ed25519_bytes()
+                && let Ok(vk) = VerifyingKey::from_bytes(ed_bytes)
+            {
+                guardian_keys.insert(guardian.did, vk);
+            }
+            guardian_agile_keys.insert(guardian.did, guardian_pk);
             guardian_classes.insert(guardian.did, guardian.gclass);
         }
 
         let (manifest_cid, body_cbor) = self.manifest_cid_and_body()?;
-        verify_ed25519(
-            &root_vk,
+        let root_sig = self.root_signature_material();
+        verify_agile(
+            &root_pk,
             self.root_did,
             DOMAIN_ROOT_TRUST_MANIFEST,
             &manifest_cid,
             &body_cbor,
-            &self.sig_by_root,
+            &root_sig,
         )?;
 
         Ok(VerifiedTrustManifest {
@@ -742,22 +1199,26 @@ impl RootTrustManifest {
             root_did: self.root_did,
             root_pubkey: self.root_pubkey,
             root_verifying_key: root_vk,
+            root_public_key: root_pk,
             root_did_bytes: self.root_did_bytes.clone(),
             prev_manifest_cid: self.prev_manifest_cid,
             successor_commitment: self.successor_commitment,
             mesh_gossip_key: self.mesh_gossip_key,
             keys,
+            agile_keys,
             roles_by_did,
             trusted_witnesses: witnesses.into_iter().collect(),
             trusted_authenticators: authenticators.into_iter().collect(),
             enrollments: self.enrollments.clone(),
             guardians: self.guardians.clone(),
             guardian_keys,
+            guardian_agile_keys,
             guardian_classes,
             guardian_threshold: self.guardian_threshold,
             recovery_delay_epochs: self.recovery_delay_epochs,
             veto_cooldown_epochs: self.veto_cooldown_epochs,
             sig_by_root: self.sig_by_root,
+            pq_sig_by_root: self.pq_sig_by_root.clone(),
             raw_manifest: self.clone(),
         })
     }
@@ -773,23 +1234,27 @@ pub struct VerifiedTrustManifest {
     root_epoch: u64,
     root_did: Did,
     root_pubkey: [u8; 32],
-    root_verifying_key: VerifyingKey,
+    root_verifying_key: Option<VerifyingKey>,
+    root_public_key: PublicKeyMaterial,
     root_did_bytes: Vec<u8>,
     prev_manifest_cid: Option<Cid>,
     successor_commitment: Cid,
     mesh_gossip_key: [u8; 32],
     keys: BTreeMap<Did, VerifyingKey>,
+    agile_keys: BTreeMap<Did, PublicKeyMaterial>,
     roles_by_did: BTreeMap<Did, BTreeSet<DeviceRole>>,
     trusted_witnesses: Vec<Did>,
     trusted_authenticators: Vec<Did>,
     enrollments: Vec<EnrollmentRecord>,
     guardians: Vec<GuardianEnrollment>,
     guardian_keys: BTreeMap<Did, VerifyingKey>,
+    guardian_agile_keys: BTreeMap<Did, PublicKeyMaterial>,
     guardian_classes: BTreeMap<Did, GuardianClass>,
     guardian_threshold: u64,
     recovery_delay_epochs: u64,
     veto_cooldown_epochs: u64,
     sig_by_root: [u8; 64],
+    pq_sig_by_root: Option<SignatureMaterial>,
     raw_manifest: RootTrustManifest,
 }
 
@@ -814,9 +1279,22 @@ impl VerifiedTrustManifest {
         self.root_pubkey
     }
 
+    /// Return the owner-root's classic Ed25519 `VerifyingKey` if the root uses Ed25519 or Hybrid.
     #[must_use]
-    pub const fn root_verifying_key(&self) -> VerifyingKey {
+    pub const fn root_verifying_key(&self) -> Option<VerifyingKey> {
         self.root_verifying_key
+    }
+
+    /// Return the owner-root's crypto-agile `PublicKeyMaterial`.
+    #[must_use]
+    pub const fn root_public_key(&self) -> &PublicKeyMaterial {
+        &self.root_public_key
+    }
+
+    /// Return the owner-root's signature algorithm (`Ed25519`, `MlDsa44`, or `HybridEd25519MlDsa44`).
+    #[must_use]
+    pub const fn root_sig_alg(&self) -> SigAlg {
+        self.root_public_key.alg()
     }
 
     #[must_use]
@@ -840,20 +1318,32 @@ impl VerifiedTrustManifest {
     }
 
     /// Materialize a fresh `sim_core::KeyRegistry` populated strictly from verified enrollments
-    /// and the manifest's `root_did` key.
+    /// and the manifest's `root_did` key using `KeyRegistry::insert_agile`.
     #[must_use]
     pub fn build_key_registry(&self) -> KeyRegistry {
         let mut reg = KeyRegistry::new();
-        for (&did, &vk) in &self.keys {
-            reg.register(did, vk);
+        for (&did, pk) in &self.agile_keys {
+            reg.insert_agile(did, pk.clone());
         }
         reg
+    }
+
+    /// Lookup an enrolled device's verified classic Ed25519 `VerifyingKey`, if present.
+    #[must_use]
+    pub fn classic_key(&self, did: Did) -> Option<&VerifyingKey> {
+        self.keys.get(&did)
+    }
+
+    /// Lookup an enrolled device's verified crypto-agile `PublicKeyMaterial`.
+    #[must_use]
+    pub fn agile_key(&self, did: Did) -> Option<&PublicKeyMaterial> {
+        self.agile_keys.get(&did)
     }
 
     /// Return the set of enrolled device DIDs (plus `root_did`) present in this manifest.
     #[must_use]
     pub fn enrolled_dids(&self) -> BTreeSet<Did> {
-        self.keys.keys().copied().collect()
+        self.agile_keys.keys().copied().collect()
     }
 
     /// Deterministically sorted list of enrolled `DeviceRole::ProximityWitness` DIDs.
@@ -903,10 +1393,16 @@ impl VerifiedTrustManifest {
             .collect()
     }
 
-    /// Lookup an enrolled guardian's verified Ed25519 verifying key.
+    /// Lookup an enrolled guardian's verified classic Ed25519 verifying key.
     #[must_use]
     pub fn guardian_key(&self, did: Did) -> Option<&VerifyingKey> {
         self.guardian_keys.get(&did)
+    }
+
+    /// Lookup an enrolled guardian's verified crypto-agile `PublicKeyMaterial`.
+    #[must_use]
+    pub fn guardian_public_key(&self, did: Did) -> Option<&PublicKeyMaterial> {
+        self.guardian_agile_keys.get(&did)
     }
 
     /// Lookup an enrolled guardian's `GuardianClass` (`Human` | `Device`).
@@ -936,15 +1432,20 @@ impl VerifiedTrustManifest {
         &self.raw_manifest
     }
 
-    /// Project this verified trust manifest into `sim_core::RootManifest` for `NodeState`.
+    /// Project this verified trust manifest into `sim_core::RootManifest` for `NodeState`
+    /// using lossless full 256-bit `Hash`.
     #[must_use]
     pub fn to_symbolic_root_manifest(&self) -> RootManifest {
+        let root_sig = self
+            .pq_sig_by_root
+            .clone()
+            .unwrap_or(SignatureMaterial::Ed25519(self.sig_by_root));
         let mut sym = RootManifest {
             epoch: self.root_epoch,
             root_did: self.root_did,
-            manifest_hash: self.manifest_cid.to_hash53(),
-            prev_manifest_hash: self.prev_manifest_cid.map(|c| c.to_hash53()),
-            successor_commitment: self.successor_commitment.to_hash53().max(1),
+            manifest_hash: Hash::from(self.manifest_cid),
+            prev_manifest_hash: self.prev_manifest_cid.map(Hash::from),
+            successor_commitment: Hash::from(self.successor_commitment),
             guardians: self.guardian_entries(),
             guardian_threshold: self.guardian_threshold,
             carried_devices: self.enrollments.iter().map(|e| e.did).collect(),
@@ -952,17 +1453,8 @@ impl VerifiedTrustManifest {
             veto_cooldown_epochs: self.veto_cooldown_epochs,
             sig: Sig {
                 signer: self.root_did,
-                payload_hash: 0,
-                tag: u64::from_le_bytes([
-                    self.sig_by_root[0],
-                    self.sig_by_root[1],
-                    self.sig_by_root[2],
-                    self.sig_by_root[3],
-                    self.sig_by_root[4],
-                    self.sig_by_root[5],
-                    self.sig_by_root[6],
-                    self.sig_by_root[7],
-                ]),
+                payload_hash: Hash::ZERO,
+                tag: root_sig.tag_u64(),
             },
         };
         sym.sig.payload_hash = root_manifest_payload_hash(&sym);

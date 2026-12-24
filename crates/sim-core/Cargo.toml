@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+pq-mldsa = ["dep:fips204"]
+
 [dependencies]
 blake3.workspace = true
 ciborium.workspace = true
 ed25519-dalek.workspace = true
+fips204 = { workspace = true, optional = true }
 rand.workspace = true
 rand_chacha.workspace = true
 serde.workspace = true

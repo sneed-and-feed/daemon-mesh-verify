@@ -7,8 +7,10 @@
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use mesh_codec::wire_cell::{
-    CELL_COLD_BYTES, CELL_WARM_BYTES, FRAME_HEADER_BYTES, InvokeMetaWire, TAG_COLD_BUNDLE,
-    TAG_WARM_BUNDLE, TierTag, encode_padded_tagged_frame, split_padded_tagged_frame,
+    CELL_COLD_BYTES, CELL_PQ_WARM_BYTES, CELL_WARM_BYTES, FRAME_HEADER_BYTES, InvokeMetaWire,
+    TAG_COLD_BUNDLE, TAG_WARM_BUNDLE, TierTag, WireProfile, encode_padded_tagged_frame,
+    encode_padded_tagged_frame_with_profile, split_padded_tagged_frame,
+    split_padded_tagged_frame_with_profile,
 };
 use sim_core::JsonRpcIntentFrame;
 use sim_eval::{
@@ -234,6 +236,47 @@ fn bench_wire_budget(c: &mut Criterion) {
                     .expect("padded warm cell encode must succeed");
                 let (tag, decoded_payload) = split_padded_tagged_frame(black_box(&cell))
                     .expect("padded warm cell decode must succeed");
+                black_box((tag, decoded_payload.len()))
+            });
+        },
+    );
+
+    // Opt-in PostQuantum 8192 B fixed warm cell benchmark (representative ~5.5 KiB PQ warm payload).
+    let mut pq_warm_payload = warm_high.clone();
+    pq_warm_payload.resize(5_600, 0xA5);
+    let pq_warm_cell = encode_padded_tagged_frame_with_profile(
+        WireProfile::PostQuantum,
+        TAG_WARM_BUNDLE,
+        &pq_warm_payload,
+    )
+    .expect("encode padded PQ warm cell");
+    assert_eq!(
+        pq_warm_cell.len(),
+        CELL_PQ_WARM_BYTES,
+        "opt-in PQ warm padded cell must equal CELL_PQ_WARM_BYTES (8192)"
+    );
+    let (dec_pq_tag, dec_pq_payload) =
+        split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &pq_warm_cell)
+            .expect("split PQ warm cell");
+    assert_eq!(dec_pq_tag, TAG_WARM_BUNDLE);
+    assert_eq!(dec_pq_payload, pq_warm_payload.as_slice());
+
+    group.bench_with_input(
+        BenchmarkId::new(format!("padded_pq_warm_cell_{CELL_PQ_WARM_BYTES}B"), 2usize),
+        &pq_warm_payload,
+        |b, payload| {
+            b.iter(|| {
+                let cell = encode_padded_tagged_frame_with_profile(
+                    WireProfile::PostQuantum,
+                    TAG_WARM_BUNDLE,
+                    black_box(payload),
+                )
+                .expect("padded PQ warm cell encode must succeed");
+                let (tag, decoded_payload) = split_padded_tagged_frame_with_profile(
+                    WireProfile::PostQuantum,
+                    black_box(&cell),
+                )
+                .expect("padded PQ warm cell decode must succeed");
                 black_box((tag, decoded_payload.len()))
             });
         },

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use sim_core::{
-    DecisionKind, Delegation, DenyReason, EpochHeader, GoldenVector, GoldenVectorSuite,
+    DecisionKind, Delegation, DenyReason, EpochHeader, GoldenVector, GoldenVectorSuite, Hash,
     IntentRequest, ListOracle, NodeState, OracleEntry, PolicyReceipt, ScopeEntry, Sig, Tier,
     UserPresenceAttestation, VerifyOracle, WitnessReceipt, admit, delegation_payload_hash,
     epoch_payload_hash, evaluate_intent, presence_payload_hash, witness_payload_hash,
@@ -23,7 +23,7 @@ pub enum DifferentialError {
     },
     #[error("JSON parse error for golden vectors: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid golden vector schema version: expected `3.0.0`, found `{0}`")]
+    #[error("invalid golden vector schema version: expected `4.0.0`, found `{0}`")]
     SchemaVersion(String),
     #[error("vectorCount mismatch: header says {declared}, array has {actual}")]
     CountMismatch { declared: usize, actual: usize },
@@ -198,7 +198,7 @@ pub fn verify_vector_suite(
 #[must_use]
 pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     let now = 5_000;
-    let anchor_hash = 9_001;
+    let anchor_hash = Hash::from_u64(9_001);
 
     let mut base_epoch = EpochHeader {
         author: 1,
@@ -209,7 +209,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         root_hash: anchor_hash,
         sig: Sig {
             signer: 1,
-            payload_hash: 0,
+            payload_hash: Hash::ZERO,
             tag: 1,
         },
     };
@@ -223,7 +223,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
                     exp: u64,
                     parent_cid: Option<u64>| {
         let mut d = Delegation {
-            cid,
+            cid: Hash::from_u64(cid),
             issuer,
             audience,
             scope: vec![ScopeEntry {
@@ -232,10 +232,10 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
             }],
             not_before: nb,
             expiry: exp,
-            parent_cid,
+            parent_cid: parent_cid.map(Hash::from_u64),
             sig: Sig {
                 signer: issuer,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -252,7 +252,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
             timestamp: ts,
             sig: Sig {
                 signer: witness,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -262,7 +262,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
 
     let make_presence = |authenticator: u64,
                          subject: u64,
-                         challenge_hash: u64,
+                         challenge_hash: Hash,
                          attested_at: u64,
                          user_verified: bool| {
         let mut att = UserPresenceAttestation {
@@ -273,7 +273,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
             user_verified,
             sig: Sig {
                 signer: authenticator,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -295,8 +295,8 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         max_witness_age_sec: 30,
         max_presence_age_sec: 60,
         active_root_epoch: 0,
-        active_manifest_hash: 0,
-        active_successor_commitment: 1,
+        active_manifest_hash: Hash::ZERO,
+        active_successor_commitment: Hash::ONE,
         root_equivocated: false,
         recovery_pending: false,
         recovery_start_epoch: 0,
@@ -310,7 +310,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     let valid_del = make_del(10, 1, 2, 0x0F, now - 100, now + 100, None);
     let w1 = make_wit(101, 2, 120, now - 5);
     let w2 = make_wit(102, 2, 140, now - 4);
-    let valid_presence = make_presence(301, 2, 7777, now - 2, true);
+    let valid_presence = make_presence(301, 2, Hash::from_u64(7777), now - 2, true);
 
     let base_oracle_entries =
         |dels: &[Delegation],
@@ -353,7 +353,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
         chain: vec![valid_del.clone()],
         witnesses: vec![w1, w2],
         causal_anchor: Some(anchor_hash),
-        intent_challenge_hash: 7777,
+        intent_challenge_hash: Hash::from_u64(7777),
         presence: Some(valid_presence),
         policy_forbid_flag: false,
         intent_root_epoch: 0,
@@ -421,7 +421,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     // 5. RevokedCid
     {
         let mut st = base_state();
-        st.revoked_cids.push(10);
+        st.revoked_cids.push(Hash::from_u64(10));
         let req = base_req();
         let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push(("syn-revoked-cid", "revoked delegation CID", or, st, req));
@@ -479,7 +479,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     {
         let st = base_state();
         let mut req = base_req();
-        req.causal_anchor = Some(999_999);
+        req.causal_anchor = Some(Hash::from_u64(999_999));
         let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-missing-anchor",
@@ -559,7 +559,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     {
         let st = base_state();
         let mut req = base_req();
-        req.presence = Some(make_presence(301, 2, 7777, now - 2, false));
+        req.presence = Some(make_presence(301, 2, Hash::from_u64(7777), now - 2, false));
         let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-invalid-presence",
@@ -573,7 +573,7 @@ pub fn build_synthetic_fixture_suite() -> GoldenVectorSuite {
     {
         let st = base_state();
         let mut req = base_req();
-        req.presence = Some(make_presence(301, 2, 7777, now - 120, true));
+        req.presence = Some(make_presence(301, 2, Hash::from_u64(7777), now - 120, true));
         let or = base_oracle_entries(&req.chain, &req.witnesses, req.presence.as_ref());
         cases.push((
             "syn-stale-presence",

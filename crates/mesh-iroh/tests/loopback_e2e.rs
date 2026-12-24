@@ -22,9 +22,11 @@ use mesh_iroh::cache::{CidCache, build_warm_cache_artifacts};
 use mesh_iroh::enrollment::{
     DeviceRole, EnrollmentError, RootTrustManifest, VerifiedTrustManifest,
 };
+#[cfg(feature = "pq-mldsa")]
+use mesh_iroh::gossip::CID_ANNOUNCE_KIND_REVOCATION;
 use mesh_iroh::gossip::{
-    BLINDED_GOSSIP_WIRE_BYTES, BlindedGossipEnvelope, GossipDelta, GossipError, GossipKeyRing,
-    SignedFaultEvidence, SignedRootFaultEvidence,
+    ArtifactStore, BLINDED_GOSSIP_WIRE_BYTES, BlindedGossipEnvelope, GossipDelta, GossipError,
+    GossipKeyRing, SignedFaultEvidence, SignedRootFaultEvidence,
 };
 use mesh_iroh::handler::{
     CHANNEL_BINDING_CLOSE_CODE, CHANNEL_BINDING_CLOSE_REASON, DaemonAuthHandler,
@@ -36,20 +38,29 @@ use mesh_iroh::root_recovery::{
 };
 use mesh_iroh::rotation::{KeyRotationLedger, KeyRotationRecord, RotationError};
 use mesh_iroh::transport::TransportMode;
-use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
+use mesh_iroh::wire::{DAEMON_AUTH_ALPN, InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{
     LoopbackWitnessProvider, QuicWitnessProvider, RangingSensor, StaticRangingSensor, VirtualClock,
     WitnessChallenge, WitnessError, WitnessProvider, WitnessResponse,
 };
 use mesh_iroh::{
     CELL_COLD_BYTES, CELL_WARM_BYTES, DaemonNode, DaemonNodeConfig, Ed25519SessionBindingVerifier,
-    SessionBinding, SessionBindingVerifier,
+    PqEnforcementPolicy, SessionBinding, SessionBindingVerifier, classical_only_crypto_provider,
+    is_pq_kem_negotiated, negotiated_kx_group,
+};
+#[cfg(feature = "pq-mldsa")]
+use mesh_iroh::{
+    CELL_PQ_WARM_BYTES, TlsExporterSessionBindingVerifier, WireProfile, sign_tls_exporter_binding,
+};
+#[cfg(feature = "pq-mldsa")]
+use sim_core::{
+    AgileKeypair, PublicKeyMaterial, SigAlg, WitnessReceiptBody, compute_successor_commitment_agile,
 };
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, DEFAULT_RECOVERY_DELAY_EPOCHS,
     DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
-    DenyReason, Did, EpochHeader, GuardianApprovalBody, GuardianClass, KeyRegistry, ListOracle,
-    NodeState, RecoveryVetoBody, RevocationBody, ScopeEntry, Sig, SignedDelegation,
+    DenyReason, Did, EpochHeader, GuardianApprovalBody, GuardianClass, Hash, KeyRegistry,
+    ListOracle, NodeState, RecoveryVetoBody, RevocationBody, ScopeEntry, Sig, SignedDelegation,
     SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedUserPresenceAttestation,
     SignedWitnessReceipt, Tier, Timestamp, UserPresenceBody, blake3_cid,
     compute_successor_commitment, detect_equivocation, epoch_payload_hash,
@@ -223,10 +234,10 @@ impl TestFixture {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: NOW_TS - 10,
-            root_hash: epoch_cid.to_hash53(),
+            root_hash: Hash::from(epoch_cid),
             sig: Sig {
                 signer: ROOT_DID,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -296,8 +307,8 @@ impl TestFixture {
             max_witness_age_sec: 30,
             max_presence_age_sec: 60,
             active_root_epoch: 0,
-            active_manifest_hash: 0,
-            active_successor_commitment: 1,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,
@@ -446,6 +457,9 @@ impl TestFixture {
             policy_engine: None,
             ranging_sensor,
             max_bound_rtt_ns,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
         })
         .await
         .expect("spawn loopback DaemonNode")
@@ -793,6 +807,9 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             policy_engine: None,
             ranging_sensor: None,
             max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
         })
         .await
         .expect("spawn unenrolled node");
@@ -954,7 +971,7 @@ async fn test_gossip_crdt_revocation_propagates_and_blocks_warm_bundle() {
             },
         )
         .expect("sign revocation");
-        let target_hash53 = fx.d2.cid.to_hash53();
+        let target_hash = Hash::from(fx.d2.cid);
 
         let t0 = Instant::now();
         revoker
@@ -968,7 +985,7 @@ async fn test_gossip_crdt_revocation_propagates_and_blocks_warm_bundle() {
                 if responder
                     .state_snapshot()
                     .revoked_cids
-                    .contains(&target_hash53)
+                    .contains(&target_hash)
                     && responder.gossip().metrics().applied_revocations >= 1
                 {
                     break;
@@ -1073,10 +1090,10 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: NOW_TS - 5,
-            root_hash: 111_111,
+            root_hash: Hash::from_u64(111_111),
             sig: Sig {
                 signer: WITNESS_1_DID,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -1089,10 +1106,10 @@ async fn test_gossip_equivocation_quarantines_witness_and_breaks_quorum() {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: NOW_TS - 4,
-            root_hash: 222_222,
+            root_hash: Hash::from_u64(222_222),
             sig: Sig {
                 signer: WITNESS_1_DID,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 2,
             },
         };
@@ -1604,6 +1621,9 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
             policy_engine: None,
             ranging_sensor: None,
             max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
         })
         .await
         .expect("spawn unenrolled caller");
@@ -2063,7 +2083,7 @@ async fn test_timed_distance_bounding_rejects_excess_transit_delay() {
         let meta_110 = TestFixture::meta(110);
         let partial_bundle = CapabilityBundle {
             chain: vec![fx.d1.clone(), fx.d2.clone()],
-            witnesses: vec![ok_receipts[0]],
+            witnesses: vec![ok_receipts[0].clone()],
             history_merkle_root: Some(fx.epoch_cid),
             presence: Some(fx.sign_presence(&meta_110, &fx.kp_auth, NOW_TS - 1, true)),
         };
@@ -2140,6 +2160,9 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             policy_engine: None,
             ranging_sensor: None,
             max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
         })
         .await
         .expect("spawn wrong-key gossip peer");
@@ -2168,11 +2191,11 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             },
         )
         .expect("sign revocation");
-        let target_hash53 = fx.d2.cid.to_hash53();
+        let target_hash = Hash::from(fx.d2.cid);
 
         let env_rev = revoker
             .gossip()
-            .seal_delta(&GossipDelta::RevocationNotice(signed_rev))
+            .seal_delta(&GossipDelta::RevocationNotice(signed_rev.clone()))
             .expect("seal revocation");
         let raw_rev = env_rev.to_bytes();
         assert_eq!(raw_rev.len(), BLINDED_GOSSIP_WIRE_BYTES);
@@ -2230,7 +2253,7 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
         //    before state locking (revoked_cids remains empty).
         let mut version_rx = responder.gossip().subscribe_state_version();
         wrong_key_node
-            .broadcast_revocation(signed_rev)
+            .broadcast_revocation(signed_rev.clone())
             .await
             .expect("broadcast wrong-key revocation");
 
@@ -2250,7 +2273,7 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             !responder
                 .state_snapshot()
                 .revoked_cids
-                .contains(&target_hash53),
+                .contains(&target_hash),
             "wrong-key gossip MUST NOT modify NodeState"
         );
         assert_eq!(responder.gossip().metrics().applied_revocations, 0);
@@ -2290,7 +2313,7 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             !responder
                 .state_snapshot()
                 .revoked_cids
-                .contains(&target_hash53),
+                .contains(&target_hash),
             "tampered gossip envelope MUST NOT modify NodeState"
         );
 
@@ -2307,7 +2330,7 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
                 if responder
                     .state_snapshot()
                     .revoked_cids
-                    .contains(&target_hash53)
+                    .contains(&target_hash)
                     && responder
                         .state_snapshot()
                         .revoked_dids
@@ -2481,10 +2504,10 @@ impl RootRecoveryFixture {
             parents: vec![],
             witness_countersigs: vec![],
             timestamp: NOW_TS - 10,
-            root_hash: epoch_cid.to_hash53(),
+            root_hash: Hash::from(epoch_cid),
             sig: Sig {
                 signer: ROOT_DID,
-                payload_hash: 0,
+                payload_hash: Hash::ZERO,
                 tag: 1,
             },
         };
@@ -2542,8 +2565,8 @@ impl RootRecoveryFixture {
             max_witness_age_sec: 30,
             max_presence_age_sec: 60,
             active_root_epoch: 0,
-            active_manifest_hash: 0,
-            active_successor_commitment: 1,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
             root_equivocated: false,
             recovery_pending: false,
             recovery_start_epoch: 0,
@@ -2716,6 +2739,9 @@ impl RootRecoveryFixture {
             policy_engine: None,
             ranging_sensor: None,
             max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
         })
         .await
         .expect("spawn wave5 node")
@@ -3049,6 +3075,7 @@ async fn test_guardian_quorum_enforces_mixed_human_device_and_delay() {
             new_manifest: m1.clone(),
             approvals: vec![sign_approval(&fx.kp_gd1), sign_approval(&fx.kp_gd2)],
             initiated_at_checkpoint_epoch: 100,
+            pq_pubkey: None,
         };
         assert!(matches!(
             responder.propose_guardian_recovery(&dev_only),
@@ -3065,6 +3092,7 @@ async fn test_guardian_quorum_enforces_mixed_human_device_and_delay() {
             new_manifest: m1.clone(),
             approvals: vec![sign_approval(&fx.kp_gh1), sign_approval(&fx.kp_gh2)],
             initiated_at_checkpoint_epoch: 100,
+            pq_pubkey: None,
         };
         assert!(matches!(
             responder.propose_guardian_recovery(&human_only),
@@ -3081,6 +3109,7 @@ async fn test_guardian_quorum_enforces_mixed_human_device_and_delay() {
             new_manifest: m1,
             approvals: vec![sign_approval(&fx.kp_gh1), sign_approval(&fx.kp_gd1)],
             initiated_at_checkpoint_epoch: 100,
+            pq_pubkey: None,
         };
         let pending = responder
             .propose_guardian_recovery(&mixed)
@@ -3221,6 +3250,7 @@ async fn test_root_veto_burns_recovery_and_enforces_cooldown() {
                 .expect("gd1"),
             ],
             initiated_at_checkpoint_epoch: 100,
+            pq_pubkey: None,
         };
         responder
             .propose_guardian_recovery(&prop_a)
@@ -3242,7 +3272,7 @@ async fn test_root_veto_burns_recovery_and_enforces_cooldown() {
 
         let veto_env = monitor
             .gossip()
-            .seal_delta(&GossipDelta::RecoveryVetoNotice(veto))
+            .seal_delta(&GossipDelta::RecoveryVetoNotice(veto.clone()))
             .expect("seal veto");
         let raw_veto = veto_env.to_bytes();
         assert_eq!(raw_veto.len(), BLINDED_GOSSIP_WIRE_BYTES);
@@ -3323,6 +3353,7 @@ async fn test_root_veto_burns_recovery_and_enforces_cooldown() {
                 .expect("gd2"),
             ],
             initiated_at_checkpoint_epoch: init_ep,
+            pq_pubkey: None,
         };
 
         responder
@@ -3484,8 +3515,8 @@ async fn test_root_equivocation_freezes_tier_high_and_rejects_rollback() {
         assert_eq!(raw_rf.len(), 256);
         assert!(
             !raw_rf
-                .windows(8)
-                .any(|w| w == evidence.manifest_hash1.to_le_bytes()),
+                .windows(32)
+                .any(|w| w == evidence.manifest_hash1.as_bytes()),
             "256 B root fault envelope must hide manifest_hash1"
         );
 
@@ -3838,7 +3869,7 @@ async fn test_cross_epoch_aad_rejection_for_non_tagged_gossip_variants() {
             !responder
                 .state_snapshot()
                 .revoked_cids
-                .contains(&fx.d2_e0.cid.to_hash53()),
+                .contains(&Hash::from(fx.d2_e0.cid)),
             "cross-epoch AAD envelope must not mutate NodeState.revoked_cids"
         );
 
@@ -3866,7 +3897,7 @@ impl SessionBindingVerifier for AbstractTokenVerifier {
             SessionBinding::AbstractToken(tok) => {
                 presenter_did == self.expected_did && tok == &self.expected_token
             }
-            SessionBinding::Ed25519EndpointId(_) => false,
+            SessionBinding::Ed25519EndpointId(_) | SessionBinding::TlsExporter { .. } => false,
         }
     }
 }
@@ -3902,6 +3933,7 @@ fn test_abstract_session_binding_token_decouples_l7_admission() {
             *fx.manifest.mesh_gossip_key(),
         ))),
         cache: Arc::new(std::sync::RwLock::new(CidCache::new())),
+        artifact_store: Arc::new(std::sync::RwLock::new(ArtifactStore::new())),
         policy_engine: Arc::new(sim_policy::PolicyEngine::default_embedded().expect("policy")),
         clock: Arc::new(VirtualClock::new(NOW_TS)),
         permitted_epochs: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
@@ -3910,6 +3942,7 @@ fn test_abstract_session_binding_token_decouples_l7_admission() {
             expected_did: PRESENTER_DID,
             expected_token,
         }),
+        pq_policy: PqEnforcementPolicy::default(),
     };
     let handler = DaemonAuthHandler::new(ctx);
 
@@ -3968,15 +4001,15 @@ async fn test_full_256bit_cid_revocation_enforcement_in_live_daemon_node() {
         assert_eq!(warm_ok.receipt.decision, DecisionKind::Permit);
 
         // 2) Record ONLY the full 256-bit Cid in `revoked_full_cids` (leaving NodeState's
-        //    53-bit `revoked_cids` empty) to verify live 256-bit defense-in-depth enforcement.
+        //    `revoked_cids` empty) to verify live 256-bit defense-in-depth enforcement.
         responder.record_revoked_full_cid(fx.d2.cid);
         assert!(responder.revoked_full_cids_snapshot().contains(&fx.d2.cid));
         assert!(
             !responder
                 .state_snapshot()
                 .revoked_cids
-                .contains(&fx.d2.cid.to_hash53()),
-            "test isolates full 256-bit Cid revocation path independent of 53-bit mirror"
+                .contains(&Hash::from(fx.d2.cid)),
+            "test isolates full 256-bit Cid revocation path independent of NodeState.revoked_cids"
         );
 
         let meta_warm_denied = TestFixture::meta(2102);
@@ -4011,6 +4044,1654 @@ async fn test_full_256bit_cid_revocation_enforcement_in_live_daemon_node() {
         );
 
         presenter.shutdown().await.expect("shutdown presenter");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ============================================================================
+// Wave 7 (v0.0.7) Post-Quantum Transport, Hybrid Root & 0x06 CidAnnounce E2E Tests
+// ============================================================================
+
+/// Test 22 (always runs under default features): Live Iroh 1.7 QUIC negotiates
+/// `NamedGroup::X25519MLKEM768` by default, `require_pq_kem = true` rejects classical-only
+/// X25519 downgrade at the TLS handshake layer, and `DaemonAuthHandler::accept` provides
+/// defense-in-depth fail-closed rejection if a classical handshake ever reaches L7.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_quic_handshake_negotiates_x25519mlkem768_and_rejects_downgrade() {
+    timeout(TEST_TIMEOUT, async {
+        let fx = TestFixture::new(22);
+        let lookup = MemoryLookup::new();
+
+        // 1) Responder with `require_pq_kem = true` (auto-configures `pq_only_crypto_provider()`).
+        let pq_policy = PqEnforcementPolicy {
+            require_pq_kem: true,
+            ..PqEnforcementPolicy::default()
+        };
+        let responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: fx.seed_responder,
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn PQ-KEM-only responder");
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        // Default Iroh 1.7 presenter (uses `tls-ring-ml-kem`, preferring X25519MLKEM768).
+        let presenter = fx
+            .spawn_loopback_node(PRESENTER_DID, fx.seed_presenter, lookup.clone(), vec![])
+            .await;
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        // Direct QUIC connection introspection confirms X25519MLKEM768 negotiated!
+        let conn = presenter
+            .endpoint()
+            .connect(responder.endpoint_id(), DAEMON_AUTH_ALPN)
+            .await
+            .expect("default Iroh 1.7 client must negotiate X25519MLKEM768");
+        assert_eq!(
+            negotiated_kx_group(&conn),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "live QUIC handshake must negotiate X25519MLKEM768"
+        );
+        assert!(is_pq_kem_negotiated(&conn));
+        conn.close(0u32.into(), b"kx-checked");
+
+        // End-to-end Cedar admission over the PQ-KEM-enforced responder succeeds.
+        let meta_2201 = TestFixture::meta(2201);
+        let out = presenter
+            .invoke_cold(
+                responder.endpoint_id(),
+                meta_2201.clone(),
+                &fx.bundle_for(&meta_2201),
+            )
+            .await
+            .expect("PQ-KEM invoke_cold");
+        assert_eq!(out.receipt.decision, DecisionKind::Permit);
+
+        // 2) Classical-only client (`X25519` only, no ML-KEM) MUST be rejected at TLS handshake!
+        let classical_client = DaemonNode::spawn(DaemonNodeConfig {
+            did: PRESENTER_DID,
+            secret_seed: fx.seed_presenter,
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: Some(classical_only_crypto_provider()),
+        })
+        .await
+        .expect("spawn classical-only client");
+
+        let downgrade_res = classical_client
+            .endpoint()
+            .connect(responder.endpoint_id(), DAEMON_AUTH_ALPN)
+            .await;
+        assert!(
+            downgrade_res.is_err(),
+            "classical-only X25519 peer MUST fail TLS handshake against pq_only_crypto_provider"
+        );
+
+        // 3) Defense-in-depth: even if a responder were misconfigured with classical_only_crypto_provider
+        //    while `require_pq_kem = true`, `DaemonAuthHandler::accept` still fails closed!
+        let dod_responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: deterministic_seed(RESPONDER_DID, 222),
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: Some(classical_only_crypto_provider()),
+        })
+        .await
+        .expect("spawn defense-in-depth responder");
+        lookup.add_endpoint_info(dod_responder.endpoint_addr());
+
+        let meta_2202 = TestFixture::meta(2202);
+        let dod_invoke = classical_client
+            .invoke_cold(
+                dod_responder.endpoint_id(),
+                meta_2202.clone(),
+                &fx.bundle_for(&meta_2202),
+            )
+            .await;
+        assert!(
+            dod_invoke.is_err(),
+            "DaemonAuthHandler::accept must close non-PQ-KEM connection fail-closed"
+        );
+
+        dod_responder.shutdown().await.expect("shutdown dod");
+        classical_client
+            .shutdown()
+            .await
+            .expect("shutdown classical_client");
+        presenter.shutdown().await.expect("shutdown presenter");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 23 (`--features pq-mldsa`): RFC 8446 / QUIC TLS-exporter L7 session binding
+/// authenticates a pure `MlDsa44` presenter identity completely decoupled from its Iroh
+/// Ed25519 transport `EndpointId`, while rejecting missing or forged exporter proofs fail-closed.
+#[cfg(feature = "pq-mldsa")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tls_exporter_session_binding_authenticates_pq_l7_identity() {
+    timeout(TEST_TIMEOUT, async {
+        let salt = 23u8;
+        let lookup = MemoryLookup::new();
+
+        let kp_root = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt),
+        )
+        .expect("hybrid root");
+        let kp_root_succ = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt + 1),
+        )
+        .expect("hybrid root succ");
+        // Pure ML-DSA-44 presenter identity (NO Ed25519 key at all — decoupled from QUIC EndpointId!).
+        let kp_presenter_pq = AgileKeypair::from_seed(
+            PRESENTER_DID,
+            SigAlg::MlDsa44,
+            deterministic_seed(PRESENTER_DID, salt),
+        )
+        .expect("ml-dsa-44 presenter");
+        let kp_wrong_pq = AgileKeypair::from_seed(
+            PRESENTER_DID,
+            SigAlg::MlDsa44,
+            deterministic_seed(OTHER_PEER_DID, salt),
+        )
+        .expect("wrong ml-dsa-44 key");
+
+        let seed_presenter_transport = deterministic_seed(PRESENTER_DID, salt + 50);
+        let seed_responder_transport = deterministic_seed(RESPONDER_DID, salt + 50);
+        let kp_responder_ed = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder_transport);
+
+        let gossip_key =
+            RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, ROOT_TOPIC_TAG, b"pq-exporter-23");
+        let succ_comm = compute_successor_commitment_agile(&kp_root_succ.public_key());
+        let mut raw_manifest =
+            RootTrustManifest::new_agile(&kp_root, ROOT_TOPIC_TAG.to_vec(), gossip_key, succ_comm)
+                .expect("new_agile manifest");
+        raw_manifest
+            .enroll_agile(
+                &kp_root,
+                PRESENTER_DID,
+                kp_presenter_pq.public_key(),
+                [DeviceRole::Presenter],
+                NOW_TS - 100,
+            )
+            .expect("enroll ML-DSA-44 presenter");
+        raw_manifest
+            .enroll_agile(
+                &kp_root,
+                RESPONDER_DID,
+                PublicKeyMaterial::Ed25519(kp_responder_ed.public_key_bytes()),
+                [DeviceRole::Actuator],
+                NOW_TS - 100,
+            )
+            .expect("enroll responder");
+        let manifest = raw_manifest.verify().expect("verify agile manifest");
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"pq-exporter-epoch-23");
+        let mut genesis_epoch = EpochHeader {
+            author: ROOT_DID,
+            seq: 0,
+            parents: vec![],
+            witness_countersigs: vec![],
+            timestamp: NOW_TS - 10,
+            root_hash: Hash::from(epoch_cid),
+            sig: Sig {
+                signer: ROOT_DID,
+                payload_hash: Hash::ZERO,
+                tag: 1,
+            },
+        };
+        genesis_epoch.sig.payload_hash = epoch_payload_hash(&genesis_epoch);
+
+        let base_state = NodeState {
+            local_clock: NOW_TS,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![],
+            trusted_authenticators: vec![],
+            known_epochs: vec![genesis_epoch],
+            equivocators: vec![],
+            quorum_k: 1,
+            max_chain_depth: 10,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
+            active_root_epoch: 0,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: 72,
+            current_checkpoint_epoch: 0,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: 24,
+            known_root_manifests: vec![],
+        };
+
+        let pq_policy = PqEnforcementPolicy {
+            require_pq_kem: true,
+            require_pq_root: true,
+            min_sig_alg_low: SigAlg::MlDsa44,
+            min_sig_alg_medium: SigAlg::MlDsa44,
+            min_sig_alg_high: SigAlg::MlDsa44,
+            wire_profile: WireProfile::PostQuantum,
+        };
+
+        let responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: seed_responder_transport,
+            trust_manifest: manifest.clone(),
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: Some(Arc::new(TlsExporterSessionBindingVerifier)),
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn TlsExporter responder");
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let presenter = DaemonNode::spawn(DaemonNodeConfig {
+            did: PRESENTER_DID,
+            secret_seed: seed_presenter_transport,
+            trust_manifest: manifest,
+            initial_state: base_state,
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn presenter");
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        let d1 = SignedDelegation::sign_agile(
+            &kp_root,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: PRESENTER_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign hybrid root -> ML-DSA-44 presenter delegation");
+        let bundle = CapabilityBundle {
+            chain: vec![d1],
+            witnesses: vec![],
+            history_merkle_root: Some(epoch_cid),
+            presence: None,
+        };
+
+        // 1) Valid ML-DSA-44 TLS-exporter binding over live X25519MLKEM768 QUIC -> Permit!
+        let ok_out = presenter
+            .invoke_cold_with_exporter_binding(
+                responder.endpoint_id(),
+                InvokeMeta::new(2301, 1, Tier::Low),
+                &bundle,
+                &kp_presenter_pq,
+            )
+            .await
+            .expect("invoke with ML-DSA-44 exporter binding");
+        assert_eq!(ok_out.receipt.decision, DecisionKind::Permit);
+        assert_eq!(ok_out.receipt.deny_reason, None);
+
+        // 2) Omitting TLS-exporter proof fails closed with channel-binding-mismatch (403)!
+        let no_proof_out = presenter
+            .invoke_cold(
+                responder.endpoint_id(),
+                InvokeMeta::new(2302, 1, Tier::Low),
+                &bundle,
+            )
+            .await
+            .expect("invoke without exporter proof");
+        assert_eq!(no_proof_out.receipt.decision, DecisionKind::Deny);
+        assert!(
+            no_proof_out
+                .receipt
+                .cedar_receipt
+                .diagnostics
+                .iter()
+                .any(|d| d == "channel-binding-mismatch")
+        );
+        match no_proof_out.connection_close {
+            Some(ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(close.error_code, CHANNEL_BINDING_CLOSE_CODE.into());
+                assert_eq!(close.reason.as_ref(), CHANNEL_BINDING_CLOSE_REASON);
+            }
+            other => panic!("expected 403 channel-binding-mismatch close, got {other:?}"),
+        }
+
+        // 3) Forged/wrong-key ML-DSA-44 exporter proof fails closed with channel-binding-mismatch!
+        let forged_proof = sign_tls_exporter_binding(&kp_wrong_pq, DAEMON_AUTH_ALPN, &[0x55u8; 32])
+            .expect("sign forged proof");
+        let forged_out = presenter
+            .invoke_cold_with_custom_exporter_proof(
+                responder.endpoint_id(),
+                InvokeMeta::new(2303, 1, Tier::Low),
+                &bundle,
+                forged_proof,
+            )
+            .await
+            .expect("invoke with forged exporter proof");
+        assert_eq!(forged_out.receipt.decision, DecisionKind::Deny);
+        assert!(
+            forged_out
+                .receipt
+                .cedar_receipt
+                .diagnostics
+                .iter()
+                .any(|d| d == "channel-binding-mismatch")
+        );
+
+        presenter.shutdown().await.expect("shutdown presenter");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 24 (`--features pq-mldsa`): Cold-path owner-root rotation from classic `Ed25519` (epoch 0)
+/// to `HybridEd25519MlDsa44` (epoch 1) via `compute_successor_commitment_agile` +
+/// `RootSuccessorRotation::sign_agile`, while keeping classic `Ed25519` BLE devices working
+/// seamlessly on `640 B` warm cells and immediately permitting epoch-1 hybrid-root chains.
+#[cfg(feature = "pq-mldsa")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cold_path_hybrid_pq_root_rotation_with_classic_ble_devices() {
+    timeout(TEST_TIMEOUT, async {
+        let salt = 24u8;
+        let lookup = MemoryLookup::new();
+
+        // Epoch 0: classic Ed25519 root pre-committing to Epoch 1 HybridEd25519MlDsa44 root!
+        let kp_root0 = DaemonKeypair::from_seed(ROOT_DID, deterministic_seed(ROOT_DID, salt));
+        let kp_root1_hybrid = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt + 1),
+        )
+        .expect("hybrid root1");
+        let kp_root2_hybrid = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt + 2),
+        )
+        .expect("hybrid root2");
+
+        let seed_delegate = deterministic_seed(DELEGATE_DID, salt);
+        let seed_presenter = deterministic_seed(PRESENTER_DID, salt);
+        let seed_responder = deterministic_seed(RESPONDER_DID, salt);
+        let seed_w1 = deterministic_seed(WITNESS_1_DID, salt);
+        let seed_w2 = deterministic_seed(WITNESS_2_DID, salt);
+        let seed_auth = deterministic_seed(AUTHENTICATOR_DID, salt);
+
+        let kp_delegate = DaemonKeypair::from_seed(DELEGATE_DID, seed_delegate);
+        let kp_presenter = DaemonKeypair::from_seed(PRESENTER_DID, seed_presenter);
+        let kp_responder = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder);
+        let kp_w1 = DaemonKeypair::from_seed(WITNESS_1_DID, seed_w1);
+        let kp_w2 = DaemonKeypair::from_seed(WITNESS_2_DID, seed_w2);
+        let kp_auth = DaemonKeypair::from_seed(AUTHENTICATOR_DID, seed_auth);
+
+        let gossip_key_e0 = RootTrustManifest::derive_epoch_gossip_key(
+            ROOT_DID,
+            0,
+            ROOT_TOPIC_TAG,
+            b"hybrid-rot-e0",
+        );
+        let succ_comm_e0 = compute_successor_commitment_agile(&kp_root1_hybrid.public_key());
+        let mut raw_e0 = RootTrustManifest::new(
+            &kp_root0,
+            ROOT_TOPIC_TAG.to_vec(),
+            gossip_key_e0,
+            succ_comm_e0,
+        );
+        for (did, pk, roles) in [
+            (
+                DELEGATE_DID,
+                kp_delegate.public_key_bytes(),
+                vec![DeviceRole::Presenter],
+            ),
+            (
+                PRESENTER_DID,
+                kp_presenter.public_key_bytes(),
+                vec![DeviceRole::Presenter],
+            ),
+            (
+                RESPONDER_DID,
+                kp_responder.public_key_bytes(),
+                vec![DeviceRole::Actuator],
+            ),
+            (
+                WITNESS_1_DID,
+                kp_w1.public_key_bytes(),
+                vec![DeviceRole::ProximityWitness],
+            ),
+            (
+                WITNESS_2_DID,
+                kp_w2.public_key_bytes(),
+                vec![DeviceRole::ProximityWitness],
+            ),
+            (
+                AUTHENTICATOR_DID,
+                kp_auth.public_key_bytes(),
+                vec![DeviceRole::UserPresenceAuthenticator],
+            ),
+        ] {
+            raw_e0
+                .enroll(&kp_root0, did, pk, roles, NOW_TS - 100)
+                .expect("enroll classic device");
+        }
+        let manifest_e0 = raw_e0.verify().expect("verify epoch-0 Ed25519 manifest");
+        assert_eq!(manifest_e0.root_sig_alg(), SigAlg::Ed25519);
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"hybrid-rot-epoch-24");
+        let mut genesis_epoch = EpochHeader {
+            author: ROOT_DID,
+            seq: 0,
+            parents: vec![],
+            witness_countersigs: vec![],
+            timestamp: NOW_TS - 10,
+            root_hash: Hash::from(epoch_cid),
+            sig: Sig {
+                signer: ROOT_DID,
+                payload_hash: Hash::ZERO,
+                tag: 1,
+            },
+        };
+        genesis_epoch.sig.payload_hash = epoch_payload_hash(&genesis_epoch);
+
+        let base_state = NodeState {
+            local_clock: NOW_TS,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![],
+            trusted_authenticators: vec![],
+            known_epochs: vec![genesis_epoch],
+            equivocators: vec![],
+            quorum_k: 2,
+            max_chain_depth: 10,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
+            active_root_epoch: 0,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: 72,
+            current_checkpoint_epoch: 10,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: 24,
+            known_root_manifests: vec![],
+        };
+
+        // Responder A (default ClassicBle 640 B profile) + Responder B (opt-in PostQuantum profile).
+        let responder_ble = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: seed_responder,
+            trust_manifest: manifest_e0.clone(),
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn BLE responder");
+        lookup.add_endpoint_info(responder_ble.endpoint_addr());
+
+        let pq_wire_policy = PqEnforcementPolicy {
+            wire_profile: WireProfile::PostQuantum,
+            ..PqEnforcementPolicy::default()
+        };
+        let responder_pq = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: deterministic_seed(RESPONDER_DID, salt + 90),
+            trust_manifest: manifest_e0.clone(),
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: pq_wire_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn PQ-wire responder");
+        lookup.add_endpoint_info(responder_pq.endpoint_addr());
+
+        let presenter = DaemonNode::spawn(DaemonNodeConfig {
+            did: PRESENTER_DID,
+            secret_seed: seed_presenter,
+            trust_manifest: manifest_e0.clone(),
+            initial_state: base_state,
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn classic Ed25519 BLE presenter");
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        // Build epoch-1 HybridEd25519MlDsa44 manifest carrying forward all classic Ed25519 devices!
+        let keep_dids = BTreeSet::from([
+            DELEGATE_DID,
+            PRESENTER_DID,
+            RESPONDER_DID,
+            WITNESS_1_DID,
+            WITNESS_2_DID,
+            AUTHENTICATOR_DID,
+        ]);
+        let gossip_key_e1 = RootTrustManifest::derive_epoch_gossip_key(
+            ROOT_DID,
+            1,
+            ROOT_TOPIC_TAG,
+            b"hybrid-rot-e1",
+        );
+        let succ_comm_e1 = compute_successor_commitment_agile(&kp_root2_hybrid.public_key());
+        let mut raw_e1 = RootTrustManifest::new_for_epoch_agile(
+            &kp_root1_hybrid,
+            1,
+            manifest_e0.manifest_cid(),
+            ROOT_TOPIC_TAG.to_vec(),
+            gossip_key_e1,
+            succ_comm_e1,
+        )
+        .expect("new_for_epoch_agile");
+        raw_e1
+            .carry_forward_devices_agile(&kp_root1_hybrid, &manifest_e0, &keep_dids, NOW_TS)
+            .expect("carry forward classic Ed25519 devices under hybrid PQ root");
+
+        let rot = RootSuccessorRotation::sign_agile(
+            &kp_root1_hybrid,
+            0,
+            manifest_e0.manifest_cid(),
+            raw_e1,
+        )
+        .expect("sign_agile successor rotation")
+        .with_prev_root_countersig(&kp_root0)
+        .expect("classic Ed25519 prev-root countersig");
+
+        // Apply instant Ed25519 -> HybridEd25519MlDsa44 root rotation on both responders!
+        for r in [&responder_ble, &responder_pq] {
+            let outcome = r
+                .apply_successor_rotation(&rot)
+                .expect("apply Ed25519 -> Hybrid PQ root rotation");
+            assert!(matches!(
+                outcome,
+                RootTransitionOutcome::SuccessorRotated { new_epoch: 1, .. }
+            ));
+            assert_eq!(r.active_root_epoch(), 1);
+            assert_eq!(r.active_root_alg(), SigAlg::HybridEd25519MlDsa44);
+        }
+
+        // 1) Classic BLE device presenting grandfathered epoch-0 Tier::Low chain inside
+        //    exact 640 B ClassicBle warm cell -> Permit!
+        let d1_e0 = SignedDelegation::sign(
+            &kp_root0,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: DELEGATE_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign d1_e0");
+        let d2_e0 = SignedDelegation::sign(
+            &kp_delegate,
+            DelegationBody {
+                issuer: DELEGATE_DID,
+                audience: PRESENTER_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: NOW_TS - 3_599,
+                expiry: NOW_TS + 86_399,
+                parent_cid: Some(d1_e0.cid),
+            },
+        )
+        .expect("sign d2_e0");
+        let e0_low_bundle = CapabilityBundle {
+            chain: vec![d1_e0.clone(), d2_e0.clone()],
+            witnesses: vec![],
+            history_merkle_root: Some(epoch_cid),
+            presence: None,
+        };
+        let e0_compact = CompactCborBundle::from_capability_bundle(&e0_low_bundle, None, None);
+        let ble_warm_out = presenter
+            .invoke_warm(
+                responder_ble.endpoint_id(),
+                InvokeMeta::new(2401, 1, Tier::Low),
+                &e0_compact,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("classic 640 B BLE warm invoke after hybrid PQ root rotation");
+        assert_eq!(ble_warm_out.initial_wire_bytes, CELL_WARM_BYTES);
+        assert_eq!(ble_warm_out.initial_wire_bytes, 640);
+        assert_eq!(ble_warm_out.receipt.decision, DecisionKind::Permit);
+
+        // 2) Epoch-0 Tier::High is denied StaleRootManifest after hybrid PQ root rotation!
+        let mut wp = LoopbackWitnessProvider::new();
+        wp.add_witness(kp_w1.clone(), 110);
+        wp.add_witness(kp_w2.clone(), 125);
+        let witnesses = wp
+            .collect_witnesses(PRESENTER_DID, epoch_cid, NOW_TS - 2)
+            .expect("collect classic witnesses");
+        let meta_e0_high = InvokeMeta::new(2402, 1, Tier::High);
+        let ch_e0 = compute_intent_challenge_cid(
+            meta_e0_high.request_id,
+            meta_e0_high.target_resource_id,
+            PRESENTER_DID,
+            Tier::High,
+            &d2_e0.body.scope,
+            Some(epoch_cid),
+        )
+        .expect("ch_e0");
+        let pres_e0 = SignedUserPresenceAttestation::sign(
+            &kp_auth,
+            UserPresenceBody {
+                authenticator: AUTHENTICATOR_DID,
+                subject: PRESENTER_DID,
+                challenge_cid: ch_e0,
+                attested_at: NOW_TS - 1,
+                user_verified: true,
+            },
+        )
+        .expect("pres_e0");
+        let e0_high_bundle = CapabilityBundle {
+            chain: vec![d1_e0, d2_e0],
+            witnesses: witnesses.clone(),
+            history_merkle_root: Some(epoch_cid),
+            presence: Some(pres_e0),
+        };
+        let e0_high_out = presenter
+            .invoke_cold(responder_ble.endpoint_id(), meta_e0_high, &e0_high_bundle)
+            .await
+            .expect("epoch-0 high invoke");
+        assert_eq!(e0_high_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            e0_high_out.receipt.deny_reason,
+            Some(DenyReason::StaleRootManifest)
+        );
+
+        // 3) Epoch-1 Tier::High chain rooted at HybridEd25519MlDsa44 root -> classic Ed25519
+        //    delegate -> classic Ed25519 presenter + classic Ed25519 witnesses & authenticator -> Permit!
+        let d1_e1 = SignedDelegation::sign_agile(
+            &kp_root1_hybrid,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: DELEGATE_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign hybrid root1 -> classic delegate");
+        let d2_e1 = SignedDelegation::sign(
+            &kp_delegate,
+            DelegationBody {
+                issuer: DELEGATE_DID,
+                audience: PRESENTER_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: NOW_TS - 3_599,
+                expiry: NOW_TS + 86_399,
+                parent_cid: Some(d1_e1.cid),
+            },
+        )
+        .expect("sign classic delegate -> classic presenter");
+        let meta_e1_high = InvokeMeta::new(2403, 1, Tier::High);
+        let ch_e1 = compute_intent_challenge_cid(
+            meta_e1_high.request_id,
+            meta_e1_high.target_resource_id,
+            PRESENTER_DID,
+            Tier::High,
+            &d2_e1.body.scope,
+            Some(epoch_cid),
+        )
+        .expect("ch_e1");
+        let pres_e1 = SignedUserPresenceAttestation::sign(
+            &kp_auth,
+            UserPresenceBody {
+                authenticator: AUTHENTICATOR_DID,
+                subject: PRESENTER_DID,
+                challenge_cid: ch_e1,
+                attested_at: NOW_TS - 1,
+                user_verified: true,
+            },
+        )
+        .expect("pres_e1");
+        let e1_high_bundle = CapabilityBundle {
+            chain: vec![d1_e1, d2_e1],
+            witnesses,
+            history_merkle_root: Some(epoch_cid),
+            presence: Some(pres_e1),
+        };
+        let e1_high_out = presenter
+            .invoke_cold_with_profile(
+                responder_pq.endpoint_id(),
+                meta_e1_high,
+                &e1_high_bundle,
+                WireProfile::PostQuantum,
+            )
+            .await
+            .expect("epoch-1 hybrid root high invoke");
+        assert_eq!(e1_high_out.receipt.decision, DecisionKind::Permit);
+
+        presenter.shutdown().await.expect("shutdown presenter");
+        responder_pq
+            .shutdown()
+            .await
+            .expect("shutdown responder_pq");
+        responder_ble
+            .shutdown()
+            .await
+            .expect("shutdown responder_ble");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 25 (`--features pq-mldsa`): Opt-in `WireProfile::PostQuantum` guarantees identical
+/// `8192 B` (`CELL_PQ_WARM_BYTES`) wire cells for PQ-signed `Tier::Low` and `Tier::High` warm
+/// bundles, enforces `min_sig_alg_high = MlDsa44` (rejecting classical downgrade on `Tier::High`
+/// while permitting `Tier::Low`), and enforces `require_pq_root = true` fail-closed.
+#[cfg(feature = "pq-mldsa")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_opt_in_pq_wire_profile_8192b_length_equivalence_and_tier_enforcement() {
+    timeout(TEST_TIMEOUT, async {
+        let salt = 25u8;
+        let lookup = MemoryLookup::new();
+
+        let kp_root_pq = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt),
+        )
+        .expect("hybrid root");
+        let kp_root_succ = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt + 1),
+        )
+        .expect("hybrid succ");
+        let kp_w1_pq = AgileKeypair::from_seed(
+            WITNESS_1_DID,
+            SigAlg::MlDsa44,
+            deterministic_seed(WITNESS_1_DID, salt),
+        )
+        .expect("ml-dsa-44 witness");
+        let kp_auth_pq = AgileKeypair::from_seed(
+            AUTHENTICATOR_DID,
+            SigAlg::MlDsa44,
+            deterministic_seed(AUTHENTICATOR_DID, salt),
+        )
+        .expect("ml-dsa-44 auth");
+
+        // Classic Ed25519 delegate + presenter for tier-policy downgrade test.
+        let seed_delegate = deterministic_seed(DELEGATE_DID, salt);
+        let seed_presenter = deterministic_seed(PRESENTER_DID, salt);
+        let seed_responder = deterministic_seed(RESPONDER_DID, salt);
+        let kp_delegate_ed = DaemonKeypair::from_seed(DELEGATE_DID, seed_delegate);
+        let kp_presenter_ed = DaemonKeypair::from_seed(PRESENTER_DID, seed_presenter);
+        let kp_responder_ed = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder);
+
+        let gossip_key =
+            RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, ROOT_TOPIC_TAG, b"pq-wire-25");
+        let succ_comm = compute_successor_commitment_agile(&kp_root_succ.public_key());
+        let mut raw_manifest = RootTrustManifest::new_agile(
+            &kp_root_pq,
+            ROOT_TOPIC_TAG.to_vec(),
+            gossip_key,
+            succ_comm,
+        )
+        .expect("new_agile");
+        raw_manifest
+            .enroll_agile(
+                &kp_root_pq,
+                DELEGATE_DID,
+                PublicKeyMaterial::Ed25519(kp_delegate_ed.public_key_bytes()),
+                [DeviceRole::Presenter],
+                NOW_TS - 100,
+            )
+            .expect("enroll ed25519 delegate");
+        raw_manifest
+            .enroll_agile(
+                &kp_root_pq,
+                PRESENTER_DID,
+                PublicKeyMaterial::Ed25519(kp_presenter_ed.public_key_bytes()),
+                [DeviceRole::Presenter],
+                NOW_TS - 100,
+            )
+            .expect("enroll ed25519 presenter");
+        raw_manifest
+            .enroll_agile(
+                &kp_root_pq,
+                RESPONDER_DID,
+                PublicKeyMaterial::Ed25519(kp_responder_ed.public_key_bytes()),
+                [DeviceRole::Actuator],
+                NOW_TS - 100,
+            )
+            .expect("enroll responder");
+        raw_manifest
+            .enroll_agile(
+                &kp_root_pq,
+                WITNESS_1_DID,
+                kp_w1_pq.public_key(),
+                [DeviceRole::ProximityWitness],
+                NOW_TS - 100,
+            )
+            .expect("enroll ml-dsa-44 witness");
+        raw_manifest
+            .enroll_agile(
+                &kp_root_pq,
+                AUTHENTICATOR_DID,
+                kp_auth_pq.public_key(),
+                [DeviceRole::UserPresenceAuthenticator],
+                NOW_TS - 100,
+            )
+            .expect("enroll ml-dsa-44 auth");
+        let manifest = raw_manifest.verify().expect("verify manifest");
+        let registry = manifest.build_key_registry();
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"pq-wire-epoch-25");
+        let mut genesis_epoch = EpochHeader {
+            author: ROOT_DID,
+            seq: 0,
+            parents: vec![],
+            witness_countersigs: vec![],
+            timestamp: NOW_TS - 10,
+            root_hash: Hash::from(epoch_cid),
+            sig: Sig {
+                signer: ROOT_DID,
+                payload_hash: Hash::ZERO,
+                tag: 1,
+            },
+        };
+        genesis_epoch.sig.payload_hash = epoch_payload_hash(&genesis_epoch);
+
+        let base_state = NodeState {
+            local_clock: NOW_TS,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![],
+            trusted_authenticators: vec![],
+            known_epochs: vec![genesis_epoch],
+            equivocators: vec![],
+            quorum_k: 1,
+            max_chain_depth: 10,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
+            active_root_epoch: 0,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: 72,
+            current_checkpoint_epoch: 0,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: 24,
+            known_root_manifests: vec![],
+        };
+
+        let pq_policy = PqEnforcementPolicy {
+            require_pq_kem: true,
+            require_pq_root: true,
+            min_sig_alg_low: SigAlg::Ed25519,
+            min_sig_alg_medium: SigAlg::Ed25519,
+            min_sig_alg_high: SigAlg::MlDsa44,
+            wire_profile: WireProfile::PostQuantum,
+        };
+
+        let responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: seed_responder,
+            trust_manifest: manifest.clone(),
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn PQ-wire responder");
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let presenter = DaemonNode::spawn(DaemonNodeConfig {
+            did: PRESENTER_DID,
+            secret_seed: seed_presenter,
+            trust_manifest: manifest,
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn presenter");
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        // Depth-1 PQ delegation (Hybrid root -> presenter) + ML-DSA-44 witness + ML-DSA-44 presence.
+        let leaf_scope = vec![ScopeEntry {
+            action: 7,
+            resource_mask: 0x7F,
+        }];
+        let d_pq = SignedDelegation::sign_agile(
+            &kp_root_pq,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: PRESENTER_DID,
+                scope: leaf_scope.clone(),
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign hybrid d_pq");
+        let w1_pq = SignedWitnessReceipt::sign_agile(
+            &kp_w1_pq,
+            WitnessReceiptBody {
+                witness: WITNESS_1_DID,
+                subject: PRESENTER_DID,
+                epoch_cid,
+                distance_cm: 105,
+                timestamp: NOW_TS - 2,
+            },
+        )
+        .expect("sign ml-dsa-44 witness");
+
+        // Warm cache via Cold High first.
+        let meta_cold = InvokeMeta::new(2501, 1, Tier::High);
+        let ch_cold = compute_intent_challenge_cid(
+            meta_cold.request_id,
+            meta_cold.target_resource_id,
+            PRESENTER_DID,
+            Tier::High,
+            &leaf_scope,
+            Some(epoch_cid),
+        )
+        .expect("ch_cold");
+        let pres_cold = SignedUserPresenceAttestation::sign_agile(
+            &kp_auth_pq,
+            UserPresenceBody {
+                authenticator: AUTHENTICATOR_DID,
+                subject: PRESENTER_DID,
+                challenge_cid: ch_cold,
+                attested_at: NOW_TS - 1,
+                user_verified: true,
+            },
+        )
+        .expect("pres_cold");
+        let cold_bundle = CapabilityBundle {
+            chain: vec![d_pq.clone()],
+            witnesses: vec![w1_pq.clone()],
+            history_merkle_root: Some(epoch_cid),
+            presence: Some(pres_cold),
+        };
+        let warm_arts =
+            build_warm_cache_artifacts(&cold_bundle, &registry).expect("warm artifacts");
+        let cold_out = presenter
+            .invoke_cold(responder.endpoint_id(), meta_cold, &cold_bundle)
+            .await
+            .expect("PQ cold high");
+        assert_eq!(cold_out.receipt.decision, DecisionKind::Permit);
+
+        // 1) Warm PQ Tier::Low vs Warm PQ Tier::High -> IDENTICAL 8192 B wire cells!
+        let meta_low = InvokeMeta::new(2502, 1, Tier::Low);
+        let bundle_low = CapabilityBundle {
+            chain: vec![d_pq.clone()],
+            witnesses: vec![],
+            history_merkle_root: Some(epoch_cid),
+            presence: None,
+        };
+        let pq_warm_low = mesh_iroh::wire::PqWarmBundle::from_capability_bundle(
+            &bundle_low,
+            warm_arts.issuer_card_cid,
+            None,
+        );
+        let low_inner_len = sim_core::to_dag_cbor(&pq_warm_low).expect("low cbor").len();
+        let warm_low = presenter
+            .invoke_warm_pq(
+                responder.endpoint_id(),
+                meta_low,
+                &pq_warm_low,
+                &warm_arts.blobs,
+            )
+            .await
+            .expect("PQ warm low");
+        assert_eq!(warm_low.receipt.decision, DecisionKind::Permit);
+
+        let meta_high = InvokeMeta::new(2503, 1, Tier::High);
+        let ch_high = compute_intent_challenge_cid(
+            meta_high.request_id,
+            meta_high.target_resource_id,
+            PRESENTER_DID,
+            Tier::High,
+            &leaf_scope,
+            Some(epoch_cid),
+        )
+        .expect("ch_high");
+        let pres_high = SignedUserPresenceAttestation::sign_agile(
+            &kp_auth_pq,
+            UserPresenceBody {
+                authenticator: AUTHENTICATOR_DID,
+                subject: PRESENTER_DID,
+                challenge_cid: ch_high,
+                attested_at: NOW_TS - 1,
+                user_verified: true,
+            },
+        )
+        .expect("pres_high");
+        let bundle_high = CapabilityBundle {
+            chain: vec![d_pq],
+            witnesses: vec![w1_pq.clone()],
+            history_merkle_root: Some(epoch_cid),
+            presence: Some(pres_high),
+        };
+        let pq_warm_high = mesh_iroh::wire::PqWarmBundle::from_capability_bundle(
+            &bundle_high,
+            warm_arts.issuer_card_cid,
+            warm_arts.witness_set_cid,
+        );
+        let high_inner_len = sim_core::to_dag_cbor(&pq_warm_high)
+            .expect("high cbor")
+            .len();
+        assert!(high_inner_len > low_inner_len);
+        let warm_high = presenter
+            .invoke_warm_pq(
+                responder.endpoint_id(),
+                meta_high,
+                &pq_warm_high,
+                &warm_arts.blobs,
+            )
+            .await
+            .expect("PQ warm high");
+        assert_eq!(warm_high.receipt.decision, DecisionKind::Permit);
+
+        assert_eq!(warm_low.initial_wire_bytes, CELL_PQ_WARM_BYTES);
+        assert_eq!(warm_high.initial_wire_bytes, CELL_PQ_WARM_BYTES);
+        assert_eq!(warm_low.initial_wire_bytes, 8192);
+        assert_eq!(warm_low.initial_wire_bytes, warm_high.initial_wire_bytes);
+        println!(
+            "[loopback_e2e] pq_fixed_cell_equivalence: warm_low={} B (inner={} B) == warm_high={} B (inner={} B)",
+            warm_low.initial_wire_bytes,
+            low_inner_len,
+            warm_high.initial_wire_bytes,
+            high_inner_len
+        );
+
+        // 2) Tier enforcement: depth-2 chain with classic Ed25519 leaf link (`kp_delegate_ed`)
+        //    is PERMITTED at Tier::Low (`min_sig_alg_low = Ed25519`) but DENIED at Tier::High
+        //    (`min_sig_alg_high = MlDsa44`) with `min-sig-alg-unmet`!
+        let d1_hyb = SignedDelegation::sign_agile(
+            &kp_root_pq,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: DELEGATE_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("d1_hyb");
+        let d2_ed = SignedDelegation::sign(
+            &kp_delegate_ed,
+            DelegationBody {
+                issuer: DELEGATE_DID,
+                audience: PRESENTER_DID,
+                scope: leaf_scope.clone(),
+                not_before: NOW_TS - 3_599,
+                expiry: NOW_TS + 86_399,
+                parent_cid: Some(d1_hyb.cid),
+            },
+        )
+        .expect("d2_ed");
+
+        let mixed_low = CapabilityBundle {
+            chain: vec![d1_hyb.clone(), d2_ed.clone()],
+            witnesses: vec![],
+            history_merkle_root: Some(epoch_cid),
+            presence: None,
+        };
+        let mixed_low_out = presenter
+            .invoke_cold(
+                responder.endpoint_id(),
+                InvokeMeta::new(2504, 1, Tier::Low),
+                &mixed_low,
+            )
+            .await
+            .expect("mixed low invoke");
+        assert_eq!(mixed_low_out.receipt.decision, DecisionKind::Permit);
+
+        let meta_mixed_high = InvokeMeta::new(2505, 1, Tier::High);
+        let ch_mixed = compute_intent_challenge_cid(
+            meta_mixed_high.request_id,
+            meta_mixed_high.target_resource_id,
+            PRESENTER_DID,
+            Tier::High,
+            &leaf_scope,
+            Some(epoch_cid),
+        )
+        .expect("ch_mixed");
+        let pres_mixed = SignedUserPresenceAttestation::sign_agile(
+            &kp_auth_pq,
+            UserPresenceBody {
+                authenticator: AUTHENTICATOR_DID,
+                subject: PRESENTER_DID,
+                challenge_cid: ch_mixed,
+                attested_at: NOW_TS - 1,
+                user_verified: true,
+            },
+        )
+        .expect("pres_mixed");
+        let mixed_high = CapabilityBundle {
+            chain: vec![d1_hyb, d2_ed],
+            witnesses: vec![w1_pq],
+            history_merkle_root: Some(epoch_cid),
+            presence: Some(pres_mixed),
+        };
+        let mixed_high_out = presenter
+            .invoke_cold(responder.endpoint_id(), meta_mixed_high, &mixed_high)
+            .await
+            .expect("mixed high invoke");
+        assert_eq!(mixed_high_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(
+            mixed_high_out.receipt.deny_reason,
+            Some(DenyReason::InvalidSignature)
+        );
+        assert!(
+            mixed_high_out
+                .receipt
+                .cedar_receipt
+                .diagnostics
+                .iter()
+                .any(|d| d.starts_with("min-sig-alg-unmet")),
+            "expected min-sig-alg-unmet diagnostic, got {:?}",
+            mixed_high_out.receipt.cedar_receipt.diagnostics
+        );
+
+        // 3) `require_pq_root = true` fails closed when active root is classical Ed25519!
+        let classic_fx = TestFixture::new(25);
+        let classic_lookup = MemoryLookup::new();
+        let strict_classic_responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: classic_fx.seed_responder,
+            trust_manifest: classic_fx.manifest.clone(),
+            initial_state: classic_fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(classic_lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy {
+                require_pq_root: true,
+                ..PqEnforcementPolicy::default()
+            },
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn strict classic responder");
+        let classic_presenter = classic_fx
+            .spawn_loopback_node(
+                PRESENTER_DID,
+                classic_fx.seed_presenter,
+                classic_lookup.clone(),
+                vec![],
+            )
+            .await;
+        classic_lookup.add_endpoint_info(strict_classic_responder.endpoint_addr());
+
+        let meta_2506 = InvokeMeta::new(2506, 1, Tier::Low);
+        let root_req_out = classic_presenter
+            .invoke_cold(
+                strict_classic_responder.endpoint_id(),
+                meta_2506.clone(),
+                &classic_fx.bundle_for(&meta_2506),
+            )
+            .await
+            .expect("strict root check");
+        assert_eq!(root_req_out.receipt.decision, DecisionKind::Deny);
+        assert!(
+            root_req_out
+                .receipt
+                .cedar_receipt
+                .diagnostics
+                .iter()
+                .any(|d| d.starts_with("pq-root-required")),
+            "expected pq-root-required diagnostic, got {:?}",
+            root_req_out.receipt.cedar_receipt.diagnostics
+        );
+
+        classic_presenter
+            .shutdown()
+            .await
+            .expect("shutdown classic_presenter");
+        strict_classic_responder
+            .shutdown()
+            .await
+            .expect("shutdown strict_classic_responder");
+        presenter.shutdown().await.expect("shutdown presenter");
+        responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Test 26 (`--features pq-mldsa`): `0x06 CidAnnounce` inside the frozen `256 B` blinded
+/// gossip envelope triggers bounded on-demand QUIC fetch (`DAEMON_ARTIFACT_ALPN`), verifies
+/// `blake3_cid` + `HybridEd25519MlDsa44` signature on a `~2.6 KiB` PQ-signed `SignedRevocation`,
+/// merges into `NodeState.revoked_cids` + `revoked_full_cids`, and blocks subsequent invocations.
+#[cfg(feature = "pq-mldsa")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cid_announce_256b_gossip_delivers_pq_signed_revocation() {
+    timeout(TEST_TIMEOUT, async {
+        let salt = 26u8;
+        let lookup = MemoryLookup::new();
+
+        let kp_root_pq = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt),
+        )
+        .expect("hybrid root");
+        let kp_root_succ = AgileKeypair::from_seed(
+            ROOT_DID,
+            SigAlg::HybridEd25519MlDsa44,
+            deterministic_seed(ROOT_DID, salt + 1),
+        )
+        .expect("hybrid succ");
+
+        let seed_root = deterministic_seed(ROOT_DID, salt + 50);
+        let seed_delegate = deterministic_seed(DELEGATE_DID, salt);
+        let seed_presenter = deterministic_seed(PRESENTER_DID, salt);
+        let seed_responder = deterministic_seed(RESPONDER_DID, salt);
+        let kp_delegate = DaemonKeypair::from_seed(DELEGATE_DID, seed_delegate);
+        let kp_presenter = DaemonKeypair::from_seed(PRESENTER_DID, seed_presenter);
+        let kp_responder = DaemonKeypair::from_seed(RESPONDER_DID, seed_responder);
+
+        let gossip_key =
+            RootTrustManifest::derive_mesh_gossip_key(ROOT_DID, ROOT_TOPIC_TAG, b"pq-rev-26");
+        let succ_comm = compute_successor_commitment_agile(&kp_root_succ.public_key());
+        let mut raw_manifest = RootTrustManifest::new_agile(
+            &kp_root_pq,
+            ROOT_TOPIC_TAG.to_vec(),
+            gossip_key,
+            succ_comm,
+        )
+        .expect("new_agile");
+        for (did, pk, roles) in [
+            (
+                DELEGATE_DID,
+                PublicKeyMaterial::Ed25519(kp_delegate.public_key_bytes()),
+                vec![DeviceRole::Presenter],
+            ),
+            (
+                PRESENTER_DID,
+                PublicKeyMaterial::Ed25519(kp_presenter.public_key_bytes()),
+                vec![DeviceRole::Presenter],
+            ),
+            (
+                RESPONDER_DID,
+                PublicKeyMaterial::Ed25519(kp_responder.public_key_bytes()),
+                vec![DeviceRole::Actuator],
+            ),
+        ] {
+            raw_manifest
+                .enroll_agile(&kp_root_pq, did, pk, roles, NOW_TS - 100)
+                .expect("enroll");
+        }
+        let manifest = raw_manifest.verify().expect("verify manifest");
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"pq-rev-epoch-26");
+        let mut genesis_epoch = EpochHeader {
+            author: ROOT_DID,
+            seq: 0,
+            parents: vec![],
+            witness_countersigs: vec![],
+            timestamp: NOW_TS - 10,
+            root_hash: Hash::from(epoch_cid),
+            sig: Sig {
+                signer: ROOT_DID,
+                payload_hash: Hash::ZERO,
+                tag: 1,
+            },
+        };
+        genesis_epoch.sig.payload_hash = epoch_payload_hash(&genesis_epoch);
+
+        let base_state = NodeState {
+            local_clock: NOW_TS,
+            revoked_cids: vec![],
+            revoked_dids: vec![],
+            trusted_witnesses: vec![],
+            trusted_authenticators: vec![],
+            known_epochs: vec![genesis_epoch],
+            equivocators: vec![],
+            quorum_k: 1,
+            max_chain_depth: 10,
+            radius_cm: 300,
+            max_witness_age_sec: 30,
+            max_presence_age_sec: 60,
+            active_root_epoch: 0,
+            active_manifest_hash: Hash::ZERO,
+            active_successor_commitment: Hash::ONE,
+            root_equivocated: false,
+            recovery_pending: false,
+            recovery_start_epoch: 0,
+            recovery_delay_epochs: 72,
+            current_checkpoint_epoch: 0,
+            last_veto_epoch: None,
+            veto_cooldown_epochs: 24,
+            known_root_manifests: vec![],
+        };
+
+        let pq_policy = PqEnforcementPolicy {
+            require_pq_kem: true,
+            wire_profile: WireProfile::PostQuantum,
+            ..PqEnforcementPolicy::default()
+        };
+
+        let responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: seed_responder,
+            trust_manifest: manifest.clone(),
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn responder");
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let revoker = DaemonNode::spawn(DaemonNodeConfig {
+            did: ROOT_DID,
+            secret_seed: seed_root,
+            trust_manifest: manifest.clone(),
+            initial_state: base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![responder.endpoint_id()],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn revoker");
+        lookup.add_endpoint_info(revoker.endpoint_addr());
+
+        let presenter = DaemonNode::spawn(DaemonNodeConfig {
+            did: PRESENTER_DID,
+            secret_seed: seed_presenter,
+            trust_manifest: manifest,
+            initial_state: base_state,
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy,
+            crypto_provider: None,
+        })
+        .await
+        .expect("spawn presenter");
+        lookup.add_endpoint_info(presenter.endpoint_addr());
+
+        wait_for_neighbor_up(&responder).await;
+        wait_for_neighbor_up(&revoker).await;
+
+        let d1 = SignedDelegation::sign_agile(
+            &kp_root_pq,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: DELEGATE_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                }],
+                not_before: NOW_TS - 3_600,
+                expiry: NOW_TS + 86_400,
+                parent_cid: None,
+            },
+        )
+        .expect("sign d1");
+        let d2 = SignedDelegation::sign(
+            &kp_delegate,
+            DelegationBody {
+                issuer: DELEGATE_DID,
+                audience: PRESENTER_DID,
+                scope: vec![ScopeEntry {
+                    action: 7,
+                    resource_mask: 0x7F,
+                }],
+                not_before: NOW_TS - 3_599,
+                expiry: NOW_TS + 86_399,
+                parent_cid: Some(d1.cid),
+            },
+        )
+        .expect("sign d2");
+        let bundle = CapabilityBundle {
+            chain: vec![d1, d2.clone()],
+            witnesses: vec![],
+            history_merkle_root: Some(epoch_cid),
+            presence: None,
+        };
+
+        // 1) Baseline Tier::Low call succeeds before PQ revocation.
+        let pre_out = presenter
+            .invoke_cold(
+                responder.endpoint_id(),
+                InvokeMeta::new(2601, 1, Tier::Low),
+                &bundle,
+            )
+            .await
+            .expect("baseline invoke");
+        assert_eq!(pre_out.receipt.decision, DecisionKind::Permit);
+
+        // 2) Sign a HybridEd25519MlDsa44 revocation (~2.6 KiB CBOR — far larger than 214 B gossip payload!).
+        let pq_rev = SignedRevocation::sign_agile(
+            &kp_root_pq,
+            RevocationBody {
+                target_cid: Some(d2.cid),
+                target_did: None,
+                issuer: ROOT_DID,
+                timestamp: NOW_TS,
+            },
+        )
+        .expect("sign hybrid PQ revocation");
+        assert!(pq_rev.pq_signature.is_some());
+        let pq_rev_cbor = sim_core::to_dag_cbor(&pq_rev).expect("cbor");
+        assert!(
+            pq_rev_cbor.len() > 2500,
+            "expected PQ revocation > 2500 B, got {}",
+            pq_rev_cbor.len()
+        );
+
+        // Verify the 0x06 CidAnnounce envelope is exact 256 B with zero cleartext artifact CID!
+        let artifact_cid = ArtifactStore::compute_cid(&pq_rev_cbor);
+        let env = revoker
+            .gossip()
+            .seal_delta(&GossipDelta::CidAnnounce {
+                kind: CID_ANNOUNCE_KIND_REVOCATION,
+                root_epoch: None,
+                cid: artifact_cid,
+                byte_len: pq_rev_cbor.len() as u32,
+            })
+            .expect("seal CidAnnounce");
+        let wire = env.to_bytes();
+        assert_eq!(wire.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(wire.len(), 256);
+        assert!(
+            !wire.windows(32).any(|w| w == artifact_cid.as_bytes()),
+            "256 B CidAnnounce envelope must hide artifact CID"
+        );
+
+        // 3) Broadcast via 0x06 CidAnnounce; responder fetches over DAEMON_ARTIFACT_ALPN,
+        //    verifies BLAKE3 CID + HybridEd25519MlDsa44 signature, and revokes d2.cid!
+        let mut version_rx = responder.gossip().subscribe_state_version();
+        let t0 = Instant::now();
+        let announced_cid = revoker
+            .broadcast_pq_revocation(pq_rev)
+            .await
+            .expect("broadcast PQ revocation via 0x06 CidAnnounce");
+        assert_eq!(announced_cid, artifact_cid);
+
+        let target_hash = Hash::from(d2.cid);
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if responder
+                    .state_snapshot()
+                    .revoked_cids
+                    .contains(&target_hash)
+                    && responder.revoked_full_cids_snapshot().contains(&d2.cid)
+                    && responder.gossip().metrics().applied_cid_announces >= 1
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("0x06 CidAnnounce PQ revocation did not converge within 3s");
+        println!(
+            "[loopback_e2e] cid_announce_pq_revocation_ms={:.2} (artifact={} B, gossip=256 B)",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            pq_rev_cbor.len()
+        );
+
+        // 4) Subsequent invocation presenting d2 is immediately denied RevokedCid!
+        let post_out = presenter
+            .invoke_cold(
+                responder.endpoint_id(),
+                InvokeMeta::new(2602, 1, Tier::Low),
+                &bundle,
+            )
+            .await
+            .expect("post-PQ-revocation invoke");
+        assert_eq!(post_out.receipt.decision, DecisionKind::Deny);
+        assert_eq!(post_out.receipt.deny_reason, Some(DenyReason::RevokedCid));
+
+        presenter.shutdown().await.expect("shutdown presenter");
+        revoker.shutdown().await.expect("shutdown revoker");
         responder.shutdown().await.expect("shutdown responder");
     })
     .await

@@ -3,7 +3,7 @@
 //! Uses zero-allocation stack encoders, the CaDiCaL SAT backend
 //! (`#[kani::solver(cadical)]`), and mathematically equivalent universal
 //! symbolic-index equality (`∀ idx < N, a[idx] == b[idx]`) to avoid CBMC's
-//! `<builtin-library-memcmp>` loop unwinding so all 11 harnesses verify
+//! `<builtin-library-memcmp>` loop unwinding so all 13 harnesses verify
 //! exhaustively in seconds.
 
 use crate::envelope::{
@@ -13,7 +13,8 @@ use crate::envelope::{
     pad_plaintext, unpad_plaintext,
 };
 use crate::gossip_codec::{
-    CompactGossipDelta, CompactGossipDeltaBorrowed, DELTA_TAG_ROTATION, GossipCodecError,
+    CID_ANNOUNCE_KIND_MAX, CID_ANNOUNCE_KIND_MIN, CompactGossipDelta, CompactGossipDeltaBorrowed,
+    DELTA_TAG_CID_ANNOUNCE, DELTA_TAG_ROTATION, GossipCodecError, encode_cid_announce_into_slice,
 };
 use crate::leb128::{decode_u64_leb128, encode_u64_leb128_array};
 use crate::session::{
@@ -21,10 +22,12 @@ use crate::session::{
     verify_hydration_blobs,
 };
 use crate::wire_cell::{
-    CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_WARM_BYTES, FRAME_HEADER_BYTES, InvokeMetaBorrowed,
-    MAX_FRAME_BYTES, TAG_COLD_BUNDLE, TAG_WARM_BUNDLE, TierTag, WireCodecError,
-    encode_padded_into_slice, expected_padded_frame_len, select_cell_size,
-    split_padded_tagged_frame, split_raw_tagged_frame,
+    CELL_COLD_BYTES, CELL_MAX_BYTES, CELL_PQ_COLD_BYTES, CELL_PQ_MAX_BYTES, CELL_PQ_WARM_BYTES,
+    CELL_WARM_BYTES, FRAME_HEADER_BYTES, InvokeMetaBorrowed, MAX_FRAME_BYTES, TAG_COLD_BUNDLE,
+    TAG_WARM_BUNDLE, TierTag, WireCodecError, WireProfile, encode_padded_into_slice,
+    expected_padded_frame_len, expected_padded_frame_len_for_profile, select_cell_size,
+    select_cell_size_for_profile, split_padded_tagged_frame,
+    split_padded_tagged_frame_with_profile, split_raw_tagged_frame,
 };
 
 fn any_u7_u64() -> u64 {
@@ -353,13 +356,15 @@ fn proof_gossip_delta_root_variants_roundtrip() {
         unreachable!();
     }
 
+    let mh1: [u8; 32] = kani::any();
+    let mh2: [u8; 32] = kani::any();
     let rf = CompactGossipDelta::RootFault {
         cid,
         is_equivocation: is_eq,
         reporter: 7,
         epoch: 9,
-        manifest_hash1: 11,
-        manifest_hash2: 22,
+        manifest_hash1: mh1,
+        manifest_hash2: mh2,
         root_did: 100,
         timestamp: 99,
         signature: sig,
@@ -384,8 +389,8 @@ fn proof_gossip_delta_root_variants_roundtrip() {
     {
         assert_slice_eq_universal(d_cid, &cid);
         assert_eq!(d_eq, is_eq);
-        assert_eq!(manifest_hash1, 11);
-        assert_eq!(manifest_hash2, 22);
+        assert_slice_eq_universal(manifest_hash1, &mh1);
+        assert_slice_eq_universal(manifest_hash2, &mh2);
         assert_slice_eq_universal(signature, &sig);
     } else {
         unreachable!();
@@ -437,9 +442,9 @@ fn proof_gossip_delta_key_rotation_canonicality() {
         })
     );
 
-    // Top-level decode_compact: unknown delta tags and oversize buffers MUST fail closed.
+    // Top-level decode_compact: unknown delta tags (0 or > 6) and oversize buffers MUST fail closed.
     let bad_tag: u8 = kani::any();
-    kani::assume(bad_tag == 0 || bad_tag > 5);
+    kani::assume(bad_tag == 0 || bad_tag > 6);
     assert_eq!(
         CompactGossipDeltaBorrowed::decode_compact(&[bad_tag]),
         Err(GossipCodecError::UnknownDeltaTag(bad_tag))
@@ -495,8 +500,8 @@ fn proof_gossip_delta_key_rotation_canonicality() {
 }
 
 /// Harness 7c: Exhaustive zero-alloc round-trip bijectivity for `Revocation` (`0x01`)
-/// and `Fault` (`0x02`) non-epoch-tagged compact deltas across 100% symbolic CIDs &
-/// 64-byte signatures plus trailing-byte rejection (completing 5/5 delta tags).
+/// and `Fault` (`0x02`, 256-bit root hashes) non-epoch-tagged compact deltas across
+/// 100% symbolic CIDs, hashes & 64-byte signatures plus trailing-byte rejection.
 #[kani::proof]
 #[kani::solver(cadical)]
 #[kani::unwind(2)]
@@ -549,13 +554,15 @@ fn proof_gossip_delta_revocation_and_fault_roundtrip() {
         Err(GossipCodecError::TrailingBytes(1))
     );
 
+    let rh1: [u8; 32] = kani::any();
+    let rh2: [u8; 32] = kani::any();
     let fault = CompactGossipDelta::Fault {
         cid,
         reporter: 11,
         actor: 22,
         seq: 33,
-        root_hash1: 44,
-        root_hash2: 55,
+        root_hash1: rh1,
+        root_hash2: rh2,
         timestamp: 99,
         signature: sig,
     };
@@ -577,8 +584,8 @@ fn proof_gossip_delta_revocation_and_fault_roundtrip() {
     {
         assert_slice_eq_universal(d_cid, &cid);
         assert_eq!(seq, 33);
-        assert_eq!(root_hash1, 44);
-        assert_eq!(root_hash2, 55);
+        assert_slice_eq_universal(root_hash1, &rh1);
+        assert_slice_eq_universal(root_hash2, &rh2);
         assert_slice_eq_universal(signature, &sig);
     } else {
         unreachable!();
@@ -666,5 +673,221 @@ fn proof_session_automata_linearity_and_hydration_soundness() {
                 unreachable!("Receipt can only be emitted from EchoIssued on RecvEchoResponse");
             }
         }
+    }
+}
+
+/// Harness 9: Exhaustive Post-Quantum `WireProfile` cell-bucket length equivalence
+/// (`warm_low == warm_high == 8192 B`, `cold == 16384 B`, `max == 32768 B`),
+/// strict rejection of `< FRAME_HEADER_BYTES` and `> 32768 B`, `ClassicBle`
+/// non-regression, and fail-closed small-buffer decoding.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(2)]
+fn proof_wire_profile_pq_length_equivalence_and_bounds() {
+    // Profile constants & default invariant.
+    assert_eq!(WireProfile::default(), WireProfile::ClassicBle);
+    assert_eq!(WireProfile::ClassicBle.warm_cell_bytes(), CELL_WARM_BYTES);
+    assert_eq!(WireProfile::ClassicBle.cold_cell_bytes(), CELL_COLD_BYTES);
+    assert_eq!(WireProfile::ClassicBle.max_frame_bytes(), MAX_FRAME_BYTES);
+    assert_eq!(
+        WireProfile::PostQuantum.warm_cell_bytes(),
+        CELL_PQ_WARM_BYTES
+    );
+    assert_eq!(
+        WireProfile::PostQuantum.cold_cell_bytes(),
+        CELL_PQ_COLD_BYTES
+    );
+    assert_eq!(
+        WireProfile::PostQuantum.max_frame_bytes(),
+        CELL_PQ_MAX_BYTES
+    );
+
+    // Exhaustive PostQuantum bucket selection across all tags and lengths <= 65538.
+    let tag: u8 = kani::any();
+    let unpadded_len: usize = kani::any();
+    kani::assume(unpadded_len <= 65538);
+    match select_cell_size_for_profile(WireProfile::PostQuantum, tag, unpadded_len) {
+        Ok(cell) => {
+            assert!(unpadded_len >= FRAME_HEADER_BYTES);
+            assert!(unpadded_len <= CELL_PQ_MAX_BYTES);
+            assert!(
+                cell == CELL_PQ_WARM_BYTES
+                    || cell == CELL_PQ_COLD_BYTES
+                    || cell == CELL_PQ_MAX_BYTES
+            );
+            assert!(cell >= unpadded_len);
+            if tag == TAG_COLD_BUNDLE {
+                if unpadded_len <= CELL_PQ_COLD_BYTES {
+                    assert_eq!(cell, CELL_PQ_COLD_BYTES);
+                } else {
+                    assert_eq!(cell, CELL_PQ_MAX_BYTES);
+                }
+            } else if unpadded_len <= CELL_PQ_WARM_BYTES {
+                assert_eq!(cell, CELL_PQ_WARM_BYTES);
+            } else if unpadded_len <= CELL_PQ_COLD_BYTES {
+                assert_eq!(cell, CELL_PQ_COLD_BYTES);
+            } else {
+                assert_eq!(cell, CELL_PQ_MAX_BYTES);
+            }
+        }
+        Err(WireCodecError::FrameTooShort { len, min }) => {
+            assert!(unpadded_len < FRAME_HEADER_BYTES);
+            assert_eq!(len, unpadded_len);
+            assert_eq!(min, FRAME_HEADER_BYTES);
+        }
+        Err(WireCodecError::FrameTooLarge { size }) => {
+            assert!(unpadded_len > CELL_PQ_MAX_BYTES);
+            assert_eq!(size, unpadded_len);
+        }
+        Err(_) => unreachable!(),
+    }
+
+    // Warm PQ length equivalence across ANY two warm payloads <= 8192 B (warm_low == warm_high == 8192 B).
+    let warm_low_len: u16 = kani::any();
+    let warm_high_len: u16 = kani::any();
+    kani::assume(FRAME_HEADER_BYTES + usize::from(warm_low_len) <= CELL_PQ_WARM_BYTES);
+    kani::assume(FRAME_HEADER_BYTES + usize::from(warm_high_len) <= CELL_PQ_WARM_BYTES);
+    let hdr_low = [
+        TAG_WARM_BUNDLE,
+        (warm_low_len >> 8) as u8,
+        warm_low_len as u8,
+    ];
+    let hdr_high = [
+        TAG_WARM_BUNDLE,
+        (warm_high_len >> 8) as u8,
+        warm_high_len as u8,
+    ];
+    let (_, _, cell_low) = expected_padded_frame_len_for_profile(WireProfile::PostQuantum, hdr_low)
+        .expect("PQ warm low");
+    let (_, _, cell_high) =
+        expected_padded_frame_len_for_profile(WireProfile::PostQuantum, hdr_high)
+            .expect("PQ warm high");
+    assert_eq!(cell_low, CELL_PQ_WARM_BYTES);
+    assert_eq!(cell_low, cell_high);
+
+    // Cold (16384 B), Max (32768 B), and oversize (> 32768 B) header predictions under PostQuantum.
+    let cold_len: u16 = kani::any();
+    kani::assume(FRAME_HEADER_BYTES + usize::from(cold_len) <= CELL_PQ_COLD_BYTES);
+    let hdr_cold = [TAG_COLD_BUNDLE, (cold_len >> 8) as u8, cold_len as u8];
+    let (_, _, cold_cell) =
+        expected_padded_frame_len_for_profile(WireProfile::PostQuantum, hdr_cold)
+            .expect("PQ cold fits 16384 B");
+    assert_eq!(cold_cell, CELL_PQ_COLD_BYTES);
+
+    let max_len: u16 = kani::any();
+    kani::assume(FRAME_HEADER_BYTES + usize::from(max_len) > CELL_PQ_COLD_BYTES);
+    kani::assume(FRAME_HEADER_BYTES + usize::from(max_len) <= CELL_PQ_MAX_BYTES);
+    let hdr_max = [tag, (max_len >> 8) as u8, max_len as u8];
+    let (_, _, max_cell) = expected_padded_frame_len_for_profile(WireProfile::PostQuantum, hdr_max)
+        .expect("PQ max fits 32768 B");
+    assert_eq!(max_cell, CELL_PQ_MAX_BYTES);
+
+    let over_len: u16 = kani::any();
+    kani::assume(FRAME_HEADER_BYTES + usize::from(over_len) > CELL_PQ_MAX_BYTES);
+    let hdr_over = [tag, (over_len >> 8) as u8, over_len as u8];
+    assert_eq!(
+        expected_padded_frame_len_for_profile(WireProfile::PostQuantum, hdr_over),
+        Err(WireCodecError::FrameTooLarge {
+            size: FRAME_HEADER_BYTES + usize::from(over_len),
+        })
+    );
+
+    // ClassicBle non-regression: exact equivalence with legacy functions for all tags/headers.
+    let classic_len: usize = kani::any();
+    kani::assume(classic_len <= 4096);
+    assert_eq!(
+        select_cell_size_for_profile(WireProfile::ClassicBle, tag, classic_len),
+        select_cell_size(tag, classic_len)
+    );
+    let any_hdr: [u8; FRAME_HEADER_BYTES] = kani::any();
+    assert_eq!(
+        expected_padded_frame_len_for_profile(WireProfile::ClassicBle, any_hdr),
+        expected_padded_frame_len(any_hdr)
+    );
+
+    // Small symbolic buffers MUST fail closed (never panic) under PostQuantum split.
+    let small: [u8; 3] = kani::any();
+    let small_len: usize = kani::any();
+    kani::assume(small_len <= 3);
+    assert!(
+        split_padded_tagged_frame_with_profile(WireProfile::PostQuantum, &small[..small_len])
+            .is_err()
+    );
+}
+
+/// Harness 10: Exhaustive zero-panic, zero-overflow, strict partial bijection
+/// (`decode(encode(x)) == Ok(x)` AND `encode(decode(b)) == Ok(b)`) for `0x06 CidAnnounce`.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(4)]
+fn proof_gossip_delta_cid_announce_partial_bijection() {
+    // Part A: Exhaustive forward bijection + encode-side validation across all 256 kinds,
+    // `root_epoch` in `{None, Some(u7)}`, all 2^256 CIDs, and 1..=3-byte LEB128 `byte_len` (0..=u16::MAX).
+    let kind: u8 = kani::any();
+    let has_epoch: bool = kani::any();
+    let root_epoch = if has_epoch { Some(any_u7_u64()) } else { None };
+    let cid: [u8; 32] = kani::any();
+    let byte_len_u16: u16 = kani::any();
+    let byte_len = u32::from(byte_len_u16);
+
+    let mut enc = [0u8; 39];
+    match encode_cid_announce_into_slice(kind, root_epoch, &cid, byte_len, &mut enc) {
+        Ok(enc_len) => {
+            assert!((CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX).contains(&kind));
+            assert!(byte_len >= 1);
+            assert!((36..=39).contains(&enc_len));
+            assert!(enc_len <= BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES);
+            assert_eq!(enc[0], DELTA_TAG_CID_ANNOUNCE);
+
+            let dec = CompactGossipDeltaBorrowed::decode_cid_announce_body(&enc[1..enc_len])
+                .expect("encoded CidAnnounce must decode");
+            assert_eq!(dec.tag(), DELTA_TAG_CID_ANNOUNCE);
+            assert_eq!(dec.root_epoch_tag(), root_epoch);
+            if let CompactGossipDeltaBorrowed::CidAnnounce {
+                kind: d_kind,
+                root_epoch: d_epoch,
+                cid: d_cid,
+                byte_len: d_len,
+            } = dec
+            {
+                assert_eq!(d_kind, kind);
+                assert_eq!(d_epoch, root_epoch);
+                assert_slice_eq_universal(d_cid, &cid);
+                assert_eq!(d_len, byte_len);
+            } else {
+                unreachable!();
+            }
+        }
+        Err(GossipCodecError::InvalidCidAnnounceKind(bad_k)) => {
+            assert_eq!(bad_k, kind);
+            assert!(!(CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX).contains(&kind));
+        }
+        Err(GossipCodecError::InvalidCidAnnounceByteLen(0)) => {
+            assert!((CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX).contains(&kind));
+            assert_eq!(byte_len, 0);
+        }
+        Err(_) => unreachable!(),
+    }
+
+    // Part B: Exhaustive backward canonicality `decode(b) == Ok(x) => encode(x) == b`
+    // over arbitrary symbolic body bytes covering None & Some(epoch), invalid kinds (0, 7..=255),
+    // invalid flags (2..=255), truncation, 0 rejection, non-canonical LEB128, and trailing bytes.
+    let raw: [u8; 37] = kani::any();
+    let raw_len: usize = kani::any();
+    kani::assume(raw_len <= 37);
+    kani::assume(raw_len < 3 || raw[1] != 0x01 || (raw[2] & 0x80) == 0);
+    if let Ok(CompactGossipDeltaBorrowed::CidAnnounce {
+        kind: d_kind,
+        root_epoch: d_epoch,
+        cid: d_cid,
+        byte_len: d_len,
+    }) = CompactGossipDeltaBorrowed::decode_cid_announce_body(&raw[..raw_len])
+    {
+        let mut rebuf = [0u8; 39];
+        let relen = encode_cid_announce_into_slice(d_kind, d_epoch, d_cid, d_len, &mut rebuf)
+            .expect("decoded canonical CidAnnounce must re-encode");
+        assert_eq!(rebuf[0], DELTA_TAG_CID_ANNOUNCE);
+        assert_eq!(relen - 1, raw_len);
+        assert_slice_eq_universal(&rebuf[1..relen], &raw[..raw_len]);
     }
 }

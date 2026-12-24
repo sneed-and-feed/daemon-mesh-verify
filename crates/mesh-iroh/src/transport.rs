@@ -107,10 +107,25 @@ pub async fn bind_offline_endpoint(
     mode: TransportMode,
     adapter_hook: Option<Arc<dyn TransportAdapterHook>>,
 ) -> Result<BoundTransport, TransportError> {
+    bind_offline_endpoint_with_crypto_provider(secret_key, mode, adapter_hook, None).await
+}
+
+/// Bind a strictly offline Iroh 1.7 `Endpoint` with an optional custom `rustls::crypto::CryptoProvider`
+/// (e.g., `pq_only_crypto_provider()` for zero-downgrade `X25519MLKEM768` enforcement).
+pub async fn bind_offline_endpoint_with_crypto_provider(
+    secret_key: SecretKey,
+    mode: TransportMode,
+    adapter_hook: Option<Arc<dyn TransportAdapterHook>>,
+    crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+) -> Result<BoundTransport, TransportError> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
         .relay_mode(RelayMode::Disabled)
         .addr_filter(AddrFilter::ip_only());
+
+    if let Some(provider) = crypto_provider {
+        builder = builder.crypto_provider(provider);
+    }
 
     if let Some(hook) = adapter_hook {
         builder = hook.configure_builder(builder)?;

@@ -361,6 +361,20 @@ impl KeyRotationLedger {
     pub fn observed_new_pubkey(&self, did: Did, seq: u64) -> Option<[u8; 32]> {
         self.observed.get(&(did, seq)).map(|o| o.new_pubkey)
     }
+
+    /// Snapshot all recorded per-DID monotonic key rotation sequence numbers.
+    #[must_use]
+    pub fn all_seqs(&self) -> BTreeMap<Did, u64> {
+        self.rotation_seq.clone()
+    }
+
+    /// Monotonically restore a persisted key rotation sequence number for `did` on durable reboot.
+    pub fn restore_seq(&mut self, did: Did, seq: u64) {
+        let entry = self.rotation_seq.entry(did).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
 }
 
 /// Check whether `record` carries a valid root recovery signature under the configured `root_did`.

@@ -3,16 +3,18 @@
 //! Uses zero-allocation stack encoders, the CaDiCaL SAT backend
 //! (`#[kani::solver(cadical)]`), and mathematically equivalent universal
 //! symbolic-index equality (`∀ idx < N, a[idx] == b[idx]`) to avoid CBMC's
-//! `<builtin-library-memcmp>` loop unwinding so all 14 harnesses verify
+//! `<builtin-library-memcmp>` loop unwinding so all 15 harnesses verify
 //! exhaustively in seconds.
 
 use crate::envelope::{
     BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
     BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_RATCHET_AAD_BYTES,
-    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
-    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, ct_eq_32,
-    encode_ratchet_nonce, epoch_aad_bytes, epoch_step_aad_bytes, extract_ratchet_salt_from_nonce,
-    extract_ratchet_step_from_nonce, pad_plaintext, unpad_plaintext,
+    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_SENDER_SALT_BYTES,
+    BLINDED_GOSSIP_SENDER_TAG_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_4, ct_eq_16,
+    ct_eq_32, encode_ratchet_nonce, encode_sender_ratchet_nonce, epoch_aad_bytes,
+    epoch_step_aad_bytes, extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
+    extract_sender_salt_from_nonce, extract_sender_tag_from_nonce, pad_plaintext, unpad_plaintext,
 };
 use crate::gossip_codec::{
     CID_ANNOUNCE_KIND_GOSSIP_REKEY, CID_ANNOUNCE_KIND_MAX, CID_ANNOUNCE_KIND_MIN,
@@ -964,4 +966,59 @@ fn proof_ratchet_nonce_and_epoch_step_aad_bijection() {
         j += 1;
     }
     assert_eq!(ct_eq_32(&a32, &b32), eq32);
+}
+
+/// Harness 12: Exhaustive Option A v2 24-byte sender-ratchet nonce bijection
+/// (`4 B BE step || 4 B blinded sender tag || 16 B salt`), exact compatibility
+/// with `extract_ratchet_step_from_nonce` and `extract_ratchet_salt_from_nonce`,
+/// and exact equivalence of branchless `ct_eq_4` against byte equality across
+/// all symbolic `[u8; 4]` pairs.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(6)]
+fn proof_sender_ratchet_nonce_and_ct_eq_4_bijection() {
+    assert_eq!(BLINDED_GOSSIP_SENDER_TAG_BYTES, 4);
+    assert_eq!(BLINDED_GOSSIP_SENDER_SALT_BYTES, 16);
+    assert_eq!(
+        4 + BLINDED_GOSSIP_SENDER_TAG_BYTES + BLINDED_GOSSIP_SENDER_SALT_BYTES,
+        BLINDED_GOSSIP_NONCE_BYTES
+    );
+
+    // Part A: Forward bijection for Option A v2 24-byte sender-ratchet nonce.
+    let step: u32 = kani::any();
+    let tag: [u8; BLINDED_GOSSIP_SENDER_TAG_BYTES] = kani::any();
+    let salt: [u8; BLINDED_GOSSIP_SENDER_SALT_BYTES] = kani::any();
+    let nonce = encode_sender_ratchet_nonce(step, tag, salt);
+    assert_eq!(nonce.len(), BLINDED_GOSSIP_NONCE_BYTES);
+    assert_eq!(extract_ratchet_step_from_nonce(&nonce), step);
+    let extracted_tag = extract_sender_tag_from_nonce(&nonce);
+    assert_slice_eq_universal(&extracted_tag, &tag);
+    let extracted_salt = extract_sender_salt_from_nonce(&nonce);
+    assert_slice_eq_universal(&extracted_salt, &salt);
+
+    // Exact compatibility with v1 20-byte salt extraction (`v1_salt == tag || salt`).
+    let v1_salt = extract_ratchet_salt_from_nonce(&nonce);
+    assert_slice_eq_universal(&v1_salt[..BLINDED_GOSSIP_SENDER_TAG_BYTES], &tag);
+    assert_slice_eq_universal(&v1_salt[BLINDED_GOSSIP_SENDER_TAG_BYTES..], &salt);
+
+    // Part B: Backward bijection over arbitrary symbolic 24-byte nonces.
+    let raw_nonce: [u8; BLINDED_GOSSIP_NONCE_BYTES] = kani::any();
+    let raw_step = extract_ratchet_step_from_nonce(&raw_nonce);
+    let raw_tag = extract_sender_tag_from_nonce(&raw_nonce);
+    let raw_salt = extract_sender_salt_from_nonce(&raw_nonce);
+    let reencoded = encode_sender_ratchet_nonce(raw_step, raw_tag, raw_salt);
+    assert_slice_eq_universal(&reencoded, &raw_nonce);
+
+    // Part C: Exact equivalence of branchless `ct_eq_4` against byte equality.
+    let a4: [u8; 4] = kani::any();
+    let b4: [u8; 4] = kani::any();
+    let mut eq4 = true;
+    let mut i = 0usize;
+    while i < 4 {
+        if a4[i] != b4[i] {
+            eq4 = false;
+        }
+        i += 1;
+    }
+    assert_eq!(ct_eq_4(&a4, &b4), eq4);
 }

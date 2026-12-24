@@ -92,6 +92,14 @@ pub struct ScopeEntry {
     pub resource_mask: u64,
 }
 
+/// Security tier of an intent request mirroring `sim_core::types::Tier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Low,
+    Medium,
+    High,
+}
+
 /// Canonical authorization denial reasons mirroring `sim_core::types::DenyReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenyReason {
@@ -877,6 +885,54 @@ pub fn recovery_window_active(st: &KernelState) -> (active: bool)
     }
 }
 
+/// Owner-root guard check mirroring `sim_core::kernel::validate_root_state` across all tiers.
+pub fn validate_root_state(
+    st: &KernelState,
+    tier: Tier,
+    manifest_epoch: u64,
+    intent_root_epoch: u64,
+) -> (reason: Option<DenyReason>)
+    ensures
+        (tier == Tier::High && st.root_equivocated) ==> reason.is_some(),
+        (tier == Tier::High && spec_recovery_window_active(*st)) ==> reason.is_some(),
+        reason.is_none() ==> (
+            manifest_epoch == st.active_root_epoch
+                && intent_root_epoch <= st.active_root_epoch
+                && (tier == Tier::High ==> (
+                    !st.root_equivocated
+                        && !spec_recovery_window_active(*st)
+                        && intent_root_epoch == st.active_root_epoch
+                ))
+        ),
+{
+    if manifest_epoch < st.active_root_epoch {
+        Some(DenyReason::RootEpochRollback)
+    } else if manifest_epoch > st.active_root_epoch {
+        Some(DenyReason::StaleRootManifest)
+    } else {
+        match tier {
+            Tier::High => {
+                if st.root_equivocated {
+                    Some(DenyReason::RootEquivocation)
+                } else if recovery_window_active(st) {
+                    Some(DenyReason::RecoveryPending)
+                } else if intent_root_epoch != st.active_root_epoch {
+                    Some(DenyReason::StaleRootManifest)
+                } else {
+                    None
+                }
+            }
+            Tier::Low | Tier::Medium => {
+                if intent_root_epoch > st.active_root_epoch {
+                    Some(DenyReason::StaleRootManifest)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// High-tier owner-root guard check mirroring `sim_core::kernel::validate_root_state` (`Tier::High`).
 pub fn validate_root_state_high(
     st: &KernelState,
@@ -893,18 +949,104 @@ pub fn validate_root_state_high(
                 && intent_root_epoch == st.active_root_epoch
         ),
 {
-    if manifest_epoch < st.active_root_epoch {
-        Some(DenyReason::RootEpochRollback)
-    } else if manifest_epoch > st.active_root_epoch {
-        Some(DenyReason::StaleRootManifest)
-    } else if st.root_equivocated {
-        Some(DenyReason::RootEquivocation)
-    } else if recovery_window_active(st) {
-        Some(DenyReason::RecoveryPending)
-    } else if intent_root_epoch != st.active_root_epoch {
-        Some(DenyReason::StaleRootManifest)
-    } else {
-        None
+    validate_root_state(st, Tier::High, manifest_epoch, intent_root_epoch)
+}
+
+/// Executable pure all-tier admission guard kernel mirroring `sim_core::kernel::admit`
+/// across `Tier::Low`, `Tier::Medium`, and `Tier::High`.
+pub fn admit_guards(st: &KernelState, tier: Tier, req: &HighTierRequest) -> (decision: Decision)
+    ensures
+        // 1. Revocation fail-closed for arbitrary chain length N across all tiers:
+        (exists|i: int|
+            0 <= i < req.chain@.len()
+                && spec_contains_hash(st.revoked_cids@, (#[trigger] req.chain@[i]).cid))
+            ==> decision != Decision::Permit,
+        // 2. Root equivocation freeze on High tier:
+        (tier == Tier::High && st.root_equivocated) ==> decision != Decision::Permit,
+        // 3. Recovery challenge window freeze on High tier:
+        (tier == Tier::High && spec_recovery_window_active(*st)) ==> decision != Decision::Permit,
+        // 4. Full Permit soundness across all tiers:
+        decision == Decision::Permit ==> (
+            req.chain@.len() >= 1
+                && req.manifest_epoch == st.active_root_epoch
+                && req.intent_root_epoch <= st.active_root_epoch
+                && !req.policy_forbid_flag
+                && spec_scope_sub(req.chain@[req.chain@.len() - 1].scope@, req.chain@[0].scope@)
+                && spec_scope_sub(req.required_scope@, req.chain@[0].scope@)
+                && (forall|i: int|
+                    0 <= i < req.chain@.len()
+                        ==> !spec_contains_hash(st.revoked_cids@, (#[trigger] req.chain@[i]).cid))
+                && (tier != Tier::Low ==> req.causal_anchor_resolved)
+                && (tier == Tier::High ==> (
+                    !st.root_equivocated
+                        && !spec_recovery_window_active(*st)
+                        && req.intent_root_epoch == st.active_root_epoch
+                        && st.quorum_k > 0
+                        && req.qualified_witness_count >= st.quorum_k
+                ))
+        ),
+{
+    if let Some(reason) = validate_chain(
+        st,
+        req.chain.as_slice(),
+        req.invoker,
+        req.required_scope.as_slice(),
+        req.now,
+    ) {
+        return Decision::Deny(reason);
+    }
+    match tier {
+        Tier::Low => {
+            if let Some(reason) =
+                validate_root_state(st, Tier::Low, req.manifest_epoch, req.intent_root_epoch)
+            {
+                Decision::Deny(reason)
+            } else if req.policy_forbid_flag {
+                Decision::Deny(DenyReason::PolicyForbid)
+            } else {
+                Decision::Permit
+            }
+        }
+        Tier::Medium => {
+            if !req.causal_anchor_resolved {
+                Decision::Deny(DenyReason::MissingCausalAnchor)
+            } else if let Some(reason) =
+                validate_root_state(st, Tier::Medium, req.manifest_epoch, req.intent_root_epoch)
+            {
+                Decision::Deny(reason)
+            } else if req.policy_forbid_flag {
+                Decision::Deny(DenyReason::PolicyForbid)
+            } else {
+                Decision::Permit
+            }
+        }
+        Tier::High => {
+            if !req.causal_anchor_resolved {
+                return Decision::Deny(DenyReason::MissingCausalAnchor);
+            }
+            if st.quorum_k == 0 {
+                return Decision::Deny(DenyReason::InsufficientWitnessQuorum);
+            }
+            if let Some(reason) = req.witness_guard_error {
+                return Decision::Deny(reason);
+            }
+            if req.qualified_witness_count < st.quorum_k {
+                return Decision::Deny(DenyReason::InsufficientWitnessQuorum);
+            }
+            if let Some(reason) = req.presence_guard_error {
+                return Decision::Deny(reason);
+            }
+            if let Some(reason) =
+                validate_root_state(st, Tier::High, req.manifest_epoch, req.intent_root_epoch)
+            {
+                return Decision::Deny(reason);
+            }
+            if req.policy_forbid_flag {
+                Decision::Deny(DenyReason::PolicyForbid)
+            } else {
+                Decision::Permit
+            }
+        }
     }
 }
 
@@ -945,38 +1087,7 @@ pub fn admit_high_tier_guards(st: &KernelState, req: &HighTierRequest) -> (decis
                         ==> !spec_contains_hash(st.revoked_cids@, (#[trigger] req.chain@[i]).cid))
         ),
 {
-    if let Some(reason) = validate_chain(
-        st,
-        req.chain.as_slice(),
-        req.invoker,
-        req.required_scope.as_slice(),
-        req.now,
-    ) {
-        return Decision::Deny(reason);
-    }
-    if !req.causal_anchor_resolved {
-        return Decision::Deny(DenyReason::MissingCausalAnchor);
-    }
-    if st.quorum_k == 0 {
-        return Decision::Deny(DenyReason::InsufficientWitnessQuorum);
-    }
-    if let Some(reason) = req.witness_guard_error {
-        return Decision::Deny(reason);
-    }
-    if req.qualified_witness_count < st.quorum_k {
-        return Decision::Deny(DenyReason::InsufficientWitnessQuorum);
-    }
-    if let Some(reason) = req.presence_guard_error {
-        return Decision::Deny(reason);
-    }
-    if let Some(reason) = validate_root_state_high(st, req.manifest_epoch, req.intent_root_epoch) {
-        return Decision::Deny(reason);
-    }
-    if req.policy_forbid_flag {
-        Decision::Deny(DenyReason::PolicyForbid)
-    } else {
-        Decision::Permit
-    }
+    admit_guards(st, Tier::High, req)
 }
 
 // ===========================================================================

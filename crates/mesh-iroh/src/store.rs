@@ -1,0 +1,882 @@
+//! Crash-safe durable security state persistence and hardware-counter rollback sealing
+//! for `mesh-iroh` daemons.
+//!
+//! Security invariants:
+//! - `#![forbid(unsafe_code)]`, pure `std::fs` + canonical DAG-CBOR (`sim_core::{to_dag_cbor,
+//!   from_dag_cbor}`) + `blake3` (zero additional crate dependencies).
+//! - Deterministic ordered maps/sets (`BTreeMap` / `BTreeSet` only; zero `HashMap`/`HashSet`).
+//! - Append-only BLAKE3-chained journal (`journal.cbor`, `[len: u32 BE][cbor][chain_hash: 32 B]`)
+//!   flushed via `sync_data()` on every security-state mutation, with clean torn-tail partial-write
+//!   recovery and fail-closed `StoreError::JournalHashMismatch` on committed-frame tampering.
+//! - Atomic checkpoint replacement (`checkpoint.cbor.tmp -> sync_all() -> rename("checkpoint.cbor")`)
+//!   sealed by a `&dyn SignerBackend` (`RollbackSeal`) over canonical DAG-CBOR with
+//!   `DOMAIN_DURABLE_ROLLBACK_SEAL`.
+//! - Strict rollback rejection: reopening a stale snapshot whose `seal.hardware_sign_counter <
+//!   min_hw_counter` fails closed with `StoreError::RollbackDetected`.
+//! - Forward-secrecy hygiene: `DurableGossipState` NEVER persists unratcheted epoch-root keys or
+//!   unratcheted `k_0` chain keys (`send_chain_key` is only persisted when `send_step > 0`;
+//!   per-sender `chain_key` is only persisted when `chain_step > 0`; skipped step `0` is never
+//!   persisted), and all in-memory key copies implement `ZeroizeOnDrop`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sim_core::{
+    Cid, Did, PublicKeyMaterial, SignatureMaterial, SignerBackend, WireError, blake3_cid,
+    from_dag_cbor, to_dag_cbor, verify_agile_raw,
+};
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::gossip::GossipKeyMode;
+
+/// Canonical domain separation prefix for signing [`RollbackSeal`] checkpoint digests.
+pub const DOMAIN_DURABLE_ROLLBACK_SEAL: &[u8] = b"daemon-mesh/durable-rollback-seal/v1";
+
+/// Canonical domain separation prefix for content-addressing [`DurableSecuritySnapshot`].
+pub const DOMAIN_DURABLE_SNAPSHOT_DIGEST: &[u8] = b"daemon-mesh/durable-snapshot-digest/v1";
+
+/// Domain separation context for BLAKE3 journal chain-hash derivation.
+pub const DOMAIN_DURABLE_JOURNAL_CHAIN: &str = "daemon-mesh/durable-journal-chain/v1";
+
+/// Append-only hash-chained security journal filename.
+pub const JOURNAL_FILENAME: &str = "journal.cbor";
+
+/// Atomic rollback-sealed checkpoint filename.
+pub const CHECKPOINT_FILENAME: &str = "checkpoint.cbor";
+
+/// Temporary staging filename used for atomic checkpoint rename.
+pub const CHECKPOINT_TMP_FILENAME: &str = "checkpoint.cbor.tmp";
+
+/// Strict upper bound (1 MiB) on any single serialized journal entry to prevent OOM on corrupt headers.
+pub const MAX_JOURNAL_ENTRY_BYTES: usize = 1_048_576;
+
+mod serde_bytes_32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let buf: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
+        buf.as_slice()
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(buf.len(), &"exactly 32 bytes"))
+    }
+}
+
+mod serde_opt_bytes_32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<[u8; 32]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(bytes) => serializer.serialize_some(&serde_bytes::Bytes::new(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        let opt: Option<serde_bytes::ByteBuf> = Option::deserialize(deserializer)?;
+        match opt {
+            None => Ok(None),
+            Some(buf) => {
+                let arr: [u8; 32] = buf.as_slice().try_into().map_err(|_| {
+                    serde::de::Error::invalid_length(buf.len(), &"exactly 32 bytes")
+                })?;
+                Ok(Some(arr))
+            }
+        }
+    }
+}
+
+mod serde_skipped_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<u32, [u8; 32]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let encoded: BTreeMap<u32, serde_bytes::ByteBuf> = map
+            .iter()
+            .map(|(&step, bytes)| (step, serde_bytes::ByteBuf::from(bytes.as_slice())))
+            .collect();
+        encoded.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u32, [u8; 32]>, D::Error> {
+        let decoded: BTreeMap<u32, serde_bytes::ByteBuf> = Deserialize::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (step, buf) in decoded {
+            let arr: [u8; 32] = buf
+                .as_slice()
+                .try_into()
+                .map_err(|_| serde::de::Error::invalid_length(buf.len(), &"exactly 32 bytes"))?;
+            out.insert(step, arr);
+        }
+        Ok(out)
+    }
+}
+
+/// Errors surfaced by [`DurableNodeStore`] persistence, verification, and rollback protection.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("durable store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("durable store DAG-CBOR codec error: {0}")]
+    Cbor(#[from] WireError),
+    #[error("durable store rollback seal verification failed: {0}")]
+    InvalidSeal(String),
+    #[error("durable store journal BLAKE3 chain hash mismatch at sequence {seq}")]
+    JournalHashMismatch { seq: u64 },
+    #[error(
+        "durable store rollback detected: persisted counter {persisted_counter} < required minimum {required_min_counter}"
+    )]
+    RollbackDetected {
+        persisted_counter: u64,
+        required_min_counter: u64,
+    },
+}
+
+/// Durable per-sender receive ratchet state storing ONLY advanced chain keys (`chain_step > 0`),
+/// monotonic `floor`, `consumed_steps`, and skipped keys strictly for `step > 0` (NEVER `k_0`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableRecvRatchetState {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_bytes_32"
+    )]
+    pub chain_key: Option<[u8; 32]>,
+    pub chain_step: u32,
+    pub floor: u32,
+    pub consumed_steps: BTreeSet<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_skipped_map"
+    )]
+    pub skipped_keys: BTreeMap<u32, [u8; 32]>,
+}
+
+impl Zeroize for DurableRecvRatchetState {
+    fn zeroize(&mut self) {
+        if let Some(ref mut k) = self.chain_key {
+            k.zeroize();
+        }
+        self.chain_key = None;
+        for key in self.skipped_keys.values_mut() {
+            key.zeroize();
+        }
+        self.skipped_keys.clear();
+    }
+}
+
+impl Drop for DurableRecvRatchetState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DurableRecvRatchetState {}
+
+/// Durable forward-secret gossip ratchet state storing ONLY advanced ratcheted chains and
+/// per-sender `floor`/`consumed_steps` (NEVER unratcheted `k_0` or `epoch_root`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableGossipState {
+    pub mode: GossipKeyMode,
+    pub active_epoch: u64,
+    pub rekey_gen: u64,
+    /// Present ONLY when `send_step > 0`; `None` whenever the send chain is still at `k_0`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_bytes_32"
+    )]
+    pub send_chain_key: Option<[u8; 32]>,
+    pub send_step: u32,
+    /// Per-sender advanced receive ratchet state (only peers with advanced steps or consumption).
+    pub recv_chains: BTreeMap<Did, DurableRecvRatchetState>,
+}
+
+impl Zeroize for DurableGossipState {
+    fn zeroize(&mut self) {
+        if let Some(ref mut k) = self.send_chain_key {
+            k.zeroize();
+        }
+        self.send_chain_key = None;
+        for entry in self.recv_chains.values_mut() {
+            entry.zeroize();
+        }
+        self.recv_chains.clear();
+    }
+}
+
+impl Drop for DurableGossipState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DurableGossipState {}
+
+/// Durable snapshot of a daemon's monotonic security state persisted atomically in `checkpoint.cbor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableSecuritySnapshot {
+    pub root_epoch: u64,
+    pub current_checkpoint_epoch: u64,
+    pub revoked_cids: BTreeSet<Cid>,
+    #[serde(default)]
+    pub revoked_dids: BTreeSet<Did>,
+    pub quarantined_dids: BTreeSet<Did>,
+    pub key_rotation_seqs: BTreeMap<Did, u64>,
+    pub gossip_state: DurableGossipState,
+}
+
+impl DurableSecuritySnapshot {
+    /// Compute the canonical domain-separated BLAKE3 digest (`Cid`) of this snapshot.
+    pub fn digest(&self) -> Result<Cid, StoreError> {
+        let cbor = to_dag_cbor(self)?;
+        Ok(blake3_cid(DOMAIN_DURABLE_SNAPSHOT_DIGEST, &cbor))
+    }
+}
+
+impl Zeroize for DurableSecuritySnapshot {
+    fn zeroize(&mut self) {
+        self.gossip_state.zeroize();
+    }
+}
+
+impl Drop for DurableSecuritySnapshot {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DurableSecuritySnapshot {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RollbackSealBody {
+    journal_seq: u64,
+    hardware_sign_counter: u64,
+    state_digest: Cid,
+    signer_did: Did,
+}
+
+/// Cryptographic rollback seal binding `(journal_seq, hardware_sign_counter, state_digest, signer_did)`
+/// signed via any [`SignerBackend`] (including non-exportable hardware enclaves) with
+/// [`DOMAIN_DURABLE_ROLLBACK_SEAL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackSeal {
+    pub journal_seq: u64,
+    pub hardware_sign_counter: u64,
+    pub state_digest: Cid,
+    pub signer_did: Did,
+    pub signature: SignatureMaterial,
+}
+
+impl RollbackSeal {
+    /// Sign a fresh [`RollbackSeal`] over `(journal_seq, hardware_sign_counter, state_digest, signer_did)`.
+    ///
+    /// For hardware-backed signers (`hardware_attestation().is_some()`), binds the post-sign
+    /// monotonic enclave counter (`att.sign_counter + 1`) so that after `sign_raw` succeeds,
+    /// `seal.hardware_sign_counter == signer.hardware_attestation().unwrap().sign_counter`.
+    pub fn sign(
+        signer: &dyn SignerBackend,
+        journal_seq: u64,
+        state_digest: Cid,
+    ) -> Result<Self, StoreError> {
+        let hardware_sign_counter = match signer.hardware_attestation() {
+            Some(att) => att.sign_counter.saturating_add(1),
+            None => journal_seq,
+        };
+        let signer_did = signer.did();
+        let body = RollbackSealBody {
+            journal_seq,
+            hardware_sign_counter,
+            state_digest,
+            signer_did,
+        };
+        let body_cbor = to_dag_cbor(&body)?;
+        let signature = signer
+            .sign_raw(DOMAIN_DURABLE_ROLLBACK_SEAL, &body_cbor)
+            .map_err(|e| StoreError::InvalidSeal(e.to_string()))?;
+        Ok(Self {
+            journal_seq,
+            hardware_sign_counter,
+            state_digest,
+            signer_did,
+            signature,
+        })
+    }
+
+    /// Verify the cryptographic signature against `verify_pk`, check `state_digest` equality,
+    /// and enforce `self.hardware_sign_counter >= min_hw_counter` (failing closed with
+    /// [`StoreError::RollbackDetected`] on stale state).
+    pub fn verify(
+        &self,
+        verify_pk: &PublicKeyMaterial,
+        expected_state_digest: Cid,
+        min_hw_counter: u64,
+    ) -> Result<(), StoreError> {
+        if self.state_digest != expected_state_digest {
+            return Err(StoreError::InvalidSeal(
+                "rollback seal state_digest does not match checkpoint snapshot".to_owned(),
+            ));
+        }
+        let body = RollbackSealBody {
+            journal_seq: self.journal_seq,
+            hardware_sign_counter: self.hardware_sign_counter,
+            state_digest: self.state_digest,
+            signer_did: self.signer_did,
+        };
+        let body_cbor = to_dag_cbor(&body)?;
+        verify_agile_raw(
+            verify_pk,
+            DOMAIN_DURABLE_ROLLBACK_SEAL,
+            &body_cbor,
+            &self.signature,
+        )
+        .map_err(|e| StoreError::InvalidSeal(e.to_string()))?;
+
+        if self.hardware_sign_counter < min_hw_counter {
+            return Err(StoreError::RollbackDetected {
+                persisted_counter: self.hardware_sign_counter,
+                required_min_counter: min_hw_counter,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// On-disk atomic checkpoint envelope persisted in `checkpoint.cbor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedCheckpoint {
+    pub snapshot: DurableSecuritySnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<RollbackSeal>,
+    pub journal_seq: u64,
+    #[serde(with = "serde_bytes_32")]
+    pub journal_chain_hash: [u8; 32],
+}
+
+/// Append-only journal record written to `journal.cbor`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "entry", content = "payload", rename_all = "camelCase")]
+pub enum DurableJournalEntry {
+    SetRootEpoch(u64),
+    SetCheckpointEpoch(u64),
+    AddRevocation(Cid),
+    AddRevokedDid(Did),
+    QuarantineDid(Did),
+    AdvanceKeyRotation { did: Did, seq: u64 },
+    ConsumeRatchetStep { sender: Did, step: u32 },
+    Checkpoint(DurableSecuritySnapshot),
+}
+
+/// Recovery telemetry reported by [`DurableNodeStore::open`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DurableRecoveryStats {
+    pub loaded_checkpoint: bool,
+    pub replayed_tail_entries: usize,
+    pub journal_seq: u64,
+    pub persisted_hw_counter: u64,
+    pub torn_tail_bytes_truncated: usize,
+}
+
+/// State recovered from disk on [`DurableNodeStore::open`].
+#[derive(Debug, Clone)]
+pub struct RecoveredState {
+    pub checkpoint: Option<DurableSecuritySnapshot>,
+    pub tail_entries: Vec<DurableJournalEntry>,
+    pub stats: DurableRecoveryStats,
+}
+
+fn compute_journal_chain_hash(prev_hash: &[u8; 32], seq: u64, cbor_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(DOMAIN_DURABLE_JOURNAL_CHAIN);
+    hasher.update(prev_hash);
+    hasher.update(&seq.to_be_bytes());
+    hasher.update(&(cbor_bytes.len() as u32).to_be_bytes());
+    hasher.update(cbor_bytes);
+    *hasher.finalize().as_bytes()
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Crash-safe append-only journal + atomic rollback-sealed checkpoint store backed by `std::fs`.
+#[derive(Debug)]
+pub struct DurableNodeStore {
+    dir: PathBuf,
+    journal_path: PathBuf,
+    checkpoint_path: PathBuf,
+    checkpoint_tmp_path: PathBuf,
+    journal_file: File,
+    journal_seq: u64,
+    chain_hash: [u8; 32],
+    persisted_hw_counter: u64,
+}
+
+impl DurableNodeStore {
+    /// Open or initialize a crash-safe durable store at `dir`.
+    ///
+    /// - Verifies `checkpoint.cbor` (if present) against `verify_pk` and `min_hw_counter`.
+    ///   Fails closed with [`StoreError::RollbackDetected`] if `min_hw_counter > 0` and either
+    ///   `checkpoint.cbor` is missing or `seal.hardware_sign_counter < min_hw_counter`.
+    /// - Walks `journal.cbor` validating every committed frame's BLAKE3 chain hash.
+    /// - Cleanly recovers from torn-tail partial writes by truncating corrupt/incomplete trailing
+    ///   bytes back to the last valid frame boundary (`sync_data()`), while rejecting tampered
+    ///   complete frames with [`StoreError::JournalHashMismatch`].
+    pub fn open(
+        dir: impl AsRef<Path>,
+        verify_pk: Option<&PublicKeyMaterial>,
+        min_hw_counter: u64,
+    ) -> Result<(Self, RecoveredState), StoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let journal_path = dir.join(JOURNAL_FILENAME);
+        let checkpoint_path = dir.join(CHECKPOINT_FILENAME);
+        let checkpoint_tmp_path = dir.join(CHECKPOINT_TMP_FILENAME);
+
+        // Step 1: Load and verify atomic checkpoint if present.
+        let sealed_checkpoint: Option<SealedCheckpoint> = if checkpoint_path.exists() {
+            let raw = fs::read(&checkpoint_path)?;
+            let ckpt: SealedCheckpoint = from_dag_cbor(&raw)?;
+            let snapshot_digest = ckpt.snapshot.digest()?;
+            if let Some(pk) = verify_pk {
+                let seal = ckpt.seal.as_ref().ok_or_else(|| {
+                    StoreError::InvalidSeal(
+                        "checkpoint.cbor is missing required RollbackSeal".to_owned(),
+                    )
+                })?;
+                if seal.journal_seq != ckpt.journal_seq {
+                    return Err(StoreError::InvalidSeal(format!(
+                        "seal journal_seq {} does not match checkpoint journal_seq {}",
+                        seal.journal_seq, ckpt.journal_seq
+                    )));
+                }
+                seal.verify(pk, snapshot_digest, min_hw_counter)?;
+            } else if min_hw_counter > 0 {
+                let persisted_counter = ckpt.seal.as_ref().map_or(0, |s| s.hardware_sign_counter);
+                if persisted_counter < min_hw_counter {
+                    return Err(StoreError::RollbackDetected {
+                        persisted_counter,
+                        required_min_counter: min_hw_counter,
+                    });
+                }
+            }
+            Some(ckpt)
+        } else {
+            if min_hw_counter > 0 {
+                return Err(StoreError::RollbackDetected {
+                    persisted_counter: 0,
+                    required_min_counter: min_hw_counter,
+                });
+            }
+            None
+        };
+
+        let persisted_hw_counter = sealed_checkpoint
+            .as_ref()
+            .and_then(|c| c.seal.as_ref())
+            .map_or(0, |s| s.hardware_sign_counter);
+
+        // Step 2: Walk journal.cbor, verify BLAKE3 hash chain, and recover any torn tail.
+        let mut seq: u64 = 0;
+        let mut chain_hash = [0u8; 32];
+        let mut ckpt_hash_verified = sealed_checkpoint
+            .as_ref()
+            .is_none_or(|c| c.journal_seq == 0);
+        let ckpt_seq = sealed_checkpoint.as_ref().map_or(0, |c| c.journal_seq);
+        let ckpt_expected_hash = sealed_checkpoint.as_ref().map(|c| c.journal_chain_hash);
+
+        let mut tail_entries: Vec<DurableJournalEntry> = Vec::new();
+        let mut torn_tail_bytes_truncated: usize = 0;
+
+        if journal_path.exists() {
+            let bytes = fs::read(&journal_path)?;
+            let mut offset: usize = 0;
+            while offset < bytes.len() {
+                let rem = bytes.len() - offset;
+                if rem < 4 {
+                    torn_tail_bytes_truncated = rem;
+                    break;
+                }
+                let len = u32::from_be_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ]) as usize;
+
+                if len == 0 || len > MAX_JOURNAL_ENTRY_BYTES {
+                    torn_tail_bytes_truncated = rem;
+                    break;
+                }
+                let frame_len = 4usize.saturating_add(len).saturating_add(32);
+                if rem < frame_len {
+                    torn_tail_bytes_truncated = rem;
+                    break;
+                }
+
+                let cbor_slice = &bytes[offset + 4..offset + 4 + len];
+                let stored_hash = &bytes[offset + 4 + len..offset + frame_len];
+                let next_seq = seq.saturating_add(1);
+                let expected_hash = compute_journal_chain_hash(&chain_hash, next_seq, cbor_slice);
+
+                if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                    expected_hash.as_slice(),
+                    stored_hash,
+                )) {
+                    return Err(StoreError::JournalHashMismatch { seq: next_seq });
+                }
+
+                let entry: DurableJournalEntry = from_dag_cbor(cbor_slice)?;
+                seq = next_seq;
+                chain_hash = expected_hash;
+                offset += frame_len;
+
+                if let Some(expected_ckpt_hash) = ckpt_expected_hash
+                    && seq == ckpt_seq
+                {
+                    if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                        chain_hash.as_slice(),
+                        expected_ckpt_hash.as_slice(),
+                    )) {
+                        return Err(StoreError::JournalHashMismatch { seq });
+                    }
+                    ckpt_hash_verified = true;
+                }
+                if seq > ckpt_seq {
+                    tail_entries.push(entry);
+                }
+            }
+
+            if !ckpt_hash_verified {
+                return Err(StoreError::JournalHashMismatch { seq: ckpt_seq });
+            }
+
+            // Truncate any torn-tail partial write back to the last verified frame boundary.
+            if torn_tail_bytes_truncated > 0 {
+                let f = OpenOptions::new().write(true).open(&journal_path)?;
+                f.set_len(offset as u64)?;
+                f.sync_data()?;
+            }
+        } else if !ckpt_hash_verified {
+            return Err(StoreError::JournalHashMismatch { seq: ckpt_seq });
+        }
+
+        let mut journal_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&journal_path)?;
+        journal_file.seek(SeekFrom::End(0))?;
+
+        let stats = DurableRecoveryStats {
+            loaded_checkpoint: sealed_checkpoint.is_some(),
+            replayed_tail_entries: tail_entries.len(),
+            journal_seq: seq,
+            persisted_hw_counter,
+            torn_tail_bytes_truncated,
+        };
+
+        let store = Self {
+            dir,
+            journal_path,
+            checkpoint_path,
+            checkpoint_tmp_path,
+            journal_file,
+            journal_seq: seq,
+            chain_hash,
+            persisted_hw_counter,
+        };
+
+        let recovered = RecoveredState {
+            checkpoint: sealed_checkpoint.map(|c| c.snapshot),
+            tail_entries,
+            stats,
+        };
+
+        Ok((store, recovered))
+    }
+
+    /// Append a single [`DurableJournalEntry`] as `[len: u32 BE][cbor][blake3_chain_hash: 32 B]`
+    /// and flush via `sync_data()`. Returns the new monotonic `journal_seq`.
+    pub fn append(&mut self, entry: &DurableJournalEntry) -> Result<u64, StoreError> {
+        let cbor = to_dag_cbor(entry)?;
+        if cbor.is_empty() || cbor.len() > MAX_JOURNAL_ENTRY_BYTES {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("journal entry size {} exceeds limit", cbor.len()),
+            )));
+        }
+        let next_seq = self.journal_seq.saturating_add(1);
+        let next_hash = compute_journal_chain_hash(&self.chain_hash, next_seq, &cbor);
+
+        let mut frame = Vec::with_capacity(4 + cbor.len() + 32);
+        frame.extend_from_slice(&(cbor.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&cbor);
+        frame.extend_from_slice(&next_hash);
+
+        self.journal_file.write_all(&frame)?;
+        self.journal_file.sync_data()?;
+
+        self.journal_seq = next_seq;
+        self.chain_hash = next_hash;
+        Ok(next_seq)
+    }
+
+    /// Atomically persist `snapshot` to `checkpoint.cbor.tmp -> sync_all() -> rename("checkpoint.cbor")`,
+    /// signing a [`RollbackSeal`] via `signer` when provided.
+    pub fn write_checkpoint(
+        &mut self,
+        snapshot: &DurableSecuritySnapshot,
+        signer: Option<&dyn SignerBackend>,
+    ) -> Result<Option<RollbackSeal>, StoreError> {
+        let digest = snapshot.digest()?;
+        let seal = match signer {
+            Some(backend) => Some(RollbackSeal::sign(backend, self.journal_seq, digest)?),
+            None => None,
+        };
+        let ckpt = SealedCheckpoint {
+            snapshot: snapshot.clone(),
+            seal: seal.clone(),
+            journal_seq: self.journal_seq,
+            journal_chain_hash: self.chain_hash,
+        };
+        let raw = to_dag_cbor(&ckpt)?;
+
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.checkpoint_tmp_path)?;
+            tmp.write_all(&raw)?;
+            tmp.sync_all()?;
+        }
+        fs::rename(&self.checkpoint_tmp_path, &self.checkpoint_path)?;
+        sync_dir_best_effort(&self.dir);
+
+        if let Some(ref s) = seal {
+            self.persisted_hw_counter = s.hardware_sign_counter;
+        }
+        Ok(seal)
+    }
+
+    /// Return the store directory path.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Return the `journal.cbor` file path.
+    #[must_use]
+    pub fn journal_path(&self) -> &Path {
+        &self.journal_path
+    }
+
+    /// Return the `checkpoint.cbor` file path.
+    #[must_use]
+    pub fn checkpoint_path(&self) -> &Path {
+        &self.checkpoint_path
+    }
+
+    /// Return the current monotonic journal sequence number.
+    #[must_use]
+    pub const fn journal_seq(&self) -> u64 {
+        self.journal_seq
+    }
+
+    /// Return the current 32-byte BLAKE3 journal chain head hash.
+    #[must_use]
+    pub const fn chain_hash(&self) -> &[u8; 32] {
+        &self.chain_hash
+    }
+
+    /// Return the latest persisted hardware rollback-seal counter (`0` if unsealed).
+    #[must_use]
+    pub const fn persisted_hw_counter(&self) -> u64 {
+        self.persisted_hw_counter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use sim_core::{EnclaveKind, MockHardwareEnclaveSigner, SigAlg, blake3_cid};
+
+    use super::*;
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fresh_temp_dir(label: &str) -> PathBuf {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-iroh-store-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn durable_store_append_checkpoint_torn_tail_and_rollback_detection() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<DurableRecvRatchetState>();
+        assert_zeroize_on_drop::<DurableGossipState>();
+        assert_zeroize_on_drop::<DurableSecuritySnapshot>();
+
+        let dir = fresh_temp_dir("rollback");
+        let stale_dir = fresh_temp_dir("rollback-stale");
+
+        let hsm = MockHardwareEnclaveSigner::from_seed(
+            4,
+            SigAlg::Ed25519,
+            [0x44u8; 32],
+            EnclaveKind::SecureEnclave,
+            [0x55u8; 32],
+            false,
+        )
+        .expect("provision mock hardware enclave");
+        let pk = hsm.public_key();
+
+        let cid1 = blake3_cid(b"test/store", b"rev-1");
+        let cid2 = blake3_cid(b"test/store", b"rev-2");
+        let cid3 = blake3_cid(b"test/store", b"rev-3");
+
+        // 1. Fresh open with hardware counter 0 succeeds.
+        let (mut store, rec0) =
+            DurableNodeStore::open(&dir, Some(&pk), hsm.sign_counter()).expect("fresh open");
+        assert!(!rec0.stats.loaded_checkpoint);
+        assert_eq!(rec0.tail_entries.len(), 0);
+
+        store
+            .append(&DurableJournalEntry::AddRevocation(cid1))
+            .expect("append cid1");
+        store
+            .append(&DurableJournalEntry::ConsumeRatchetStep { sender: 1, step: 0 })
+            .expect("append step 0");
+
+        let mut snap1 = DurableSecuritySnapshot::default();
+        snap1.revoked_cids.insert(cid1);
+        let seal1 = store
+            .write_checkpoint(&snap1, Some(&hsm))
+            .expect("write checkpoint 1")
+            .expect("seal 1");
+        assert_eq!(seal1.hardware_sign_counter, 1);
+        assert_eq!(hsm.sign_counter(), 1);
+
+        // Snapshot directory before advancing further.
+        fs::copy(
+            dir.join(CHECKPOINT_FILENAME),
+            stale_dir.join(CHECKPOINT_FILENAME),
+        )
+        .expect("copy stale checkpoint");
+        fs::copy(dir.join(JOURNAL_FILENAME), stale_dir.join(JOURNAL_FILENAME))
+            .expect("copy stale journal");
+
+        // Advance further: checkpoint 2 + tail entry 3.
+        store
+            .append(&DurableJournalEntry::AddRevocation(cid2))
+            .expect("append cid2");
+        let mut snap2 = snap1.clone();
+        snap2.revoked_cids.insert(cid2);
+        let seal2 = store
+            .write_checkpoint(&snap2, Some(&hsm))
+            .expect("write checkpoint 2")
+            .expect("seal 2");
+        assert_eq!(seal2.hardware_sign_counter, 2);
+        assert_eq!(hsm.sign_counter(), 2);
+
+        store
+            .append(&DurableJournalEntry::AddRevocation(cid3))
+            .expect("append cid3");
+        drop(store);
+
+        // Append torn-tail partial write to journal.cbor.
+        {
+            let mut jf = OpenOptions::new()
+                .append(true)
+                .open(dir.join(JOURNAL_FILENAME))
+                .expect("open journal for torn tail");
+            jf.write_all(b"\x00\x00\x00\x80partial-torn-tail-bytes")
+                .expect("write torn tail");
+            jf.sync_data().expect("sync torn tail");
+        }
+
+        // 2. Reopen recovers checkpoint 2 + tail entry cid3 and truncates torn tail cleanly.
+        let (_reopened, rec1) = DurableNodeStore::open(&dir, Some(&pk), hsm.sign_counter())
+            .expect("reopen after crash");
+        assert!(rec1.stats.loaded_checkpoint);
+        assert_eq!(rec1.stats.persisted_hw_counter, 2);
+        assert_eq!(rec1.stats.torn_tail_bytes_truncated, 27);
+        assert_eq!(
+            rec1.checkpoint.as_ref().expect("ckpt").revoked_cids,
+            BTreeSet::from([cid1, cid2])
+        );
+        assert_eq!(
+            rec1.tail_entries,
+            vec![DurableJournalEntry::AddRevocation(cid3)]
+        );
+
+        // 3. Reopening stale snapshot directory MUST fail closed with RollbackDetected!
+        let err = DurableNodeStore::open(&stale_dir, Some(&pk), hsm.sign_counter())
+            .expect_err("stale snapshot must fail closed");
+        assert!(matches!(
+            err,
+            StoreError::RollbackDetected {
+                persisted_counter: 1,
+                required_min_counter: 2
+            }
+        ));
+
+        // 4. Tampering a committed journal frame triggers JournalHashMismatch!
+        let tamper_dir = fresh_temp_dir("tamper");
+        {
+            let (mut s, _) = DurableNodeStore::open(&tamper_dir, None, 0).expect("open tamper");
+            s.append(&DurableJournalEntry::QuarantineDid(42))
+                .expect("append quarantine");
+        }
+        let mut raw_journal = fs::read(tamper_dir.join(JOURNAL_FILENAME)).expect("read journal");
+        let last_idx = raw_journal.len() - 1;
+        raw_journal[last_idx] ^= 0xFF;
+        fs::write(tamper_dir.join(JOURNAL_FILENAME), &raw_journal).expect("write tampered journal");
+        let hash_err =
+            DurableNodeStore::open(&tamper_dir, None, 0).expect_err("tampered journal must fail");
+        assert!(matches!(
+            hash_err,
+            StoreError::JournalHashMismatch { seq: 1 }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&stale_dir);
+        let _ = fs::remove_dir_all(&tamper_dir);
+    }
+}

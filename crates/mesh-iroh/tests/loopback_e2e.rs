@@ -23,9 +23,10 @@ use mesh_iroh::enrollment::{
     DeviceRole, EnrollmentError, RootTrustManifest, VerifiedTrustManifest,
 };
 use mesh_iroh::gossip::{
-    ArtifactStore, BLINDED_GOSSIP_WIRE_BYTES, BlindedGossipEnvelope, GossipDelta, GossipError,
-    GossipKeyRing, MAX_RATCHET_SKIP, SignedFaultEvidence, SignedRootFaultEvidence,
-    extract_ratchet_step_from_nonce,
+    ArtifactStore, BLINDED_GOSSIP_SENDER_SALT_BYTES, BLINDED_GOSSIP_WIRE_BYTES,
+    BlindedGossipEnvelope, GossipDelta, GossipError, GossipKeyMode, GossipKeyRing,
+    MAX_RATCHET_SKIP, SignedFaultEvidence, SignedRootFaultEvidence, derive_sender_ratchet_root,
+    derive_static_subroot, extract_ratchet_step_from_nonce,
 };
 #[cfg(feature = "pq-mldsa")]
 use mesh_iroh::gossip::{
@@ -41,6 +42,7 @@ use mesh_iroh::root_recovery::{
     RootTransitionOutcome, RootTrustLedger,
 };
 use mesh_iroh::rotation::{KeyRotationLedger, KeyRotationRecord, RotationError};
+use mesh_iroh::store::{CHECKPOINT_FILENAME, JOURNAL_FILENAME, StoreError};
 use mesh_iroh::transport::TransportMode;
 use mesh_iroh::wire::{DAEMON_AUTH_ALPN, InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{
@@ -49,28 +51,27 @@ use mesh_iroh::witness::{
 };
 use mesh_iroh::{
     CELL_COLD_BYTES, CELL_WARM_BYTES, DaemonNode, DaemonNodeConfig, Ed25519SessionBindingVerifier,
-    PqEnforcementPolicy, SessionBinding, SessionBindingVerifier, classical_only_crypto_provider,
-    is_pq_kem_negotiated, negotiated_kx_group,
+    NodeError, PqEnforcementPolicy, SessionBinding, SessionBindingVerifier,
+    classical_only_crypto_provider, is_pq_kem_negotiated, negotiated_kx_group,
 };
 #[cfg(feature = "pq-mldsa")]
 use mesh_iroh::{
-    CELL_PQ_WARM_BYTES, NodeError, TlsExporterSessionBindingVerifier, WireProfile,
-    sign_tls_exporter_binding,
+    CELL_PQ_WARM_BYTES, TlsExporterSessionBindingVerifier, WireProfile, sign_tls_exporter_binding,
 };
 #[cfg(feature = "pq-mldsa")]
 use sim_core::{
-    AgileKeypair, CryptoError, EnclaveKind, MockHardwareEnclaveSigner, PublicKeyMaterial, SigAlg,
-    SignerBackend, WitnessReceiptBody, compute_successor_commitment_agile,
-    verify_hardware_attestation,
+    AgileKeypair, CryptoError, PublicKeyMaterial, WitnessReceiptBody,
+    compute_successor_commitment_agile, verify_hardware_attestation,
 };
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, DEFAULT_RECOVERY_DELAY_EPOCHS,
     DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_EPOCH, DaemonKeypair, DecisionKind, DelegationBody,
-    DenyReason, Did, EpochHeader, GuardianApprovalBody, GuardianClass, Hash, KeyRegistry,
-    ListOracle, NodeState, RecoveryVetoBody, RevocationBody, ScopeEntry, Sig, SignedDelegation,
-    SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedUserPresenceAttestation,
-    SignedWitnessReceipt, Tier, Timestamp, UserPresenceBody, blake3_cid,
-    compute_successor_commitment, detect_equivocation, epoch_payload_hash,
+    DenyReason, Did, EnclaveKind, EpochHeader, GuardianApprovalBody, GuardianClass, Hash,
+    KeyRegistry, ListOracle, MockHardwareEnclaveSigner, NodeState, RecoveryVetoBody,
+    RevocationBody, ScopeEntry, Sig, SigAlg, SignedDelegation, SignedGuardianApproval,
+    SignedRecoveryVeto, SignedRevocation, SignedUserPresenceAttestation, SignedWitnessReceipt,
+    SignerBackend, Tier, Timestamp, UserPresenceBody, blake3_cid, compute_successor_commitment,
+    detect_equivocation, epoch_payload_hash,
 };
 use tokio::time::timeout;
 
@@ -467,6 +468,9 @@ impl TestFixture {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn loopback DaemonNode")
@@ -817,6 +821,9 @@ async fn test_tampered_hydration_cid_rejected_and_not_cached() {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn unenrolled node");
@@ -1631,6 +1638,9 @@ async fn test_live_quic_multi_witness_collection_end_to_end() {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn unenrolled caller");
@@ -2170,6 +2180,9 @@ async fn test_encrypted_padded_gossip_hides_metadata_and_rejects_wrong_key() {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn wrong-key gossip peer");
@@ -2749,6 +2762,9 @@ impl RootRecoveryFixture {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn wave5 node")
@@ -3833,7 +3849,7 @@ async fn test_cross_epoch_aad_rejection_for_non_tagged_gossip_variants() {
             b"aad-epoch-1",
         );
         let m1_verified = m1.verify().expect("verify m1");
-        let m1_key = *m1_verified.mesh_gossip_key();
+        let m1_static_key = *derive_static_subroot(m1_verified.mesh_gossip_key());
         let rot =
             RootSuccessorRotation::sign(&fx.kp_root1, 0, fx.genesis_manifest.manifest_cid(), m1)
                 .expect("sign successor rotation");
@@ -3844,8 +3860,8 @@ async fn test_cross_epoch_aad_rejection_for_non_tagged_gossip_variants() {
 
         let wrong_aad_env = revoker
             .gossip()
-            .seal_delta_with_key(&m1_key, 0, &delta_rev)
-            .expect("seal with m1_key and mismatched epoch 0 AAD");
+            .seal_delta_with_key(&m1_static_key, 0, &delta_rev)
+            .expect("seal with m1_static_key and mismatched epoch 0 AAD");
         let prev_rejected = responder.gossip().metrics().rejected_invalid_messages;
         let mut version_rx = responder.gossip().subscribe_state_version();
         revoker
@@ -4091,6 +4107,9 @@ async fn test_quic_handshake_negotiates_x25519mlkem768_and_rejects_downgrade() {
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn PQ-KEM-only responder");
@@ -4144,6 +4163,9 @@ async fn test_quic_handshake_negotiates_x25519mlkem768_and_rejects_downgrade() {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: Some(classical_only_crypto_provider()),
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn classical-only client");
@@ -4174,6 +4196,9 @@ async fn test_quic_handshake_negotiates_x25519mlkem768_and_rejects_downgrade() {
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: Some(classical_only_crypto_provider()),
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn defense-in-depth responder");
@@ -4336,6 +4361,9 @@ async fn test_tls_exporter_session_binding_authenticates_pq_l7_identity() {
             session_binding_verifier: Some(Arc::new(TlsExporterSessionBindingVerifier)),
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn TlsExporter responder");
@@ -4356,6 +4384,9 @@ async fn test_tls_exporter_session_binding_authenticates_pq_l7_identity() {
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn presenter");
@@ -4601,6 +4632,9 @@ async fn test_cold_path_hybrid_pq_root_rotation_with_classic_ble_devices() {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn BLE responder");
@@ -4625,6 +4659,9 @@ async fn test_cold_path_hybrid_pq_root_rotation_with_classic_ble_devices() {
             session_binding_verifier: None,
             pq_policy: pq_wire_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn PQ-wire responder");
@@ -4645,6 +4682,9 @@ async fn test_cold_path_hybrid_pq_root_rotation_with_classic_ble_devices() {
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn classic Ed25519 BLE presenter");
@@ -5050,6 +5090,9 @@ async fn test_opt_in_pq_wire_profile_8192b_length_equivalence_and_tier_enforceme
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn PQ-wire responder");
@@ -5070,6 +5113,9 @@ async fn test_opt_in_pq_wire_profile_8192b_length_equivalence_and_tier_enforceme
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn presenter");
@@ -5339,6 +5385,9 @@ async fn test_opt_in_pq_wire_profile_8192b_length_equivalence_and_tier_enforceme
                 ..PqEnforcementPolicy::default()
             },
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn strict classic responder");
@@ -5516,6 +5565,9 @@ async fn test_cid_announce_256b_gossip_delivers_pq_signed_revocation() {
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn responder");
@@ -5536,6 +5588,9 @@ async fn test_cid_announce_256b_gossip_delivers_pq_signed_revocation() {
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn revoker");
@@ -5556,6 +5611,9 @@ async fn test_cid_announce_256b_gossip_delivers_pq_signed_revocation() {
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn presenter");
@@ -5730,6 +5788,9 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn responder");
@@ -5750,6 +5811,9 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn revoker");
@@ -5770,6 +5834,9 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
             session_binding_verifier: None,
             pq_policy: PqEnforcementPolicy::default(),
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn presenter");
@@ -5826,9 +5893,9 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
             .seal_ratcheted_delta(&GossipDelta::RevocationNotice(rev2.clone()))
             .expect("seal ratcheted step 2");
         let replay_step2_distinct_wire = pre_step2_ring
-            .seal_ratcheted_envelope(
-                &GossipDelta::RevocationNotice(rev2),
-                [0xEE; mesh_iroh::BLINDED_GOSSIP_RATCHET_SALT_BYTES],
+            .seal_sender_ratcheted_envelope(
+                &GossipDelta::RevocationNotice(rev2.clone()),
+                [0xEE; BLINDED_GOSSIP_SENDER_SALT_BYTES],
             )
             .expect("seal distinct-salt step 2 replay")
             .to_bytes();
@@ -5850,10 +5917,16 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
         // Forward secrecy check: adversary compromising sender's post-step-2 send_chain_key
         // CANNOT decrypt earlier envelopes (steps 0, 1, 2).
         let post_step2_chain = *revoker.gossip_key_ring_snapshot().send_chain_key();
-        let mut fs_adversary_ring = GossipKeyRing::new(fx.manifest.root_epoch(), post_step2_chain);
+        let mut fs_adversary_ring = GossipKeyRing::new_for_mesh(
+            fx.manifest.root_epoch(),
+            post_step2_chain,
+            RESPONDER_DID,
+            fx.manifest.enrolled_dids(),
+            GossipKeyMode::RatchetStrict,
+        );
         for past_wire in [&w0, &w1, &w2] {
             assert!(matches!(
-                fs_adversary_ring.open_ratcheted_envelope(past_wire),
+                fs_adversary_ring.open_sender_ratcheted_envelope(past_wire),
                 Err(GossipError::AuthenticationFailed)
             ));
         }
@@ -5882,13 +5955,13 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
         .expect("out-of-order step 2 did not converge");
 
         let snap_after_2 = responder.gossip_key_ring_snapshot();
-        assert_eq!(snap_after_2.recv_floor(), 0);
-        assert_eq!(snap_after_2.skipped_keys_len(), 2);
+        assert_eq!(snap_after_2.recv_floor_for(ROOT_DID), Some(0));
+        assert_eq!(snap_after_2.skipped_keys_len_for(ROOT_DID), 2);
 
         // 2) Replay step 2 (both direct ring check AND live over-the-wire distinct-salt frame).
         let mut direct_replay_ring = snap_after_2.clone();
         assert!(matches!(
-            direct_replay_ring.open_ratcheted_envelope(&w2),
+            direct_replay_ring.open_sender_ratcheted_envelope(&w2),
             Err(GossipError::RatchetReplayOrOutOfWindow { step: 2, .. })
         ));
         let rej_before = responder.gossip().metrics().rejected_invalid_messages;
@@ -5929,7 +6002,10 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
                 let st = responder.state_snapshot();
                 if st.revoked_cids.contains(&target_hash)
                     && st.revoked_dids.contains(&7_001)
-                    && responder.gossip_key_ring_snapshot().recv_floor() == 3
+                    && responder
+                        .gossip_key_ring_snapshot()
+                        .recv_floor_for(ROOT_DID)
+                        == Some(3)
                 {
                     break;
                 }
@@ -5942,16 +6018,25 @@ async fn test_ratcheted_gossip_forward_secrecy_out_of_order_and_replay_rejection
         .expect("steps 0 and 1 did not converge");
 
         let snap_after_all = responder.gossip_key_ring_snapshot();
-        assert_eq!(snap_after_all.recv_floor(), 3);
-        assert_eq!(snap_after_all.skipped_keys_len(), 0);
+        assert_eq!(snap_after_all.recv_floor_for(ROOT_DID), Some(3));
+        assert_eq!(snap_after_all.skipped_keys_len_for(ROOT_DID), 0);
         assert!(responder.gossip().metrics().ratcheted_decryptions >= 3);
 
         // 4) Out-of-window step (recv_floor + MAX_RATCHET_SKIP + 1) rejected fail-closed.
-        let mut out_of_window = w2;
-        out_of_window[1..5].copy_from_slice(&(3 + MAX_RATCHET_SKIP + 1).to_be_bytes());
+        let mut far_sender_ring = revoker.gossip_key_ring_snapshot();
+        let far_delta = GossipDelta::RevocationNotice(rev2);
+        let mut far_wire = [0u8; BLINDED_GOSSIP_WIRE_BYTES];
+        for idx in 0..=(MAX_RATCHET_SKIP + 1) {
+            let mut salt_16 = [0u8; BLINDED_GOSSIP_SENDER_SALT_BYTES];
+            salt_16[0] = idx as u8;
+            far_wire = far_sender_ring
+                .seal_sender_ratcheted_envelope(&far_delta, salt_16)
+                .expect("advance sender ring beyond window")
+                .to_bytes();
+        }
         let mut oow_ring = snap_after_all.clone();
         assert!(matches!(
-            oow_ring.open_ratcheted_envelope(&out_of_window),
+            oow_ring.open_sender_ratcheted_envelope(&far_wire),
             Err(GossipError::RatchetReplayOrOutOfWindow { .. })
         ));
 
@@ -6090,6 +6175,9 @@ async fn test_mlkem768_pcs_gossip_rekey_via_cid_announce_heals_after_key_comprom
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn responder");
@@ -6110,6 +6198,9 @@ async fn test_mlkem768_pcs_gossip_rekey_via_cid_announce_heals_after_key_comprom
             session_binding_verifier: None,
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn revoker");
@@ -6124,17 +6215,29 @@ async fn test_mlkem768_pcs_gossip_rekey_via_cid_announce_heals_after_key_comprom
         responder.set_gossip_kem_keypair(responder_kem);
         revoker.set_gossip_kem_keypair(GossipKemKeypair::from_u64_seed(ROOT_DID, 28_002));
 
-        // 1) Simulate full compromise of initial symmetric mesh_gossip_key.
-        let compromised_key = *responder.gossip_key_ring_snapshot().active_key();
-        assert_eq!(compromised_key, initial_gossip_key);
-        let mut adversary_ring = GossipKeyRing::new(0, compromised_key);
+        // 1) Simulate full compromise of initial symmetric mesh_gossip_key & static sub-root.
+        let compromised_static = *responder
+            .gossip_key_ring_snapshot()
+            .static_key()
+            .expect("static sub-root in StaticCompat");
+        assert_eq!(
+            compromised_static,
+            *derive_static_subroot(&initial_gossip_key)
+        );
+        let mut adversary_ring = GossipKeyRing::new_for_mesh(
+            0,
+            initial_gossip_key,
+            RESPONDER_DID,
+            manifest.enrolled_dids(),
+            GossipKeyMode::StaticCompat,
+        );
 
         // Verify root-scoped overlap enforcement for CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7.
         {
-            let mut rotated_ring = GossipKeyRing::with_overlap_window(0, compromised_key, 2);
+            let mut rotated_ring = GossipKeyRing::with_overlap_window(0, initial_gossip_key, 2);
             rotated_ring.rotate(1, [0x99; 32], 5);
             let bad_overlap_rekey = BlindedGossipEnvelope::seal(
-                &compromised_key,
+                &compromised_static,
                 0,
                 [0x28; 24],
                 &GossipDelta::CidAnnounce {
@@ -6198,8 +6301,8 @@ async fn test_mlkem768_pcs_gossip_rekey_via_cid_announce_heals_after_key_comprom
         let responder_healed = responder.gossip_key_ring_snapshot();
         assert_eq!(revoker_healed.rekey_gen(), 1);
         assert_eq!(responder_healed.rekey_gen(), 1);
-        assert_eq!(revoker_healed.active_key(), responder_healed.active_key());
-        assert_ne!(revoker_healed.active_key(), &compromised_key);
+        assert_eq!(revoker_healed.static_key(), responder_healed.static_key());
+        assert_ne!(revoker_healed.static_key(), Some(&compromised_static));
 
         // 3) Adversary holding the compromised pre-rekey symmetric key attempts to inject a
         //    forged revocation envelope -> responder REJECTS it fail-closed!
@@ -6216,7 +6319,7 @@ async fn test_mlkem768_pcs_gossip_rekey_via_cid_announce_heals_after_key_comprom
         let forged_env = revoker
             .gossip()
             .seal_delta_with_key(
-                &compromised_key,
+                &compromised_static,
                 0,
                 &GossipDelta::RevocationNotice(forged_rev),
             )
@@ -6262,13 +6365,13 @@ async fn test_mlkem768_pcs_gossip_rekey_via_cid_announce_heals_after_key_comprom
         let healed_wire = healed_env.to_bytes();
         assert_eq!(healed_wire.len(), BLINDED_GOSSIP_WIRE_BYTES);
 
-        // Adversary with pre-rekey key fails both standard and ratcheted open!
+        // Adversary with pre-rekey key fails both standard and per-sender ratcheted open!
         assert!(matches!(
             adversary_ring.open_envelope(&healed_wire, 0),
             Err(GossipError::AuthenticationFailed)
         ));
         assert!(matches!(
-            adversary_ring.open_ratcheted_envelope(&healed_wire),
+            adversary_ring.open_sender_ratcheted_envelope(&healed_wire),
             Err(GossipError::AuthenticationFailed)
         ));
 
@@ -6442,6 +6545,9 @@ async fn test_mock_hardware_enclave_signer_backend_admits_hybrid_pq_invocation()
             session_binding_verifier: Some(Arc::new(TlsExporterSessionBindingVerifier)),
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn responder");
@@ -6462,6 +6568,9 @@ async fn test_mock_hardware_enclave_signer_backend_admits_hybrid_pq_invocation()
             session_binding_verifier: Some(Arc::new(TlsExporterSessionBindingVerifier)),
             pq_policy,
             crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::default(),
         })
         .await
         .expect("spawn presenter");
@@ -6538,6 +6647,649 @@ async fn test_mock_hardware_enclave_signer_backend_admits_hybrid_pq_invocation()
 
         presenter.shutdown().await.expect("shutdown presenter");
         responder.shutdown().await.expect("shutdown responder");
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ============================================================================
+// Test 30 (always-on): 5-Node Concurrent Per-Sender Sender-Key Ratchet Storm
+// in GossipKeyMode::RatchetStrict with Zero Step-0 Collisions & Zero k_0 RAM Retention
+// ============================================================================
+#[tokio::test]
+async fn test_five_node_concurrent_sender_key_ratchet_storm_and_zero_k0_retention() {
+    timeout(Duration::from_secs(20), async {
+        let fx = TestFixture::new(30);
+        let lookup = MemoryLookup::new();
+        let epoch_root = *fx.manifest.mesh_gossip_key();
+
+        let node_specs: [(Did, [u8; 32]); 5] = [
+            (ROOT_DID, fx.seed_root),
+            (PRESENTER_DID, fx.seed_presenter),
+            (RESPONDER_DID, fx.seed_responder),
+            (MONITOR_DID, fx.seed_monitor),
+            (OTHER_PEER_DID, fx.seed_other_peer),
+        ];
+
+        let mut nodes: Vec<DaemonNode> = Vec::with_capacity(5);
+        let mut spawned_ids = Vec::with_capacity(5);
+
+        for (did, seed) in node_specs {
+            let node = DaemonNode::spawn(DaemonNodeConfig {
+                did,
+                secret_seed: seed,
+                trust_manifest: fx.manifest.clone(),
+                initial_state: fx.base_state.clone(),
+                transport_mode: TransportMode::loopback_with(lookup.clone()),
+                transport_hook: None,
+                clock: Arc::new(VirtualClock::new(NOW_TS)),
+                gossip_bootstrap: spawned_ids.clone(),
+                policy_engine: None,
+                ranging_sensor: None,
+                max_bound_rtt_ns: None,
+                session_binding_verifier: None,
+                pq_policy: PqEnforcementPolicy::default(),
+                crypto_provider: None,
+                durable_dir: None,
+                signer_backend: None,
+                gossip_key_mode: GossipKeyMode::RatchetStrict,
+            })
+            .await
+            .expect("spawn RatchetStrict daemon");
+
+            assert_eq!(node.gossip_key_mode(), GossipKeyMode::RatchetStrict);
+            let snap = node.gossip_key_ring_snapshot();
+            assert!(!snap.has_static_key());
+            assert!(snap.static_key().is_none());
+            assert!(snap.recv_chain_state(did).is_none());
+
+            lookup.add_endpoint_info(node.endpoint_addr());
+            spawned_ids.push(node.endpoint_id());
+            nodes.push(node);
+        }
+
+        // Ensure every node has joined the 5-node gossip mesh before starting the concurrent storm.
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: Vec<_> = spawned_ids
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != idx)
+                .map(|(_, &id)| id)
+                .collect();
+            node.gossip()
+                .join_peers(peers)
+                .await
+                .expect("join mesh peers");
+        }
+        for node in &nodes {
+            wait_for_neighbor_up(node).await;
+        }
+        // Wait until the hub node sees at least 2 neighbors so HyParView active views are linked.
+        {
+            let mut rx = nodes[0].gossip().subscribe_state_version();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if nodes[0].gossip().metrics().neighbor_up_events >= 2 {
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("5-node mesh did not form active neighborhood");
+        }
+
+        // All 5 nodes concurrently emit steps 0, 1, 2 (15 simultaneous 256 B envelopes!).
+        let kp_root = &fx.kp_root;
+        let make_rev = |sender_idx: usize, step: u32| {
+            let target_did = 30_000 + (sender_idx as u64) * 100 + u64::from(step);
+            SignedRevocation::sign(
+                kp_root,
+                RevocationBody {
+                    target_cid: None,
+                    target_did: Some(target_did),
+                    issuer: ROOT_DID,
+                    timestamp: NOW_TS + (sender_idx as u64) * 10 + u64::from(step),
+                },
+            )
+            .expect("sign storm revocation")
+        };
+
+        let mut version_rxs: Vec<_> = nodes
+            .iter()
+            .map(|n| n.gossip().subscribe_state_version())
+            .collect();
+
+        let (r0, r1, r2, r3, r4) = tokio::join!(
+            async {
+                let mut wires = Vec::new();
+                for step in 0..3u32 {
+                    let env = nodes[0]
+                        .broadcast_ratcheted_revocation(make_rev(0, step))
+                        .await
+                        .expect("node 0 broadcast");
+                    wires.push(env.to_bytes());
+                }
+                wires
+            },
+            async {
+                let mut wires = Vec::new();
+                for step in 0..3u32 {
+                    let env = nodes[1]
+                        .broadcast_ratcheted_revocation(make_rev(1, step))
+                        .await
+                        .expect("node 1 broadcast");
+                    wires.push(env.to_bytes());
+                }
+                wires
+            },
+            async {
+                let mut wires = Vec::new();
+                for step in 0..3u32 {
+                    let env = nodes[2]
+                        .broadcast_ratcheted_revocation(make_rev(2, step))
+                        .await
+                        .expect("node 2 broadcast");
+                    wires.push(env.to_bytes());
+                }
+                wires
+            },
+            async {
+                let mut wires = Vec::new();
+                for step in 0..3u32 {
+                    let env = nodes[3]
+                        .broadcast_ratcheted_revocation(make_rev(3, step))
+                        .await
+                        .expect("node 3 broadcast");
+                    wires.push(env.to_bytes());
+                }
+                wires
+            },
+            async {
+                let mut wires = Vec::new();
+                for step in 0..3u32 {
+                    let env = nodes[4]
+                        .broadcast_ratcheted_revocation(make_rev(4, step))
+                        .await
+                        .expect("node 4 broadcast");
+                    wires.push(env.to_bytes());
+                }
+                wires
+            },
+        );
+        let all_wires = [r0, r1, r2, r3, r4];
+        for node_wires in &all_wires {
+            for wire in node_wires {
+                assert_eq!(wire.len(), BLINDED_GOSSIP_WIRE_BYTES);
+            }
+        }
+
+        // Wait for all 5 nodes to converge on all 4 peers' steps 0, 1, 2 (zero step-0 collisions!).
+        for (recv_idx, node) in nodes.iter().enumerate() {
+            let rx = &mut version_rxs[recv_idx];
+            timeout(Duration::from_secs(8), async {
+                loop {
+                    let st = node.state_snapshot();
+                    let kr = node.gossip_key_ring_snapshot();
+                    let all_converged =
+                        node_specs.iter().enumerate().all(|(s_idx, &(s_did, _))| {
+                            if s_idx == recv_idx {
+                                return true;
+                            }
+                            let floor_ok = kr.recv_floor_for(s_did) == Some(3);
+                            let revs_ok = (0..3u32).all(|step| {
+                                let target = 30_000 + (s_idx as u64) * 100 + u64::from(step);
+                                st.revoked_dids.contains(&target)
+                            });
+                            floor_ok && revs_ok
+                        });
+                    if all_converged {
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("node {recv_idx} did not converge on 5-node ratchet storm"));
+        }
+
+        // Verify per-node forward-secrecy invariants, zero k_0 RAM retention, and per-sender replay rejection.
+        for (recv_idx, node) in nodes.iter().enumerate() {
+            let my_did = node_specs[recv_idx].0;
+            let snap = node.gossip_key_ring_snapshot();
+            assert!(!snap.has_static_key());
+            assert_eq!(snap.send_step(), 3);
+            let k0_self = derive_sender_ratchet_root(&epoch_root, my_did);
+            assert_ne!(
+                snap.send_chain_key(),
+                &*k0_self,
+                "node {my_did} must NOT retain its own k_{{0, did}} in RAM"
+            );
+            assert!(snap.recv_chain_state(my_did).is_none());
+
+            for (s_idx, &(peer_did, _)) in node_specs.iter().enumerate() {
+                if s_idx == recv_idx {
+                    continue;
+                }
+                let peer_state = snap
+                    .recv_chain_state(peer_did)
+                    .expect("peer receive ratchet state");
+                assert_eq!(peer_state.floor(), 3);
+                assert_eq!(peer_state.skipped_keys_len(), 0);
+                let k0_peer = derive_sender_ratchet_root(&epoch_root, peer_did);
+                assert_ne!(
+                    peer_state.chain_key(),
+                    &*k0_peer,
+                    "node {my_did} must NOT retain peer {peer_did}'s k_{{0, did}} in RAM"
+                );
+
+                // Replaying step 0 from peer_did MUST be rejected per-sender!
+                let mut replay_ring = snap.clone();
+                assert!(matches!(
+                    replay_ring.open_sender_ratcheted_envelope(&all_wires[s_idx][0]),
+                    Err(GossipError::RatchetReplayOrOutOfWindow { step: 0, .. })
+                ));
+            }
+        }
+
+        // Static envelope sealed under static sub-root MUST be rejected in RatchetStrict mode!
+        let static_sub = *derive_static_subroot(&epoch_root);
+        let static_rev = SignedRevocation::sign(
+            kp_root,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(30_999),
+                issuer: ROOT_DID,
+                timestamp: NOW_TS + 999,
+            },
+        )
+        .expect("sign static rev");
+        let static_env = nodes[0]
+            .gossip()
+            .seal_delta_with_key(&static_sub, 0, &GossipDelta::RevocationNotice(static_rev))
+            .expect("seal static envelope");
+        let rej_before = nodes[1].gossip().metrics().rejected_invalid_messages;
+        let mut rx1 = nodes[1].gossip().subscribe_state_version();
+        nodes[0]
+            .gossip()
+            .broadcast_raw_envelope(Bytes::copy_from_slice(&static_env.to_bytes()))
+            .await
+            .expect("broadcast static envelope");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if nodes[1].gossip().metrics().rejected_invalid_messages > rej_before {
+                    break;
+                }
+                if rx1.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("RatchetStrict node did not reject static envelope");
+        assert!(!nodes[1].state_snapshot().revoked_dids.contains(&30_999));
+
+        for node in nodes {
+            node.shutdown().await.expect("shutdown storm node");
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+// ============================================================================
+// Test 31 (always-on): Crash-Safe Durable Reboot, Torn-Tail Recovery, and
+// Hardware-Counter Rollback-Sealed Snapshot Rejection
+// ============================================================================
+#[tokio::test]
+async fn test_crash_safe_durable_reboot_torn_tail_and_rollback_rejection() {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    timeout(Duration::from_secs(15), async {
+        let fx = TestFixture::new(31);
+        let lookup = MemoryLookup::new();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("mesh-iroh-e2e-durable-31-{pid}"));
+        let stale_dir = std::env::temp_dir().join(format!("mesh-iroh-e2e-durable-31-stale-{pid}"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&stale_dir);
+        fs::create_dir_all(&dir).expect("create durable dir");
+        fs::create_dir_all(&stale_dir).expect("create stale snapshot dir");
+
+        let hsm = Arc::new(
+            MockHardwareEnclaveSigner::from_seed(
+                RESPONDER_DID,
+                SigAlg::Ed25519,
+                fx.seed_responder,
+                EnclaveKind::SecureEnclave,
+                [0x31u8; 32],
+                false,
+            )
+            .expect("provision MockHardwareEnclaveSigner"),
+        );
+
+        let responder = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: fx.seed_responder,
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+            durable_dir: Some(dir.clone()),
+            signer_backend: Some(hsm.clone() as Arc<dyn SignerBackend>),
+            gossip_key_mode: GossipKeyMode::RatchetStrict,
+        })
+        .await
+        .expect("spawn durable responder");
+        lookup.add_endpoint_info(responder.endpoint_addr());
+
+        let revoker = DaemonNode::spawn(DaemonNodeConfig {
+            did: ROOT_DID,
+            secret_seed: fx.seed_root,
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![responder.endpoint_id()],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+            durable_dir: None,
+            signer_backend: None,
+            gossip_key_mode: GossipKeyMode::RatchetStrict,
+        })
+        .await
+        .expect("spawn revoker");
+        lookup.add_endpoint_info(revoker.endpoint_addr());
+
+        wait_for_neighbor_up(&responder).await;
+        wait_for_neighbor_up(&revoker).await;
+
+        let mut version_rx = responder.gossip().subscribe_state_version();
+
+        // 1) Ingest ratcheted revocation step 0 (target_cid = d2.cid) & seal checkpoint #1.
+        let rev0 = SignedRevocation::sign(
+            &fx.kp_root,
+            RevocationBody {
+                target_cid: Some(fx.d2.cid),
+                target_did: None,
+                issuer: ROOT_DID,
+                timestamp: NOW_TS + 1,
+            },
+        )
+        .expect("sign rev0");
+        let w0 = revoker
+            .broadcast_ratcheted_revocation(rev0)
+            .await
+            .expect("broadcast ratcheted step 0")
+            .to_bytes();
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if responder.revoked_full_cids_snapshot().contains(&fx.d2.cid)
+                    && responder
+                        .gossip_key_ring_snapshot()
+                        .recv_floor_for(ROOT_DID)
+                        == Some(1)
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("step 0 did not converge");
+
+        let seal1 = responder
+            .checkpoint_durable_state()
+            .expect("checkpoint 1")
+            .expect("rollback seal 1");
+        assert_eq!(seal1.hardware_sign_counter, 1);
+        assert_eq!(hsm.sign_counter(), 1);
+
+        // Verify unratcheted k_{0, ROOT_DID} NEVER appears on disk in checkpoint.cbor!
+        let k0_root = derive_sender_ratchet_root(fx.manifest.mesh_gossip_key(), ROOT_DID);
+        let ckpt_bytes = fs::read(dir.join(CHECKPOINT_FILENAME)).expect("read checkpoint.cbor");
+        assert!(
+            !ckpt_bytes.windows(32).any(|w| w == k0_root.as_slice()),
+            "checkpoint.cbor must NEVER persist unratcheted k_0"
+        );
+
+        // Snapshot durable directory at hardware_sign_counter = 1 for rollback testing.
+        fs::copy(
+            dir.join(CHECKPOINT_FILENAME),
+            stale_dir.join(CHECKPOINT_FILENAME),
+        )
+        .expect("copy stale checkpoint");
+        fs::copy(dir.join(JOURNAL_FILENAME), stale_dir.join(JOURNAL_FILENAME))
+            .expect("copy stale journal");
+
+        // 2) Advance further: ratcheted step 1 -> checkpoint #2 (hw_counter = 2),
+        //    then uncheckpointed ratcheted step 2 -> journal tail!
+        let rev1 = SignedRevocation::sign(
+            &fx.kp_root,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(31_001),
+                issuer: ROOT_DID,
+                timestamp: NOW_TS + 2,
+            },
+        )
+        .expect("sign rev1");
+        let _w1 = revoker
+            .broadcast_ratcheted_revocation(rev1)
+            .await
+            .expect("broadcast ratcheted step 1")
+            .to_bytes();
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if responder.state_snapshot().revoked_dids.contains(&31_001)
+                    && responder
+                        .gossip_key_ring_snapshot()
+                        .recv_floor_for(ROOT_DID)
+                        == Some(2)
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("step 1 did not converge");
+
+        let seal2 = responder
+            .checkpoint_durable_state()
+            .expect("checkpoint 2")
+            .expect("rollback seal 2");
+        assert_eq!(seal2.hardware_sign_counter, 2);
+        assert_eq!(hsm.sign_counter(), 2);
+
+        let tail_cid = blake3_cid(b"test/durable-31", b"uncheckpointed-tail-revocation");
+        let rev2 = SignedRevocation::sign(
+            &fx.kp_root,
+            RevocationBody {
+                target_cid: Some(tail_cid),
+                target_did: Some(31_002),
+                issuer: ROOT_DID,
+                timestamp: NOW_TS + 3,
+            },
+        )
+        .expect("sign rev2");
+        let w2 = revoker
+            .broadcast_ratcheted_revocation(rev2)
+            .await
+            .expect("broadcast ratcheted step 2")
+            .to_bytes();
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if responder.revoked_full_cids_snapshot().contains(&tail_cid)
+                    && responder.state_snapshot().revoked_dids.contains(&31_002)
+                    && responder
+                        .gossip_key_ring_snapshot()
+                        .recv_floor_for(ROOT_DID)
+                        == Some(3)
+                {
+                    break;
+                }
+                if version_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("step 2 did not converge");
+
+        // Simulate crash before checkpoint #3 + append torn-tail garbage bytes to journal.cbor.
+        responder.shutdown().await.expect("shutdown responder");
+        let torn_tail = b"\x00\x00\x00\x77torn-tail-partial-write";
+        {
+            let mut jf = OpenOptions::new()
+                .append(true)
+                .open(dir.join(JOURNAL_FILENAME))
+                .expect("open journal for torn tail");
+            jf.write_all(torn_tail).expect("write torn tail");
+            jf.sync_data().expect("sync torn tail");
+        }
+
+        // 3) Reboot responder on dir -> recovers checkpoint #2 + replays step 2 tail + truncates torn tail.
+        let responder_rebooted = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: fx.seed_responder,
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![revoker.endpoint_id()],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+            durable_dir: Some(dir.clone()),
+            signer_backend: Some(hsm.clone() as Arc<dyn SignerBackend>),
+            gossip_key_mode: GossipKeyMode::RatchetStrict,
+        })
+        .await
+        .expect("reboot durable responder");
+        lookup.add_endpoint_info(responder_rebooted.endpoint_addr());
+
+        let stats = responder_rebooted
+            .durable_recovery_stats()
+            .expect("durable recovery stats");
+        assert!(stats.loaded_checkpoint);
+        assert_eq!(stats.persisted_hw_counter, 2);
+        assert_eq!(stats.torn_tail_bytes_truncated, torn_tail.len());
+        assert!(stats.replayed_tail_entries >= 2);
+
+        // Zero security-state loss across checkpoint + journal tail!
+        let reboot_full_cids = responder_rebooted.revoked_full_cids_snapshot();
+        let reboot_state = responder_rebooted.state_snapshot();
+        assert!(reboot_full_cids.contains(&fx.d2.cid));
+        assert!(reboot_full_cids.contains(&tail_cid));
+        assert!(reboot_state.revoked_cids.contains(&Hash::from(fx.d2.cid)));
+        assert!(reboot_state.revoked_cids.contains(&Hash::from(tail_cid)));
+        assert!(reboot_state.revoked_dids.contains(&31_001));
+        assert!(reboot_state.revoked_dids.contains(&31_002));
+
+        let mut reboot_ring = responder_rebooted.gossip_key_ring_snapshot();
+        assert_eq!(reboot_ring.recv_floor_for(ROOT_DID), Some(3));
+        // Previously consumed steps 0 and 2 remain rejected as replays after reboot!
+        assert!(matches!(
+            reboot_ring.open_sender_ratcheted_envelope(&w0),
+            Err(GossipError::RatchetReplayOrOutOfWindow { step: 0, .. })
+        ));
+        assert!(matches!(
+            reboot_ring.open_sender_ratcheted_envelope(&w2),
+            Err(GossipError::RatchetReplayOrOutOfWindow { step: 2, .. })
+        ));
+
+        // Step 3 from revoker opens seamlessly on the rebooted responder's restored advanced chain!
+        let rev3 = SignedRevocation::sign(
+            &fx.kp_root,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(31_003),
+                issuer: ROOT_DID,
+                timestamp: NOW_TS + 4,
+            },
+        )
+        .expect("sign rev3");
+        let w3 = revoker
+            .gossip()
+            .seal_ratcheted_delta(&GossipDelta::RevocationNotice(rev3))
+            .expect("seal step 3")
+            .to_bytes();
+        let (_, _, sender_did, step3) = reboot_ring
+            .open_sender_ratcheted_envelope(&w3)
+            .expect("post-reboot step 3 must open seamlessly");
+        assert_eq!(sender_did, ROOT_DID);
+        assert_eq!(step3, 3);
+
+        responder_rebooted
+            .shutdown()
+            .await
+            .expect("shutdown rebooted responder");
+        revoker.shutdown().await.expect("shutdown revoker");
+
+        // 4) Swapping in the stale snapshot directory (hw_counter = 1 < hsm.sign_counter() = 2)
+        //    MUST fail closed with StoreError::RollbackDetected!
+        let rollback_err = DaemonNode::spawn(DaemonNodeConfig {
+            did: RESPONDER_DID,
+            secret_seed: fx.seed_responder,
+            trust_manifest: fx.manifest.clone(),
+            initial_state: fx.base_state.clone(),
+            transport_mode: TransportMode::loopback_with(lookup.clone()),
+            transport_hook: None,
+            clock: Arc::new(VirtualClock::new(NOW_TS)),
+            gossip_bootstrap: vec![],
+            policy_engine: None,
+            ranging_sensor: None,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+            durable_dir: Some(stale_dir.clone()),
+            signer_backend: Some(hsm as Arc<dyn SignerBackend>),
+            gossip_key_mode: GossipKeyMode::RatchetStrict,
+        })
+        .await
+        .expect_err("stale snapshot directory MUST fail closed with RollbackDetected");
+
+        assert!(matches!(
+            rollback_err,
+            NodeError::Store(StoreError::RollbackDetected {
+                persisted_counter: 1,
+                required_min_counter: 2
+            })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&stale_dir);
     })
     .await
     .expect("test timed out");

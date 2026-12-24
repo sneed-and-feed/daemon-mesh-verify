@@ -4,14 +4,15 @@ import DaemonSpec.NonVacuity
 import DaemonSpec.EnvelopeSpec
 import DaemonSpec.SessionAutomata
 import DaemonSpec.KeyRotation
+import DaemonSpec.CrashRecovery
 
 /-!
 # DaemonSpec Axiom & Theorem Signature Audit Script
 
 Verifies:
-1. All 10 required `Soundness` theorems plus all `v0.0.6`/`v0.0.8` `NonVacuity`, `EnvelopeSpec`,
-   `SessionAutomata`, and `KeyRotation` theorems exist with their exact locked types
-   (prevents accidental signature weakening during proof golfing).
+1. All 10 required `Soundness` theorems plus all `v0.0.6`/`v0.0.8`/`v0.0.9` `NonVacuity`,
+   `EnvelopeSpec`, `SessionAutomata`, `KeyRotation`, and `CrashRecovery` theorems exist with
+   their exact locked types (prevents accidental signature weakening during proof golfing).
 2. Every theorem's transitive axiom footprint is strictly a subset of
    `{propext, Quot.sound}` (100% constructive: zero `Classical.choice`, zero `sorryAx`,
    zero `Lean.ofReduceBool`, zero `Lean.trustCompiler`, and zero custom axioms).
@@ -470,6 +471,20 @@ example :
       (rec.did, rec.seq, rec.newPubkey) ∈ ledger'.seenRotations :=
   @DaemonSpec.key_rotation_monotonic_seq
 
+-- v0.0.9 CrashRecovery Signature Locks
+example :
+    ∀ (st : DurableState) (entries : List JournalEntry),
+      StateGe (recoverJournal st entries) st :=
+  @DaemonSpec.crash_recovery_monotonic_security
+
+example :
+    ∀ (base : DurableState) (valid : List JournalEntry)
+      (corrupt : List Nat) (trailing : List JournalFrame),
+      recoverFrames base
+        (valid.map JournalFrame.valid ++ [JournalFrame.tornTail corrupt] ++ trailing) =
+        recoverJournal base valid :=
+  @DaemonSpec.crash_recovery_torn_tail_idempotent
+
 end SignatureLock
 
 section AxiomAudit
@@ -515,7 +530,10 @@ open Lean in
     `DaemonSpec.key_rotation_unknown_did_never_registered,
     `DaemonSpec.key_rotation_equivocation_quarantines,
     `DaemonSpec.key_rotation_evicts_retired_cache_entries,
-    `DaemonSpec.key_rotation_monotonic_seq
+    `DaemonSpec.key_rotation_monotonic_seq,
+    -- v0.0.9 CrashRecovery (2 locked theorems)
+    `DaemonSpec.crash_recovery_monotonic_security,
+    `DaemonSpec.crash_recovery_torn_tail_idempotent
   ]
   let env ← getEnv
   for name in targets do
@@ -560,5 +578,7 @@ open Lean in
 #print axioms DaemonSpec.key_rotation_equivocation_quarantines
 #print axioms DaemonSpec.key_rotation_evicts_retired_cache_entries
 #print axioms DaemonSpec.key_rotation_monotonic_seq
+#print axioms DaemonSpec.crash_recovery_monotonic_security
+#print axioms DaemonSpec.crash_recovery_torn_tail_idempotent
 
 end AxiomAudit

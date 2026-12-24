@@ -1,0 +1,25 @@
+[package]
+name = "daemon-mesh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference CLI for offline-first Daemon Mesh enrollment, live QUIC/mDNS serving, UWB witness receipts, 640 B warm invocation, forward-secret Sender-Key revocation, and owner-root recovery"
+
+[[bin]]
+name = "daemon-mesh"
+path = "src/main.rs"
+
+[features]
+default = []
+pq-mldsa = ["sim-core/pq-mldsa", "mesh-iroh/pq-mldsa"]
+
+[dependencies]
+mesh-iroh = { path = "../mesh-iroh" }
+mesh-codec.workspace = true
+sim-core.workspace = true
+sim-policy.workspace = true
+
+iroh = "1.7.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+serde.workspace = true
+serde_json.workspace = true

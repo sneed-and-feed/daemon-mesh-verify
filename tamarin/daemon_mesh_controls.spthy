@@ -17,12 +17,21 @@
  *      Relaxation: permit `root_epoch = None` on root-scoped `0x06 CidAnnounce` under a
  *                  retired overlap key without enforcing `actual_ep < e_active`.
  *      Expected:   FALSIFIED (revealed retired overlap key injects active-epoch artifact).
+ *
+ *   4. `ctrl_unseparated_active_key_retention_falsified`
+ *      Relaxation: model the real `v0.0.8` bug where `GossipKeyRing` retains persistent
+ *                  `!GossipActiveKey(~gid, k0)` alongside the ratcheted `GossipSenderState`.
+ *      Expected:   FALSIFIED (revealing retained active key after ratchet step advancement
+ *                  breaks `gossip_ratchet_forward_secrecy`).
  */
 
 theory DaemonMeshControls
 begin
 
 builtins: signing, symmetric-encryption, hashing
+
+functions:
+  kdf_ratchet/1
 
 /* ============================================================================
  * Restrictions
@@ -163,6 +172,47 @@ rule Ctrl_Gossip_Accept_Overlap_CidAnnounce_None:
   [ ]
 
 /* ============================================================================
+ * Control 4: Flow C v0.0.8 Bug — Persistent `!GossipActiveKey(~gid, ~k0)` Retained
+ *            Alongside Ratcheted `GossipSenderState(~gid, k_cur)`
+ * ============================================================================ */
+
+/* Single-guard relaxation: models the real v0.0.8 bug where GossipKeyRing seeds the
+ * sender ratchet from `~k0` while ALSO retaining persistent `!Ctrl4GossipActiveKey(~gid, ~k0)`. */
+rule Ctrl4_Gossip_Init_Unseparated:
+  [ Fr(~gid), Fr(~k0) ]
+  --[ Ctrl4GossipInit(~gid, $A, $B, ~k0) ]->
+  [ !Ctrl4GossipSession(~gid, $A, $B),
+    !Ctrl4GossipActiveKey(~gid, ~k0),
+    Ctrl4GossipSenderState(~gid, 'init_epoch', ~k0, 'unrevealed'),
+    Out(~gid) ]
+
+/* Sender properly seals plaintext under `k_cur`, erases `k_cur`, and advances `kdf_ratchet(k_cur)`. */
+rule Ctrl4_Gossip_Seal_And_Ratchet:
+  let k_next = kdf_ratchet(k_cur)
+      ct     = senc(<'ctrl4_ratchet_pt', ~gid, ~pt>, k_cur) in
+  [ !Ctrl4GossipSession(~gid, $A, $B),
+    Ctrl4GossipSenderState(~gid, ep_tag, k_cur, rev_flag),
+    Fr(~pt) ]
+  --[ Ctrl4GossipSealed(~gid, $A, $B, ep_tag, k_cur, ~pt),
+      Ctrl4GossipRatchetStep(~gid, k_cur, k_next) ]->
+  [ Ctrl4GossipSenderState(~gid, ep_tag, k_next, 'unrevealed'),
+    Out(<'ctrl4_ratchet_msg', ~gid, ct>) ]
+
+/* Standard dynamic compromise of the current ratcheted sender key. */
+rule Ctrl4_Reveal_GossipKey:
+  [ !Ctrl4GossipSession(~gid, $A, $B),
+    Ctrl4GossipSenderState(~gid, ep_tag, k_cur, 'unrevealed') ]
+  --[ Ctrl4RevealGossipKey(~gid, ep_tag, k_cur) ]->
+  [ Ctrl4GossipSenderState(~gid, ep_tag, k_cur, 'revealed'),
+    Out(k_cur) ]
+
+/* Post-advancement compromise of the retained persistent `!Ctrl4GossipActiveKey(~gid, ~k0)`. */
+rule Ctrl4_Reveal_Retained_ActiveKey:
+  [ !Ctrl4GossipActiveKey(~gid, ~k0) ]
+  --[ Ctrl4RevealRetainedActiveKey(~gid, ~k0) ]->
+  [ Out(~k0) ]
+
+/* ============================================================================
  * Negative-Control Lemmas — EVERY lemma below MUST be FALSIFIED
  * ============================================================================ */
 
@@ -189,5 +239,13 @@ lemma ctrl_no_cid_announce_overlap_check_falsified:
     & not (Ex #lt. Lt(actual_epoch, e_active) @ #lt)
     ==> (Ex #h. CtrlHonestActiveRootDelta(ring_id, e_active, actual_epoch, body) @ #h & #h < #i)
         | (Ex #r. CtrlRevealActiveKey(ring_id, e_active) @ #r)"
+
+/* Control 4: Expected FALSIFIED (revealing retained persistent active_key after ratchet step
+ * advancement recovers prior sealed plaintexts and breaks gossip_ratchet_forward_secrecy). */
+lemma ctrl_unseparated_active_key_retention_falsified:
+  "All gid A B ep k pt #i #j.
+    Ctrl4GossipSealed(gid, A, B, ep, k, pt) @ #i & K(pt) @ #j
+    ==> (Ex ep_rev k_rev #r. Ctrl4RevealGossipKey(gid, ep_rev, k_rev) @ #r & #r < #i)
+        | (Ex k_act #r. Ctrl4RevealRetainedActiveKey(gid, k_act) @ #r & #r < #i)"
 
 end

@@ -810,11 +810,18 @@ fn activate_verified_manifest(
     rotation_ledger.set_root_did(Some(new_manifest.root_did()));
     rotation_ledger.retain_dids(&new_dids);
 
-    // Rotate symmetric mesh_gossip_key while retaining previous key in the bounded overlap ring.
-    gossip_key_ring.rotate(
+    // Rotate symmetric mesh_gossip_key with refreshed per-sender peer chains while retaining
+    // previous static sub-root in the bounded overlap ring (when in StaticCompat mode).
+    let mut all_peers = new_dids.clone();
+    all_peers.insert(new_manifest.root_did());
+    for g in new_manifest.guardians() {
+        all_peers.insert(g.did);
+    }
+    gossip_key_ring.rotate_epoch(
         new_manifest.root_epoch(),
         *new_manifest.mesh_gossip_key(),
         state.current_checkpoint_epoch,
+        Some(&all_peers),
     );
 
     // Synchronize NodeState root epoch, carry-forward witness/authenticator sets, and clear pending recovery.

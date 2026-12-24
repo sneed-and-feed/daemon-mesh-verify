@@ -1,17 +1,17 @@
 # daemon-mesh-verify
 
-**Formally verified, offline-first, post-quantum-ready inter-daemon capability, user-presence, co-presence & owner-root recovery protocol (Lean 4.36 + Tamarin 1.12 + Verus + Kani CBMC + Miri + Cedar 4.15 / cvc5 1.3.1 + Iroh 1.7 + FIPS 203 ML-KEM-768 / FIPS 204 ML-DSA-44).**
+**Formally verified, offline-first, post-quantum-ready inter-daemon capability, user-presence, co-presence, crash-recovery & owner-root recovery protocol (Lean 4.36 + Tamarin 1.12 + Verus + Kani CBMC + Miri + Cedar 4.15 / cvc5 1.3.1 + Iroh 1.7 + FIPS 203 ML-KEM-768 / FIPS 204 ML-DSA-44).**
 
-`daemon-mesh-verify` is a monorepo backed by **7 mechanized verification engines**—pairing a zero-Mathlib **Lean 4.36** constructive formal kernel (**32/32** locked theorems, `0/32 Classical.choice`, **9/32 zero-axiom `[]`**, full **256-bit `Hash`**), a **Tamarin Prover 1.12** concurrent Dolev-Yao protocol model (**14/14 verified** + **3/3 negative controls falsified**, `0` partial deconstructions), a standalone **Verus `0.2026.12.20`** unbounded Rust refinement crate (`crates/mesh-verus`, **209 verified, 0 errors**), a zero-dependency **Kani CBMC**-verified wire/protocol codec crate (`crates/mesh-codec`, **14/14** bit-vector proofs), **Miri** strict-isolation testing (`16` entropy seeds + live FIPS 204 ML-DSA-44 / `MockHardwareEnclaveSigner`), a frozen shrunk-TCB **`cedar-policy 4.15.0`** authorization engine (**5/5** live `cvc5 1.3.1` SymCC SMT proofs across `InvokeLow`, `InvokeMedium`, and `InvokeHigh`), and differential vector & crypto-bridge testing (**632** golden `4.0.0` + **28** protocol `1.0.0` + **18** Ed25519/BLAKE3 bridge flows)—around a strictly offline-first `#![forbid(unsafe_code)]` **Iroh 1.7** (`X25519MLKEM768` transport KEM + RFC 5705 TLS 1.3 EKM binding) + **`iroh-gossip`** + **LAN mDNS** QUIC transport shell for personal edge daemons (wearables, vehicle head units, home hubs).
+`daemon-mesh-verify` is a monorepo backed by **7 mechanized verification engines**—pairing a zero-Mathlib **Lean 4.36** constructive formal kernel (**34/34** locked theorems, `0/34 Classical.choice`, **11/34 zero-axiom `[]`**, full **256-bit `Hash`**, plus `CrashRecovery.lean`), a **Tamarin Prover 1.12** unified concurrent Dolev-Yao protocol model (**23/23 verified** + **4/4 negative controls falsified**, `0` partial deconstructions), a standalone **Verus `0.2026.12.20`** unbounded Rust refinement & compiled-parity crate (`crates/mesh-verus`, **253 verified, 0 errors** + `verus --compile` parity over **632** golden + **9** root-transition + **28** protocol + **25** LEB128 + **3** crash-recovery vectors), a zero-dependency **Kani CBMC**-verified wire/protocol codec crate (`crates/mesh-codec`, **15/15** bit-vector proofs), **Miri** strict-isolation testing (`16` entropy seeds + live FIPS 204 ML-DSA-44 / `MockHardwareEnclaveSigner`), a frozen shrunk-TCB **`cedar-policy 4.15.0`** authorization engine (**5/5** live `cvc5 1.3.1` SymCC SMT proofs across `InvokeLow`, `InvokeMedium`, and `InvokeHigh`), and differential vector & crypto-bridge testing (**632** golden `4.0.0` + **28** protocol `1.0.0` + **18** Ed25519/BLAKE3 bridge flows)—around a strictly offline-first `#![forbid(unsafe_code)]` **Iroh 1.7** (`X25519MLKEM768` transport KEM + RFC 5705 TLS 1.3 EKM binding) + **`iroh-gossip`** + **LAN mDNS** QUIC transport shell, rollback-sealed durable journal (`store.rs`), and reference `daemon-mesh` CLI (`crates/daemon-mesh-cli`).
 
-It combines seven tightly coupled primitives verified end-to-end across **7 mechanized engines**, live QUIC E2E tests (**47/47** default / **54/54** `pq-mldsa`), statistical constant-time regression testing (`ct_dudect`), pure-integer BLE 5.x & UWB radio-link budget modeling, and 3-OS CI:
+It combines seven tightly coupled primitives verified end-to-end across **7 mechanized engines**, live QUIC E2E tests (**51/51** default / **58/58** `pq-mldsa`), CLI integration smoke tests (**4/4**), statistical constant-time regression testing (`ct_dudect`), pure-integer BLE 5.x & UWB radio-link budget modeling, and 3-OS CI:
 - **Typed local intent framing & full 256-bit `Hash`:** A2A v1.0 JSON-RPC 2.0 envelopes and `AgentCard` parameter schemas (cloud-optional), with full 256-bit `Hash([u8; 32])` across Lean and Rust (`HASH_MASK_53` removed, lossless `Hash::from(cid)` everywhere).
-- **Crypto-agile attenuated capability chains, signed user-presence & hardware/TEE `SignerBackend` seam:** UCAN 1.0 delegation, invocation, and revocation semantics plus challenge-bound `SignedUserPresenceAttestation` (`Tier::High`), compact CID-referenced binary CBOR (`CompactCborBundle`: **452 B** warm without presence / **568 B** warm with signed presence), strictly non-short-circuiting `SigAlg::{Ed25519, MlDsa44, HybridEd25519MlDsa44}` (`fips204 0.5.2`, opt-in `pq-mldsa`), and the `SignerBackend` hardware/TEE abstraction (`SoftwareSigner` + `MockHardwareEnclaveSigner` with non-exportable keys, `ZeroizeOnDrop`, `AtomicU64` monotonic sign counter, `require_user_presence` latch, and keyed BLAKE3 `HardwareAttestation` quotes across all 8 `Signed*` envelopes and TLS EKM bindings).
-- **Uniform length-class framing, branchless constant-time codecs & unbounded refinement (`mesh-codec` + `mesh-verus`):** `DAEMON_AUTH_ALPN` frames default to `WireProfile::ClassicBle` strict zero-padded fixed cells (**640 B** warm across `Tier::Low`/`Medium`/`High`; **1,280 B** cold `0x02`; **2,048 B** max) plus opt-in `WireProfile::PostQuantum` (**8,192 B** warm / **16,384 B** cold / **32,768 B** max), backed by branchless `unpad_plaintext`/`ct_eq_16`/`ct_eq_32`, **14/14** Kani CBMC bit-vector proofs (Gate 4c), and **209** Verus unbounded Rust refinement proofs over `∀ v: u64` LEB128 and arbitrary-length session/kernel traces (Gate 4e).
-- **Owner-root enrollment, cold-path PQ rotation & mixed guardian recovery (`RootTrustManifest` + `RootTrustLedger`) + verified device key rotation (`KeyRotation.lean`):** Explicit owner-signed `EnrollmentRecord`s separating `ProximityWitness` from `UserPresenceAuthenticator`, mandatory non-zero BLAKE3 `successor_commitment` (`compute_successor_commitment_agile` supporting cold-path `Ed25519 -> HybridEd25519MlDsa44` root rotation while keeping classic `640 B` warm-cell continuity), instant `0`-epoch successor fast path, mixed `Human` + `Device` guardian quorum recovery over a `72`-epoch (~3-day) challenge window, active-root veto burn + `24`-epoch cooldown, deterministic same-epoch equivocation freeze + split-brain healing, and device-level `(did, seq)` key-rotation monotonicity & cache-eviction proofs.
-- **Always-on PQ transport KEM, TLS 1.3 EKM binding, continuous PQ gossip ratcheting & `ML-KEM-768` PCS re-key:** Always-on `X25519MLKEM768` transport KEM + `pq_only_crypto_provider()`, RFC 5705 TLS 1.3 EKM `TlsExporterSessionBindingVerifier` (`Zeroizing<[u8; 32]>`), Mealy-machine `AuthSessionMachine` & `WitnessSessionMachine`, constant-time zero-allocation `BlindedGossipEnvelope::open` (`open_frame_ct`, eliminating a `167 ns` heap-allocation padding-oracle leak caught at `|t| = 31.99` down to `|t| = 1.4832`), **Option A forward-secret hash-chain gossip ratcheting** (`nonce[0..4]` = `ratchet_step`, `12 B` `(epoch, step)` AAD inside the frozen **256 B** BLE envelope, `MAX_RATCHET_SKIP = 32`, `ZeroizeOnDrop`), and authenticated **FIPS 203 `ML-KEM-768` (`ml-kem 0.3.8`) PCS re-key** delivered via `0x06 CidAnnounce` (`CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`) + `DAEMON_ARTIFACT_ALPN`—all concurrently Dolev-Yao verified by Tamarin 1.12 (**14/14 verified**, **3/3 negative controls falsified**).
+- **Crypto-agile attenuated capability chains, signed user-presence & hardware/TEE `SignerBackend` seam:** UCAN 1.0 delegation, invocation, and revocation semantics plus challenge-bound `SignedUserPresenceAttestation` (`Tier::High`), compact CID-referenced binary CBOR (`CompactCborBundle`: **452 B** warm without presence / **568 B** warm with signed presence), strictly non-short-circuiting `SigAlg::{Ed25519, MlDsa44, HybridEd25519MlDsa44}` (`fips204 0.5.2`, opt-in `pq-mldsa`), and the `SignerBackend` hardware/TEE abstraction (`SoftwareSigner` + `MockHardwareEnclaveSigner` with non-exportable keys, `ZeroizeOnDrop`, `AtomicU64` monotonic sign counter, `require_user_presence` latch, keyed BLAKE3 `HardwareAttestation` quotes, and durable `RollbackSeal` signing).
+- **Uniform length-class framing, branchless constant-time codecs & zero-drift unbounded refinement (`mesh-codec` + `mesh-verus`):** `DAEMON_AUTH_ALPN` frames default to `WireProfile::ClassicBle` strict zero-padded fixed cells (**640 B** warm across `Tier::Low`/`Medium`/`High`; **1,280 B** cold `0x02`; **2,048 B** max) plus opt-in `WireProfile::PostQuantum` (**8,192 B** warm / **16,384 B** cold / **32,768 B** max), backed by branchless `unpad_plaintext`/`ct_eq_4`/`ct_eq_16`/`ct_eq_32`, **15/15** Kani CBMC bit-vector proofs (Gate 4c), and **253** Verus unbounded Rust refinement proofs compiled via `verus --compile` and parity-tested directly against all `632` golden + `28` protocol + `25` LEB128 + `3` crash-recovery vectors (Gate 4e).
+- **Owner-root enrollment, cold-path PQ rotation, mixed guardian recovery & crash-safe reboot persistence (`RootTrustManifest` + `RootTrustLedger` + `DurableNodeStore`):** Explicit owner-signed `EnrollmentRecord`s separating `ProximityWitness` from `UserPresenceAuthenticator`, mandatory non-zero BLAKE3 `successor_commitment` (`compute_successor_commitment_agile` supporting cold-path `Ed25519 -> HybridEd25519MlDsa44` root rotation while keeping classic `640 B` warm-cell continuity), instant `0`-epoch successor fast path, mixed `Human` + `Device` guardian quorum recovery over a `72`-epoch (~3-day) challenge window, active-root veto burn + `24`-epoch cooldown, deterministic same-epoch equivocation freeze + split-brain healing, device-level `(did, seq)` key-rotation proofs (`KeyRotation.lean`), and crash-safe append-only hash-chained `journal.cbor` + atomic `checkpoint.cbor` sealed with hardware-counter `RollbackSeal`s (`store.rs`, `CrashRecovery.lean`, Verus `crash_recovery_proofs.rs`).
+- **Always-on PQ transport KEM, TLS 1.3 EKM binding, Option A v2 Sender-Key gossip ratcheting (`RatchetStrict`) & `ML-KEM-768` PCS re-key:** Always-on `X25519MLKEM768` transport KEM + `pq_only_crypto_provider()`, RFC 5705 TLS 1.3 EKM `TlsExporterSessionBindingVerifier` (`Zeroizing<[u8; 32]>`), Mealy-machine `AuthSessionMachine` & `WitnessSessionMachine`, constant-time zero-allocation `BlindedGossipEnvelope::open` (`open_frame_ct`, `|t| = 1.4832`), **`GossipKeyMode::RatchetStrict`** eliminating RAM retention of unratcheted epoch roots via immediate `epoch_root.zeroize()` and domain-separated sub-roots (`static_key`, `epoch_tag_key`, `rekey_chaining_key`), **Option A v2 per-sender Sender Keys ($N \ge 3$)** embedding a 4 B blinded sender tag in `nonce[4..8]` inside the frozen **256 B** BLE envelope (`0` extra bytes, v1 `nonce[0..4]` `ratchet_step` compatible, `MAX_RATCHET_SKIP = 32`, `ZeroizeOnDrop`), and authenticated **FIPS 203 `ML-KEM-768` (`ml-kem 0.3.8`) PCS re-key** delivered via `0x06 CidAnnounce` (`CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`) + `DAEMON_ARTIFACT_ALPN`—all concurrently Dolev-Yao verified in Tamarin 1.12's unified Flow C model (**23/23 verified**, **4/4 negative controls falsified**).
 - **Frozen shrunk-TCB deterministic Cedar 4.15 policy evaluation + runtime `PqEnforcementPolicy`:** **19** frozen schema-validated rules in `policies/daemon.cedar` (3 `permit` + 16 pairwise-disjoint `forbid`) with **23** canonical `DenyReason` codes, verified via a **10,752-case** Cartesian truth table and **5/5** live `cedar-policy-symcc 0.9.1` (`cvc5 1.3.1`) SMT proofs across `InvokeLow`, `InvokeMedium`, and `InvokeHigh`, complemented orthogonally by runtime `PqEnforcementPolicy`.
-- **Deterministic pure-integer BLE 5.x & UWB radio-link budget simulator (`sim-channel::radio_link`):** Zero-float `u64`/`u128` fixed-point link-budget model comparing `Ble5ExtAdv`, `Ble5Gatt244`, `Ble5Gatt495`, and `Uwb802154zHprf` across 7 protocol workloads (`28` rows exported to `radio_link_budget.csv` + `charts/radio_link_budget.svg`, **14/14** Gate 6 replay artifacts).
+- **Deterministic pure-integer BLE 5.x & UWB radio-link budget simulator (`sim-channel::radio_link`) + reference `daemon-mesh` CLI (`crates/daemon-mesh-cli`):** Zero-float `u64`/`u128` fixed-point link-budget model comparing `Ble5ExtAdv`, `Ble5Gatt244`, `Ble5Gatt495`, and `Uwb802154zHprf` across 7 protocol workloads (`28` rows exported to `radio_link_budget.csv` + `charts/radio_link_budget.svg`, **14/14** Gate 6 replay artifacts), paired with a zero-extra-dependency 7-subcommand CLI (`enroll`, `serve`, `witness`, `invoke`, `revoke`, `recover`, `demo`).
 
 ---
 
@@ -19,13 +19,14 @@ It combines seven tightly coupled primitives verified end-to-end across **7 mech
 
 ```mermaid
 flowchart LR
-    L["Lean 4.36 Kernel (32 Constructive Theorems, 9/32 Zero-Axiom, 0 Mathlib)"] -->|"export_vectors + export_protocol_vectors"| V["632 Golden Vectors (v4.0.0) + 28 Protocol Vectors (v1.0.0)"]
-    T["Tamarin 1.12 Concurrent Dolev-Yao (14/14 Verified + 3/3 Controls Falsified)"] -->|"Gate 4d Protocol Proof"| M["mesh-iroh (Offline Iroh 1.7 X25519MLKEM768, TLS EKM, Option A Ratchet + ML-KEM-768 Rekey)"]
-    VR["Verus 0.2026.12.20 Unbounded Refinement (crates/mesh-verus: 209 Verified, 0 Errors)"] -->|"Gate 4e Unbounded Rust Proof"| C["Rust sim-core + mesh-codec (SignerBackend/HSM, CT Codecs, Kani 14/14 CBMC, Miri 16-Seed)"]
+    L["Lean 4.36 Kernel (34 Constructive Theorems, 11/34 Zero-Axiom, CrashRecovery, 0 Mathlib)"] -->|"export_vectors + export_protocol_vectors"| V["632 Golden Vectors (v4.0.0) + 28 Protocol Vectors (v1.0.0)"]
+    T["Tamarin 1.12 Unified Flow C (23/23 Verified + 4/4 Controls Falsified)"] -->|"Gate 4d Protocol Proof"| M["mesh-iroh (Offline Iroh 1.7 X25519MLKEM768, RatchetStrict Sender Keys, ML-KEM-768 Rekey, Durable Store)"]
+    VR["Verus 0.2026.12.20 Unbounded Refinement (253 Verified + verus --compile 632+28 Parity)"] -->|"Gate 4e Unbounded Rust Proof"| C["Rust sim-core + mesh-codec (SignerBackend/HSM, CT Codecs, Kani 15/15 CBMC, Miri 16-Seed)"]
     V -->|"Gate 5a: 632+28+18 Parity"| C
     C -->|"Raw Numeric & Root-Epoch Evidence"| P["sim-policy (Frozen 19 Cedar 4.15 Rules + cvc5 1.3.1 Low/Med/High SMT)"]
     C -->|"Verified Kernel + 640B/8192B Cells"| M
     P -->|"Structured PolicyReceipt"| M
+    M -->|"7 Subcommands (enroll/serve/witness/invoke/revoke/recover/demo)"| CLI["daemon-mesh-cli (Zero-Extra-Dep Reference CLI, RatchetStrict + RollbackSeal)"]
     C -->|"CRDT Merge & Symbolic Kernel"| G["sim-channel (Virtual Clock, 3D Mobility, Pure-Int BLE 5.x / UWB Radio Budget)"]
     P -->|"PolicyReceipt"| E["sim-eval (5 Stacks x 8 Scenarios, 7-Regime Root Sweep, ct_dudect, 28-Row Radio Budget)"]
     G -->|"Encounters, Ranging & Radio Metrics"| E
@@ -34,23 +35,23 @@ flowchart LR
 
 ---
 
-## Verification & Hardening Highlights (`v0.0.8` — 7 Mechanized Engines)
+## Verification & Hardening Highlights (`v0.0.9` — Close the Composition Seams & Survive a Reboot)
 
-| Verification Engine / Pillar | Verified Outcome (`v0.0.8`) |
+| Verification Engine / Pillar | Verified Outcome (`v0.0.9`) |
 | :--- | :--- |
-| **1. Lean 4.36 Formal Kernel (`lean/`, Gates 1–2)** | **32 / 32** locked constructive theorems across [`Soundness.lean`](lean/DaemonSpec/Soundness.lean) (10), [`NonVacuity.lean`](lean/DaemonSpec/NonVacuity.lean) (6), [`EnvelopeSpec.lean`](lean/DaemonSpec/EnvelopeSpec.lean) (**7**, +2 Option A ratchet & PQ rekey theorems), [`SessionAutomata.lean`](lean/DaemonSpec/SessionAutomata.lean) (5), and [`KeyRotation.lean`](lean/DaemonSpec/KeyRotation.lean) (4): **0 / 32 `Classical.choice`**, **9 / 32 zero-axiom `[]`**, 21 / 32 `[propext]`, 2 / 32 `[propext, Quot.sound]`; `5,350 LOC` across `lean/DaemonSpec/*.lean`, zero Mathlib (`Init`/`Std` only), zero `sorry`/`admit`/`native_decide`/`unsafe`, and **0 warnings** across 11 strict linters. |
-| **2. Tamarin Prover 1.12 Concurrent Dolev-Yao (`tamarin/`, Gate 4d)** | Concurrent multi-session protocol model [`daemon_mesh.spthy`](tamarin/daemon_mesh.spthy) (`483 LOC`, dynamic key-compromise rules + `pcs_ku_first` tactic): **14 / 14 `verified`** (`0` falsified, `0` incomplete, `0` partial deconstructions across 30 refined cases) proving TLS EKM injective agreement, single-use witness receipts, forward-secret hash-ratchet erasure, authenticated `ML-KEM-768` PCS healing, and pre-rotation overlap root isolation; paired with [`daemon_mesh_controls.spthy`](tamarin/daemon_mesh_controls.spthy) (`193 LOC`): **3 / 3 negative controls `falsified`** (`0` partial deconstructions) proving every guard bites. |
-| **3. Verus `0.2026.12.20` Unbounded Rust Refinement (`crates/mesh-verus`, Gate 4e)** | Standalone `#![forbid(unsafe_code)]` refinement crate (`2,992 LOC` incl. `scripts/run_verus.sh`, Rust `1.100.1-x86_64-unknown-linux-gnu`): **209 verified, 0 errors** (`0` `admit()`/`assume()`/`external_body`/`unsafe`) proving unbounded `∀ v: u64` LEB128 roundtrip & canonical injectivity (`leb128_proofs.rs`), arbitrary-length `AuthSessionMachine` cache non-interference & `WitnessSessionMachine` at-most-once linearity (`session_proofs.rs`), and unbounded chain-depth `N` / revocation-set size `M` fail-closed kernel & root-epoch invariants (`kernel_proofs.rs`). |
-| **4. Kani CBMC Bit-Vector Codec Proofs (`crates/mesh-codec`, Gate 4c)** | Zero-dependency `#![forbid(unsafe_code)]` [`crates/mesh-codec`](crates/mesh-codec) verified by **14 / 14** exhaustive Kani CBMC (`0.69.0` / `CBMC 6.11.0`, CaDiCaL) bit-vector harnesses (`0` failures), including branchless CT `unpad_plaintext` / `ct_eq_{16,32}`, Harness 10 updated to `1..=7` (`CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`), and new **Harness 11** (`proof_ratchet_nonce_and_epoch_step_aad_bijection`). |
+| **1. Lean 4.36 Formal Kernel (`lean/`, Gates 1–2)** | **34 / 34** locked constructive theorems across [`Soundness.lean`](lean/DaemonSpec/Soundness.lean) (10), [`NonVacuity.lean`](lean/DaemonSpec/NonVacuity.lean) (6), [`EnvelopeSpec.lean`](lean/DaemonSpec/EnvelopeSpec.lean) (7), [`SessionAutomata.lean`](lean/DaemonSpec/SessionAutomata.lean) (5), [`KeyRotation.lean`](lean/DaemonSpec/KeyRotation.lean) (4), and new [`CrashRecovery.lean`](lean/DaemonSpec/CrashRecovery.lean) (**2**, `132 LOC`): **0 / 34 `Classical.choice`**, **11 / 34 zero-axiom `[]`**, 21 / 34 `[propext]`, 2 / 34 `[propext, Quot.sound]`; `5,482 LOC` across 14 `lean/DaemonSpec/*.lean` files + `584 LOC` in `audit_axioms.lean`, zero Mathlib (`Init`/`Std` only), zero `sorry`/`admit`/`native_decide`/`unsafe`, and **0 warnings** across 11 strict linters. |
+| **2. Tamarin Prover 1.12 Unified Flow C (`tamarin/`, Gate 4d)** | Unified multi-session protocol model [`daemon_mesh.spthy`](tamarin/daemon_mesh.spthy) (`637 LOC`, cohesive `GossipKeyRing` with erased epoch root `~r`, domain-separated `k_rekey_chain` + per-sender `k_sender_0`, separate retired overlap key `~k_old`, and `pcs_ku_first`/`gid_match_first`/`recv_rekey_secrecy` tactics): **23 / 23 `verified`** (`0` falsified, `0` incomplete, `0` partial deconstructions across 34 refined cases) including `gossip_rekey_chain_domain_separation`; paired with [`daemon_mesh_controls.spthy`](tamarin/daemon_mesh_controls.spthy) (`251 LOC`): **4 / 4 negative controls `falsified`** (`0` partial deconstructions across 22 refined cases), including 4th control `ctrl_unseparated_active_key_retention_falsified` catching the `v0.0.8` retained-key bug. |
+| **3. Verus `0.2026.12.20` Unbounded Refinement & Compiled Parity (`crates/mesh-verus`, Gate 4e)** | Standalone `#![forbid(unsafe_code)]` refinement crate (`5,338 LOC` incl. `scripts/run_verus.sh`; `5,232 LOC` in `crates/mesh-verus/`, Rust `1.100.1-x86_64-unknown-linux-gnu`): **253 verified, 0 errors** (`0` `admit()`/`assume()`/`external_body`/`unsafe`) with zero-drift 1:1 `Leb128Error`/`WitnessOutcome`/all-tier `admit_guards` alignment, new [`crash_recovery_proofs.rs`](crates/mesh-verus/src/crash_recovery_proofs.rs) (`688 LOC`), and new zero-dependency [`parity_check.rs`](crates/mesh-verus/parity_check.rs) (`1,455 LOC`) linked directly against `verus --compile` `libmesh_verus.rlib` passing **632/632** golden + **9/9** root-transition + **28/28** protocol + **25/25** LEB128 + **3/3** crash-recovery vectors. |
+| **4. Kani CBMC Bit-Vector Codec Proofs (`crates/mesh-codec`, Gate 4c)** | Zero-dependency `#![forbid(unsafe_code)]` [`crates/mesh-codec`](crates/mesh-codec) verified by **15 / 15** exhaustive Kani CBMC (`0.69.0` / `CBMC 6.11.0`, CaDiCaL) bit-vector harnesses (`0` failures), including branchless CT `unpad_plaintext` / `ct_eq_{4,16,32}`, Option A v1 ratchet nonce/AAD (Harness 11), and new **Harness 12** (`proof_sender_ratchet_nonce_and_ct_eq_4_bijection`) proving Option A v2 `(step, sender_tag, salt)` bijection and v1 step compatibility. |
 | **5. Frozen Cedar TCB & Multi-Tier SMT (`policies/`, Gate 5b)** | **19** frozen schema-validated rules in [`policies/daemon.cedar`](policies/daemon.cedar) (3 `permit` + 16 pairwise-disjoint `forbid`), verified by a **10,752-case** Cartesian truth table (100% parity) and **5 / 5** live `cedar-policy-symcc 0.9.1` (`cvc5 1.3.1`) SMT suites proving exact equivalence & safety across **`InvokeLow`**, **`InvokeMedium`**, and **`InvokeHigh`** plus 16-rule minimality and 64-bit overflow safety on Ubuntu, macOS, and Windows CI (`SIM_POLICY_REQUIRE_CVC5=1`). |
-| **6. Miri Strict Isolation, CT Hardening & `SignerBackend` (Gates 4a–4b)** | `#![forbid(unsafe_code)]` across all **7** crates (`6` workspace + `mesh-verus`), `HashMap`/`HashSet` ban, `ZeroizeOnDrop` (`zeroize 1.9.2`), `subtle 2.6.1` non-short-circuiting hybrid verification & zero-alloc `open_frame_ct`, `SignerBackend` + `MockHardwareEnclaveSigner`; Miri `-Zmiri-many-seeds=0..16` PASS on `sim-core --lib`, `sim-channel --lib` (incl. `radio_link`), and `mesh-codec --lib -- --skip prop_` + `-Zmiri-seed=0` PASS on `miri_fast_pq_mldsa_` (ML-DSA-44 + `MockHardwareEnclaveSigner`); Welch's t-test `ct_dudect` PASS (`|t| = 0.1965` / `1.4832` / `0.1658 < 4.5` after eliminating the `|t| = 31.99` heap-alloc leak). |
-| **7. Differential Parity, Radio Budget & Live Offline Transport (Gates 5a, 6, 9)** | **632 / 632** full-256-bit golden (`v4.0.0`, `SHA-256: 446265...7583`) + **28 / 28** protocol (`v1.0.0`, `SHA-256: 07D33A...7DA17`) + **18 / 18** Ed25519/BLAKE3 flows at 100% parity; **14 / 14** byte-identical Gate 6 replay artifacts (`7` CSV + `1` JSONL + `6` SVG incl. `radio_link_budget.{csv,svg}`, `28` pure-integer BLE 5.x & UWB rows); live offline `mesh-iroh` **47 / 47** default (`23` unit + `1` `lan_mdns` + `23` `loopback_e2e`) and **54 / 54** `--features pq-mldsa` (`24` unit + `1` `lan_mdns` + `29` `loopback_e2e`), 0 cloud relays, 0 AGPL deps. |
+| **6. Miri Strict Isolation, CT Hardening, `SignerBackend` & Durable Rollback Seals (Gates 4a–4b)** | `#![forbid(unsafe_code)]` across all **8** crates (`7` workspace + `mesh-verus`), `HashMap`/`HashSet` ban, `ZeroizeOnDrop` (`zeroize 1.9.2`), `subtle 2.6.1` non-short-circuiting hybrid verify & zero-alloc `open_frame_ct`, `GossipKeyMode::RatchetStrict` (zero static key in RAM + immediate `epoch_root.zeroize()`), `SignerBackend` + `MockHardwareEnclaveSigner` + hardware-counter `RollbackSeal` (`store.rs`); Miri `-Zmiri-many-seeds=0..16` PASS on `sim-core --lib`, `sim-channel --lib`, `mesh-codec --lib -- --skip prop_` (25 tests) + `-Zmiri-seed=0` PASS on `miri_fast_pq_mldsa_`; `ct_dudect` PASS (`|t| = 0.1965` / `1.4832` / `0.1658 < 4.5`). |
+| **7. Differential Parity, Radio Budget, Live Offline Transport & CLI (Gates 5a, 6, 9)** | **632 / 632** full-256-bit golden (`v4.0.0`, `SHA-256: 446265...7583`) + **28 / 28** protocol (`v1.0.0`, `SHA-256: 07D33A...7DA17`) + **18 / 18** Ed25519/BLAKE3 flows at 100% parity; **14 / 14** byte-identical Gate 6 replay artifacts (`7` CSV + `1` JSONL + `6` SVG); live offline `mesh-iroh` **51 / 51** default (`25` unit + `1` `lan_mdns` + `25` `loopback_e2e` incl. Tests 30 & 31) and **58 / 58** `--features pq-mldsa` (`26` unit + `1` `lan_mdns` + `31` `loopback_e2e`); reference `daemon-mesh-cli` **4 / 4** smoke tests (default + `pq-mldsa`), 0 cloud relays, 0 AGPL deps. |
 
-### Verified Theorems (`DaemonSpec.*` — 32 / 32 Signature-Locked & Axiom-Audited)
+### Verified Theorems (`DaemonSpec.*` — 34 / 34 Signature-Locked & Axiom-Audited)
 
-All **32** theorem types are statically locked and axiom-audited by [`lean/scripts/audit_axioms.lean`](lean/scripts/audit_axioms.lean) (`0 / 32 Classical.choice`, **9 / 32 zero-axiom `[]`**):
+All **34** theorem types are statically locked and axiom-audited by [`lean/scripts/audit_axioms.lean`](lean/scripts/audit_axioms.lean) (`0 / 34 Classical.choice`, **11 / 34 zero-axiom `[]`**):
 
-| # | Module / Theorem | Property Proven | Verified Axioms (`v0.0.8`) |
+| # | Module / Theorem | Property Proven | Verified Axioms (`v0.0.9`) |
 | :---: | :--- | :--- | :--- |
 | 1 | `Soundness.attenuation_monotonic` | Every delegation link in a valid chain satisfies scope subset containment and monotonic `notBefore` / `expiry` bounds relative to the root | `[propext, Quot.sound]` |
 | 2 | `Soundness.revocation_irreversible` | Once a CID or issuer DID is revoked, any state reachable via finite `StepStar` transitions denies requests referencing it | `[propext]` |
@@ -63,9 +64,10 @@ All **32** theorem types are statically locked and axiom-audited by [`lean/scrip
 | 9 | `Soundness.user_presence_attested` | Any permitted `Tier.High` intent requires a fresh, challenge-bound, user-verified `UserPresenceAttestation` signed by an enrolled, non-revoked, non-equivocating `trustedAuthenticators` device; unforgeable under `UnforgeabilityInvariant` | `[propext]` |
 | 10 | `Soundness.root_rotation_soundness` | `Tier.High` requires active-root epoch binding, non-equivocation, and elapsed recovery window; valid `RootManifest` chains have non-zero successor commitments and advance solely via pre-committed successor reveal or mixed `Human`+`Device` guardian quorum; same-epoch conflicts set `rootEquivocated = true` | `[propext]` |
 | 11–16 | `NonVacuity.*` *(6 locked theorems)* | Constructive `StepStar` & `ValidRootChain` inhabitance witnesses for `Tier.High` `Permit` (genesis, `0`-epoch `successorReveal`, post-window mixed `guardianRecovery`), Theorem 5 hypothesis inhabitance, homogeneous-guardian relaxation counterexample (**`[]`**), and exhaustive single-guard minimality across all **23** `DenyReason`s | **1 × `[]`**, 5 × `[propext]` |
-| 17–23 | `EnvelopeSpec.*` *(7 locked theorems)* | 2-safety relational public-header projection equivalence (`version = 0x01`, `wireLen = 256`), zero-padding seal/open round-trip, non-zero padding rejection, epoch-AAD MAC binding, strictly pre-rotation overlap, **plus `v0.0.8` Option A ratchet replay rejection (`ratchet_consumed_step_rejected`, `[]`) and PQ rekey structural/header projection invariance (`ratchet_rekey_epoch_projection_invariant`, `[propext]`)** | **1 × `[]`**, 5 × `[propext]`, 1 × `[propext, Quot.sound]` |
+| 17–23 | `EnvelopeSpec.*` *(7 locked theorems)* | 2-safety relational public-header projection equivalence (`version = 0x01`, `wireLen = 256`), zero-padding seal/open round-trip, non-zero padding rejection, epoch-AAD MAC binding, strictly pre-rotation overlap, Option A ratchet replay rejection (`ratchet_consumed_step_rejected`, `[]`), and PQ rekey structural/header projection invariance (`ratchet_rekey_epoch_projection_invariant`, `[propext]`) | **1 × `[]`**, 5 × `[propext]`, 1 × `[propext, Quot.sound]` |
 | 24–28 | `SessionAutomata.*` *(5 locked theorems)* | Mealy-machine `DAEMON_AUTH_ALPN` `CidCache` non-interference on digest mismatch and on `Deny`, warm-hydrated ↔ cold evaluation bisimulation, `DAEMON_WITNESS_ALPN` at-most-once receipt linearity (`receiptCount ≤ 1` + absorbing termination), and strict RTT monotonicity (`t0 ≤ t1 ∧ t1 - t0 ≤ maxRtt`) | 5 × `[propext]` |
 | 29–32 | `KeyRotation.*` *(4 locked theorems)* | Device-level `(did, seq)` `KeyRotationLedger` unknown-DID rejection, same-`(did, seq)` conflicting-key equivocation quarantine, full retired-key `CidCache` eviction, and strict sequence monotonicity | **4 / 4 × `[]` *(zero axioms)*** |
+| 33–34 | `CrashRecovery.*` *(2 locked theorems, new in `v0.0.9`)* | Crash-recovery monotonic security across arbitrary durable journals (`crash_recovery_monotonic_security`: `rootEpoch`, `hwSignCounter`, `revokedCids`, and `consumedSteps` never regress) and torn-tail truncation idempotence (`crash_recovery_torn_tail_idempotent`: discarding trailing `tornTail` frames yields an identical state to clean replay) | **2 / 2 × `[]` *(zero axioms)*** |
 
 ---
 
@@ -99,8 +101,8 @@ End-to-end admission measures A2A JSON-RPC 2.0 parse, `AgentCard`/`ParamSchema` 
 **Explicit Architectural & Honest Boundary Findings:**
 - **Physical UWB radio hardware boundary:** Live `mesh-iroh` enforces a 2-step timed nonce-echo bound on `DAEMON_WITNESS_ALPN`, while physical sub-nanosecond UWB ToF hardware remains isolated behind `RangingSensor`. Software QUIC RTT (`~5 ms`) filters coarse WAN/proxy latency only and cannot substitute for physical `20 ns` (`3 m`) UWB hardware ranging.
 - **Offline partition & guardian-veto boundaries:** Under total isolation (`ByzantineRootHolder_IsolatedPartition`), offline gossip cannot outrun zero-encounter disconnects (`167.0 h` exposure, `12.95%` containment at `168 h`); under `ByzantineRootHolder_GuardianRace_NoSuccessor` without a pre-committed successor key, an active Byzantine root holder vetoes guardian recovery before `72` epochs elapse (`0.00%` containment / `0.00%` heal across `0..72 h` partitions, recovering only when isolated `168 h > 72 h`). This motivates mandatory BLAKE3 successor commitments for `0`-epoch fast-path recovery (`96.89%–100.00%` containment).
-- **Insider-vs-external gossip metadata boundary:** Exact **256 B** `BlindedGossipEnvelope` frames hide cleartext DIDs, sequence numbers, delta types, and revocation/veto targets from passive external observers and verify MAC before acquiring any internal lock; enrolled insiders holding `mesh_gossip_key` (or the 1-key rotation overlap ring) can decrypt deltas, and link-layer timing / mDNS announcements remain outside the envelope's confidentiality boundary (see [`RESULTS.md`](RESULTS.md) §6.1).
-- **PQ wire profile trade-off (`ClassicBle` vs. `PostQuantum`):** FIPS 204 ML-DSA-44 (`1,312 B` pk / `2,420 B` sig) and hybrid (`1,344 B` pk / `2,484 B` sig) signatures cannot fit inside `640 B` BLE 5.4 DLE cells; therefore `v0.0.8` keeps `WireProfile::ClassicBle` (`640/1,280/2,048 B`) as the default for constrained links while supporting always-on `X25519MLKEM768` transport KEM, cold-path PQ root rotation (`Ed25519 -> HybridEd25519MlDsa44`), opt-in `WireProfile::PostQuantum` (`8,192/16,384/32,768 B`), and `0x06 CidAnnounce` (`kind 1..=7`, incl. `ML-KEM-768` PCS re-key) + bounded `DAEMON_ARTIFACT_ALPN` fetch for oversized PQ gossip artifacts.
+- **Insider-vs-external gossip metadata & forward-secrecy boundary:** Exact **256 B** `BlindedGossipEnvelope` frames hide cleartext DIDs, sequence numbers, delta types, and revocation/veto targets from passive external observers and verify MAC before acquiring any internal lock. Under `GossipKeyMode::RatchetStrict` (used by `daemon-mesh-cli`), `epoch_root` is zeroized immediately after deriving domain-separated `epoch_tag_key`, `rekey_chaining_key`, and per-sender Sender-Key chains (`static_key = None` in RAM), and `DurableGossipState` never writes unratcheted $k_0$ to disk; link-layer timing / mDNS announcements remain outside the envelope's confidentiality boundary (see [`RESULTS.md`](RESULTS.md) §6.1).
+- **PQ wire profile trade-off (`ClassicBle` vs. `PostQuantum`):** FIPS 204 ML-DSA-44 (`1,312 B` pk / `2,420 B` sig) and hybrid (`1,344 B` pk / `2,484 B` sig) signatures cannot fit inside `640 B` BLE 5.4 DLE cells; therefore `v0.0.9` keeps `WireProfile::ClassicBle` (`640/1,280/2,048 B`) as the default for constrained links while supporting always-on `X25519MLKEM768` transport KEM, cold-path PQ root rotation (`Ed25519 -> HybridEd25519MlDsa44`), opt-in `WireProfile::PostQuantum` (`8,192/16,384/32,768 B`), and `0x06 CidAnnounce` (`kind 1..=7`, incl. `ML-KEM-768` PCS re-key) + bounded `DAEMON_ARTIFACT_ALPN` fetch for oversized PQ gossip artifacts.
 
 ### 10-Seed Fault Matrix Highlights (`seeds=42..52`, 30-Day Virtual Horizon, 8 Scenarios × 5 Stacks)
 
@@ -134,7 +136,7 @@ Generated directly by `sim-eval --plots` via pure-Rust `plotters` SVG output (ze
 
 ![Admission Latency CDF across Delegation Depths 1 to 20](results/charts/latency_cdf.svg)
 
-See **[`RESULTS.md`](RESULTS.md)** for the complete 40-row fault matrix, 35-row root-recovery sweep (incl. losing rows), 28-row BLE 5.x & UWB radio-link budget, Tamarin 1.12 lemma breakdown, Verus 209-item refinement summary, `ct_dudect` Welch's t-test results, excess-RTT and correlated-multipath tables, stratified `p_far` quorum table, NLOS attenuation table, dense vs. sparse revocation Pareto slices, incident breakdown, and academic calibration references.
+See **[`RESULTS.md`](RESULTS.md)** for the complete 40-row fault matrix, 35-row root-recovery sweep (incl. losing rows), 28-row BLE 5.x & UWB radio-link budget, Tamarin 1.12 unified Flow C lemma breakdown (23+4), Verus 253-item refinement & compiled-parity summary, `ct_dudect` Welch's t-test results, excess-RTT and correlated-multipath tables, stratified `p_far` quorum table, NLOS attenuation table, dense vs. sparse revocation Pareto slices, incident breakdown, and academic calibration references.
 
 ---
 
@@ -143,9 +145,9 @@ See **[`RESULTS.md`](RESULTS.md)** for the complete 40-row fault matrix, 35-row 
 ```text
 daemon-mesh-verify/
 ├── LICENSE                          # CC0 1.0 Universal (CC0-1.0)
-├── README.md                        # Project overview, 7-engine verification summary, and quickstart
-├── RESULTS.md                       # Full 10-seed benchmark report, v0.0.8 closure, Tamarin/Verus/ct_dudect & 6 SVG charts
-├── .github/workflows/ci.yml         # 3-OS CI matrix + cvc5 1.3.1 + Miri (16-seed + pq-mldsa) + Kani (14/14) + Tamarin (14+3) + Verus (209)
+├── README.md                        # Project overview, 7-engine verification summary, and daemon-mesh CLI quickstart
+├── RESULTS.md                       # Full 10-seed benchmark report, v0.0.9 closure, Tamarin/Verus/ct_dudect & 6 SVG charts
+├── .github/workflows/ci.yml         # 3-OS CI matrix + cvc5 1.3.1 + Miri (16-seed + pq-mldsa) + Kani (15/15) + Tamarin (23+4) + Verus (253 + parity)
 ├── lean/
 │   ├── lean-toolchain               # Pinned leanprover/lean4:v4.36.0
 │   ├── lakefile.toml                # Zero Mathlib (Init/Std only) + 11 strict Lean 4.36 linters
@@ -161,22 +163,24 @@ daemon-mesh-verify/
 │   │   ├── EnvelopeSpec.lean        # 7 locked 2-safety header projection, zero-pad, epoch-AAD & Option A ratchet/rekey theorems
 │   │   ├── SessionAutomata.lean     # 5 locked DAEMON_AUTH_ALPN hydration & DAEMON_WITNESS_ALPN linearity theorems
 │   │   ├── KeyRotation.lean         # 4 locked zero-axiom [] device key-rotation & cache-eviction theorems (256-bit hash)
+│   │   ├── CrashRecovery.lean       # 2 locked zero-axiom [] crash-recovery monotonicity & torn-tail idempotence theorems
 │   │   ├── ExportVectors.lean       # Deterministic 632-vector golden JSON generator (schemaVersion 4.0.0, 64-char hex)
 │   │   └── ExportProtocolVectors.lean # Deterministic 28-vector protocol JSON generator (schemaVersion 1.0.0)
-│   └── scripts/audit_axioms.lean    # Automated 32-theorem signature lock & constructive axiom verifier (0 Classical.choice, 9/32 [])
+│   └── scripts/audit_axioms.lean    # Automated 34-theorem signature lock & constructive axiom verifier (0 Classical.choice, 11/34 [])
 ├── tamarin/
-│   ├── daemon_mesh.spthy            # Concurrent Dolev-Yao model (14/14 verified, 0 partial deconstructions)
-│   └── daemon_mesh_controls.spthy   # Negative-control suite (3/3 falsified, 0 partial deconstructions)
+│   ├── daemon_mesh.spthy            # Unified concurrent Dolev-Yao model (23/23 verified, 0 partial deconstructions)
+│   └── daemon_mesh_controls.spthy   # Negative-control suite (4/4 falsified incl. retained-key bug, 0 partial deconstructions)
 ├── crates/
-│   ├── Cargo.toml                   # Rust 2024 workspace (cedar 4.15.0, symcc 0.9.1, iroh 1.7.0, fips204 0.5.2, ml-kem 0.3.8, subtle, zeroize)
+│   ├── Cargo.toml                   # Rust 2024 workspace (7 members; cedar 4.15.0, symcc 0.9.1, iroh 1.7.0, fips204 0.5.2, ml-kem 0.3.8)
 │   ├── clippy.toml                  # Workspace-wide HashMap/HashSet ban for deterministic order
-│   ├── mesh-codec/                  # Zero-dep CT codecs, ClassicBle/PostQuantum cells, Option A ratchet helpers, 6 deltas + 14 Kani proofs
-│   ├── mesh-verus/                  # Standalone #![forbid(unsafe_code)] Verus unbounded refinement crate (209 verified, 0 errors)
+│   ├── mesh-codec/                  # Zero-dep CT codecs, ClassicBle/PostQuantum cells, Option A v1/v2 Sender-Key helpers + 15 Kani proofs
+│   ├── mesh-verus/                  # Standalone #![forbid(unsafe_code)] Verus refinement + compiled parity_check.rs (253 verified, 0 errors)
 │   ├── sim-core/                    # 1:1 Lean mirror, 256-bit Hash, non-short-circuiting agile sigs, ZeroizeOnDrop, SignerBackend/TEE seam
 │   ├── sim-policy/                  # Frozen raw-numeric 19-rule Cedar 4.15 evaluator, 10,752-case truth table, symcc/cvc5 (Low/Med/High)
 │   ├── sim-channel/                 # Virtual-clock heap, 3D mobility, root-manifest gossip, correlated ranging, pure-int BLE/UWB radio_link
 │   ├── sim-eval/                    # 5 stacks, 8 fault scenarios, 7-regime root sweep, 28-row radio budget, ct_dudect, Criterion, 6 SVGs
-│   └── mesh-iroh/                   # Offline Iroh 1.7 X25519MLKEM768, TLS EKM, Option A ratchet + ML-KEM-768 PCS rekey, CT open_frame_ct
+│   ├── mesh-iroh/                   # Offline Iroh 1.7 X25519MLKEM768, RatchetStrict Sender Keys, ML-KEM-768 rekey, durable RollbackSeal store
+│   └── daemon-mesh-cli/             # Zero-extra-dep reference CLI binary (`daemon-mesh`: enroll, serve, witness, invoke, revoke, recover, demo)
 ├── policies/
 │   ├── daemon.cedarschema           # Frozen Cedar 4.15 typed entity & raw numeric + root-epoch evidence schema
 │   └── daemon.cedar                 # Frozen 19 explicit permit/forbid rules enforcing numeric, presence & root-epoch bounds
@@ -189,21 +193,67 @@ daemon-mesh-verify/
 └── scripts/
     ├── ci_gate.ps1                  # Native Windows PowerShell 5.1 verification gate (Gates 0-9 + 4b-4e)
     ├── ci_gate.sh                   # POSIX / Ubuntu / macOS verification gate (Gates 0-9 + 4b-4e)
-    ├── run_tamarin.sh               # Gate 4d Tamarin Prover 1.12 runner (14/14 verified + 3/3 controls falsified)
-    └── run_verus.sh                 # Gate 4e Verus 0.2026.12.20 runner (209 verified, 0 errors, 0 bypass tokens)
+    ├── run_tamarin.sh               # Gate 4d Tamarin Prover 1.12 runner (23/23 verified + 4/4 controls falsified)
+    └── run_verus.sh                 # Gate 4e Verus 0.2026.12.20 runner (253 verified, 0 errors + verus --compile vector parity)
 ```
 
 ---
 
-## Quickstart & Reproducibility
+## `daemon-mesh` Quickstart (Offline Reference CLI)
+
+`crates/daemon-mesh-cli` provides a zero-extra-dependency, `#![forbid(unsafe_code)]` reference CLI (`daemon-mesh`) running strictly offline Iroh 1.7 QUIC (`X25519MLKEM768` + `GossipKeyMode::RatchetStrict`) with rollback-sealed durable persistence.
+
+### 1-Command Live 5-Stage Showcase (Loopback QUIC + Durable Journal)
+
+```bash
+cargo run --manifest-path crates/Cargo.toml -p daemon-mesh-cli -- demo
+```
+
+Exercises enrollment (`hub`, `phone`, `watch` + 2 Human / 2 Device guardians, `static_key_in_ram=false`), a live `640 B` `Tier::High` invocation (35 cm UWB witness + `MockHardwareEnclaveSigner` presence latch → `Permit`), a `256 B` forward-secret Sender-Key ratcheted revocation (`Deny(RevokedCid)`), torn-tail crash recovery with hardware-counter `RollbackSeal`, and planned `0`-epoch owner-root successor rotation (`epoch 0 -> 1`).
+
+### 3-Terminal Live LAN mDNS Workflow (`enroll` / `serve --mdns` / `invoke` / `revoke` / `recover`)
+
+Build once:
+```bash
+cargo build --manifest-path crates/Cargo.toml -p daemon-mesh-cli
+```
+
+**Terminal 1 — Enroll mesh & serve `hub` with rollback-sealed journal + LAN mDNS:**
+```bash
+MESH=./.mesh-demo
+./crates/target/debug/daemon-mesh enroll --mesh-dir "$MESH" --peers 3 --seed 42
+./crates/target/debug/daemon-mesh serve --mesh-dir "$MESH" --node hub --data-dir "$MESH/data_hub" --mdns --require-presence
+```
+
+**Terminal 2 — Serve `watch` proximity witness over LAN mDNS (35 cm simulated UWB):**
+```bash
+./crates/target/debug/daemon-mesh serve --mesh-dir ./.mesh-demo --node watch --data-dir ./.mesh-demo/data_watch --mdns --uwb-cm 35
+```
+
+**Terminal 3 — Invoke `Tier::High`, broadcast 256 B ratcheted revocation, and rotate owner root:**
+```bash
+MESH=./.mesh-demo
+# 1. Live 640 B Tier::High invocation (pass peer name locally or 32-byte EndpointId across LAN hosts)
+./crates/target/debug/daemon-mesh invoke --mesh-dir "$MESH" --node phone --target hub --tier high --presence --witness watch --mdns
+
+# 2. Broadcast 256 B forward-secret Sender-Key revocation (paste `delegation_cid` printed above)
+./crates/target/debug/daemon-mesh revoke --mesh-dir "$MESH" --node phone --peer hub --cid <64-hex-delegation-cid> --mdns
+
+# 3. Planned 0-epoch owner-root successor rotation (or `--mode guardian` for mixed Human+Device recovery)
+./crates/target/debug/daemon-mesh recover --mesh-dir "$MESH" --mode successor --data-dir "$MESH/data_hub"
+```
+
+---
+
+## Verification Quickstart & Reproducibility
 
 ### Prerequisites
 - **Lean 4:** [`elan`](https://github.com/leanprover/elan) (automatically selects `leanprover/lean4:v4.36.0` from [`lean/lean-toolchain`](lean/lean-toolchain)).
 - **Rust:** Stable toolchain with `rustfmt` and `clippy` (Rust `edition = "2024"`).
 - **Optional (Gate 4b):** Rust `nightly` with `miri` and `rust-src` components.
-- **Optional (Gate 4c):** [`kani-verifier`](https://github.com/model-checking/kani) (`cargo install --locked kani-verifier && cargo kani setup`) for **14/14** CBMC bit-vector proofs over `crates/mesh-codec`.
-- **Optional (Gate 4d):** [`tamarin-prover 1.12.0`](https://github.com/tamarin-prover/tamarin-prover/releases/tag/1.12.0) + `maude` (`sudo apt-get install -y maude`) for concurrent Dolev-Yao protocol verification (`scripts/run_tamarin.sh`).
-- **Optional (Gate 4e):** [`verus 0.2026.12.20.7c69201`](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.12.20.7c69201) + Rust toolchain `1.100.1-x86_64-unknown-linux-gnu` (`rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal --component rustc-dev`) for unbounded Rust refinement (`scripts/run_verus.sh`).
+- **Optional (Gate 4c):** [`kani-verifier`](https://github.com/model-checking/kani) (`cargo install --locked kani-verifier && cargo kani setup`) for **15/15** CBMC bit-vector proofs over `crates/mesh-codec`.
+- **Optional (Gate 4d):** [`tamarin-prover 1.12.0`](https://github.com/tamarin-prover/tamarin-prover/releases/tag/1.12.0) + `maude` (`sudo apt-get install -y maude`) for unified concurrent Dolev-Yao protocol verification (`scripts/run_tamarin.sh`).
+- **Optional (Gate 4e):** [`verus 0.2026.12.20.7c69201`](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.12.20.7c69201) + Rust toolchain `1.100.1-x86_64-unknown-linux-gnu` (`rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal --component rustc-dev`) for unbounded Rust refinement + `verus --compile` vector parity (`scripts/run_verus.sh`).
 - **Optional (Gate 5b):** [`cvc5 1.3.1`](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.3.1) on `PATH` (or via `$CVC5`) for live SMT verification via `cedar-policy-symcc`.
 
 ### 1. Run the Full Verification Suite (Gates 0–9 + 4b–4e)
@@ -222,7 +272,7 @@ bash scripts/ci_gate.sh
 bash scripts/ci_gate.sh --skip-bench
 ```
 
-Both scripts execute identical Gates 0–9 + 4b–4e: verified-core immutability check against working tree & `v0.0.8` tag (`Gate 0`), Lean 4 zero-warning build (`Gate 1`), forbidden-token scan and **32-theorem** `audit_axioms.lean` (`Gate 2`), deterministic 632-vector `schemaVersion: "4.0.0"` + 28-vector `schemaVersion: "1.0.0"` export parity (`Gate 3`), `#![forbid(unsafe_code)]` on all 7 crates + `clippy.toml` (`HashMap`/`HashSet` ban) + `fmt` + `clippy -D warnings` (both default and `--features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa`) + workspace tests + `sim-core --features pq-mldsa` + proptest + 10,752-case truth-table tests (`Gate 4a`), auto-detected Miri strict isolation with `-Zmiri-many-seeds=0..16` across `sim-core`, `sim-channel`, and `mesh-codec` plus single-seed `-Zmiri-seed=0` ML-DSA-44 & `MockHardwareEnclaveSigner` verification (`Gate 4b`), auto-detected Kani CBMC bit-vector verification (`14/14` harnesses) on `mesh-codec` (`Gate 4c`), auto-detected Tamarin Prover 1.12 concurrent Dolev-Yao verification (`14/14 verified` + `3/3 controls falsified`, `Gate 4d`), auto-detected Verus unbounded Rust refinement (`209 verified, 0 errors`, `Gate 4e`), 632/632 golden + 28/28 protocol + 18-flow real Ed25519/BLAKE3 differential tests (`Gate 5a`), `cedar-policy-symcc` compilation & auto-detected `cvc5` SMT proofs across `InvokeLow`, `InvokeMedium`, and `InvokeHigh` (`Gate 5b`), dual-run byte-identical replay across all **14** CSV/JSONL/SVG artifacts incl. `radio_link_budget.{csv,svg}` (`Gate 6`), Criterion smoke benches (`Gate 7`), cross-platform CI parity & scope-hygiene checks (`Gate 8`), and live offline Iroh 1.7 + ratcheted & ML-KEM-768 rekeyed `iroh-gossip` + LAN mDNS transport verification across both default (`47/47`) and `--features pq-mldsa` (`54/54`) (`Gate 9`).
+Both scripts execute identical Gates 0–9 + 4b–4e: verified-core immutability check against working tree & `v0.0.9` tag (`Gate 0`), Lean 4 zero-warning build (`Gate 1`), forbidden-token scan and **34-theorem** `audit_axioms.lean` (`0/34 Classical.choice`, `11/34 []`, `Gate 2`), deterministic 632-vector `schemaVersion: "4.0.0"` + 28-vector `schemaVersion: "1.0.0"` export parity (`Gate 3`), `#![forbid(unsafe_code)]` on all **8** crates (`7` workspace incl. `daemon-mesh-cli` + `mesh-verus`) + `clippy.toml` (`HashMap`/`HashSet` ban) + `fmt` + `clippy -D warnings` (both default and `--features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa`) + workspace tests (incl. `daemon-mesh-cli` `4/4` smoke tests) + `sim-core --features pq-mldsa` + proptest + 10,752-case truth-table tests (`Gate 4a`), auto-detected Miri strict isolation with `-Zmiri-many-seeds=0..16` across `sim-core`, `sim-channel`, and `mesh-codec` plus single-seed `-Zmiri-seed=0` ML-DSA-44 & `MockHardwareEnclaveSigner` verification (`Gate 4b`), auto-detected Kani CBMC bit-vector verification (`15/15` harnesses) on `mesh-codec` (`Gate 4c`), auto-detected Tamarin Prover 1.12 unified concurrent Dolev-Yao verification (`23/23 verified` + `4/4 controls falsified`, `Gate 4d`), auto-detected Verus unbounded Rust refinement + `verus --compile` compiled vector parity (`253 verified, 0 errors`, `632` golden + `9` root-transition + `28` protocol + `25` LEB128 + `3` crash-recovery, `Gate 4e`), 632/632 golden + 28/28 protocol + 18-flow real Ed25519/BLAKE3 differential tests (`Gate 5a`), `cedar-policy-symcc` compilation & auto-detected `cvc5` SMT proofs across `InvokeLow`, `InvokeMedium`, and `InvokeHigh` (`Gate 5b`), dual-run byte-identical replay across all **14** CSV/JSONL/SVG artifacts incl. `radio_link_budget.{csv,svg}` (`Gate 6`), Criterion smoke benches (`Gate 7`), cross-platform CI parity & scope-hygiene checks (`Gate 8`), and live offline Iroh 1.7 + ratcheted & ML-KEM-768 rekeyed `iroh-gossip` + durable `RollbackSeal` store + LAN mDNS transport verification across both default (`51/51`) and `--features pq-mldsa` (`58/58`) (`Gate 9`).
 
 ---
 
@@ -236,28 +286,32 @@ Both scripts execute identical Gates 0–9 + 4b–4e: verified-core immutability
 - **Zero cloud relays & zero cloud DNS/Pkarr:** Every endpoint binds via `Endpoint::builder(presets::Minimal)` + `RelayMode::Disabled` + `AddrFilter::ip_only()`, with a clean `TransportAdapterHook` for future short-range link adapters using exclusively permissive dependencies.
 - **Uniform length-class padded binary framing (`DAEMON_AUTH_ALPN`) & runtime `PqEnforcementPolicy`:** Default `WireProfile::ClassicBle` (`640 B` warm / `1,280 B` cold / `2,048 B` max) eliminates warm tier-length distinguishability (`warm_low == warm_high == 640 B`); opt-in `WireProfile::PostQuantum` (`8,192 B` warm / `16,384 B` cold / `32,768 B` max) pairs with orthogonal `PqEnforcementPolicy` while keeping `policies/daemon.cedar` frozen.
 - **Zero-poisoning `CidCache` (`BTreeMap`, `MAX_CACHE_ENTRIES = 256`) + `AuthSessionMachine` & `WitnessSessionMachine`:** Mirrors Lean `SessionAutomata.lean` and Verus `session_proofs.rs` unbounded non-interference, bisimulation, and at-most-once timed nonce-echo receipt linearity (`DAEMON_WITNESS_ALPN`).
-- **Continuous PQ-ratcheted, constant-time 256 B encrypted CRDT gossip (`gossip.rs`) + `ML-KEM-768` PCS re-key:** Every `GossipDelta` is sealed into the frozen exact **256 B** `BlindedGossipEnvelope` (`1 B version + 24 B nonce + 215 B padded ciphertext + 16 B keyed BLAKE3-MAC`) using zero-allocation constant-time `open_frame_ct` (`subtle::Choice` unifying MAC, length, and branchless `unpad_plaintext` into `GossipError::AuthenticationFailed`). Option A hash-chain ratcheting embeds big-endian `ratchet_step` in `nonce[0..4]` + `12 B` `(epoch, step)` AAD (`MAX_RATCHET_SKIP = 32`, `ZeroizeOnDrop`, atomic post-MAC commit); under `--features pq-mldsa`, authenticated FIPS 203 `ML-KEM-768` (`ml-kem 0.3.8`) `GossipRekeyBundle`s heal post-compromise state via `0x06 CidAnnounce` (`CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`) + `DAEMON_ARTIFACT_ALPN` (`MAX_ARTIFACT_BYTES = 32_768`) with strict root-scoped overlap enforcement (`MAX_GOSSIP_OVERLAP_KEYS = 1`).
+- **`GossipKeyMode::RatchetStrict` RAM-retention fix, Option A v2 per-sender Sender Keys ($N \ge 3$), constant-time 256 B gossip (`gossip.rs`) & `ML-KEM-768` PCS re-key:** Every `GossipDelta` is sealed into the frozen exact **256 B** `BlindedGossipEnvelope` (`1 B version + 24 B nonce + 215 B padded ciphertext + 16 B keyed BLAKE3-MAC`) using zero-allocation constant-time `open_frame_ct` (`subtle::Choice` unifying MAC, length, and branchless `unpad_plaintext` into `GossipError::AuthenticationFailed`). `GossipKeyRing` derives domain-separated `static_key: Option<Zeroizing<[u8; 32]>>`, `epoch_tag_key`, `rekey_chaining_key`, and per-sender ratchet roots (`derive_sender_ratchet_root`) then immediately calls `epoch_root.zeroize()`—in `GossipKeyMode::RatchetStrict`, `static_key` is `None` (`has_static_key() == false`, zero unratcheted epoch key retained in RAM). Option A v2 Sender Keys embed big-endian `ratchet_step` in `nonce[0..4]`, a 4 B blinded sender tag in `nonce[4..8]` (`derive_blinded_sender_tag`, matched via `mesh_codec::ct_eq_4`), and a 16 B salt in `nonce[8..24]` with `0` extra wire bytes (`MAX_RATCHET_SKIP = 32`, `ZeroizeOnDrop`, atomic post-MAC commit, exercised under a 5-node concurrent storm in E2E Test 30). Under `--features pq-mldsa`, authenticated FIPS 203 `ML-KEM-768` (`ml-kem 0.3.8`) `GossipRekeyBundle`s heal post-compromise state via `0x06 CidAnnounce` (`CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`) + `DAEMON_ARTIFACT_ALPN` (`MAX_ARTIFACT_BYTES = 32_768`) with strict root-scoped overlap enforcement (`MAX_GOSSIP_OVERLAP_KEYS = 1`).
+- **Crash-safe durable journal/checkpoint & hardware-counter `RollbackSeal` (`store.rs`):** `DurableNodeStore` persists monotonic security state (root epoch, revocations, equivocators, device rotation sequences, and advanced per-sender ratchet floors—NEVER persisting unratcheted $k_0$) to an append-only BLAKE3-hash-chained `journal.cbor` (`sync_data()`) plus atomic `checkpoint.cbor.tmp -> sync_all() -> rename("checkpoint.cbor")` sealed via `&dyn SignerBackend` (`DOMAIN_DURABLE_ROLLBACK_SEAL` + monotonic hardware `sign_counter()`). Truncates torn trailing frames idempotently, rejects mid-file `JournalHashMismatch`, and enforces fail-closed `RollbackDetected` on boot (exercised in E2E Test 31).
 
 ```bash
 cd crates
-# Default offline transport suite (47 tests: 23 unit + 1 lan_mdns + 23 loopback_e2e incl. Test 27 ratcheted FS/replay)
+# Default offline transport suite (51 tests: 25 unit + 1 lan_mdns + 25 loopback_e2e incl. Tests 30 & 31)
 cargo test -p mesh-iroh -- --nocapture
 
-# Post-quantum ML-DSA-44 + ML-KEM-768 transport suite (54 tests: 24 unit + 1 lan_mdns + 29 loopback_e2e)
-# Includes Test 28 (ML-KEM-768 PCS gossip re-key healing via CidAnnounce kind=7) & Test 29 (MockHardwareEnclaveSigner hybrid PQ)
+# Post-quantum ML-DSA-44 + ML-KEM-768 transport suite (58 tests: 26 unit + 1 lan_mdns + 31 loopback_e2e)
+# Includes Tests 28 (ML-KEM-768 PCS rekey), 29 (MockHardwareEnclaveSigner), 30 (5-node Sender-Key storm), 31 (durable crash/rollback)
 cargo test -p mesh-iroh --features pq-mldsa -- --nocapture
+
+# Reference CLI integration smoke suite (4 tests, default + pq-mldsa)
+cargo test -p daemon-mesh-cli -- --nocapture
 
 # Live LAN mDNS zero-IP discovery test (passes ONLY 32-byte EndpointId; set SIM_REQUIRE_MDNS=1 on LAN hosts)
 SIM_REQUIRE_MDNS=1 cargo test -p mesh-iroh --test lan_mdns -- --nocapture
 ```
 
-### 2. Tamarin Prover 1.12 (Gate 4d) & Verus Unbounded Refinement (Gate 4e)
+### 2. Tamarin Prover 1.12 (Gate 4d) & Verus Unbounded Refinement + Compiled Parity (Gate 4e)
 
 ```bash
-# Gate 4d: Tamarin Prover 1.12 concurrent Dolev-Yao model (14/14 verified) + negative controls (3/3 falsified)
+# Gate 4d: Tamarin Prover 1.12 unified Dolev-Yao model (23/23 verified) + negative controls (4/4 falsified)
 bash scripts/run_tamarin.sh
 
-# Gate 4e: Verus 0.2026.12.20 unbounded Rust refinement in crates/mesh-verus (209 verified, 0 errors)
+# Gate 4e: Verus 0.2026.12.20 unbounded Rust refinement (253 verified, 0 errors) + verus --compile parity (632+9+28+25+3)
 bash scripts/run_verus.sh
 ```
 
@@ -272,7 +326,7 @@ MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p sim-channel --li
 MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test -p mesh-codec --lib -- --skip prop_
 MIRIFLAGS="-Zmiri-seed=0" cargo +nightly miri test -p sim-core --features pq-mldsa --lib -- miri_fast_pq_mldsa_
 
-# Gate 4c: Kani CBMC exhaustive bit-vector verification (14/14 harnesses)
+# Gate 4c: Kani CBMC exhaustive bit-vector verification (15/15 harnesses)
 cargo install --locked kani-verifier && cargo kani setup
 cargo kani -p mesh-codec --output-format terse
 
@@ -326,17 +380,17 @@ lake exe export_protocol_vectors ../vectors/v006_protocol_vectors.json
 ## Continuous Integration
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) triggers on `push` and `pull_request` to `main` and `master` (as well as `workflow_dispatch`), running **5 jobs**:
-1. **`verify-matrix` (`ubuntu-latest`, `macos-latest`, `windows-latest`):** Installs `leanprover/lean4:v4.36.0`, Rust stable, and `cvc5` (`cvc5 1.3.1` static releases on Ubuntu and Windows + Homebrew `cvc5` on macOS, exporting `CVC5` into `$GITHUB_ENV`), then executes `scripts/ci_gate.sh` or `scripts/ci_gate.ps1` (including default + `pq-mldsa` clippy across `sim-core`, `mesh-iroh`, and `sim-eval`, 14/14 Gate 6 replay, and 47/54 Gate 9 live transport tests).
-2. **`miri-strict-isolation` (`ubuntu-latest`):** Installs Rust `nightly` with `miri` and `rust-src`, verifies `sim-core --lib`, `sim-channel --lib` (incl. `radio_link`), and `mesh-codec --lib -- --skip prop_` under strict isolation with `MIRIFLAGS="-Zmiri-many-seeds=0..16"`, and verifies live FIPS 204 ML-DSA-44 + `MockHardwareEnclaveSigner` under `MIRIFLAGS="-Zmiri-seed=0" cargo +nightly miri test -p sim-core --features pq-mldsa --lib -- miri_fast_pq_mldsa_`.
-3. **`kani-codec-verify` (`ubuntu-latest`):** Installs `kani-verifier` (`CBMC`) and exhaustively verifies all **14** `mesh-codec` canonical codec, `WireProfile::PostQuantum`, `0x06 CidAnnounce`, Option A ratchet nonce/AAD, and session-automata bit-vector harnesses via `cargo kani -p mesh-codec --output-format terse`.
-4. **`tamarin-protocol-verify` (`ubuntu-latest`):** Installs `maude` and `tamarin-prover 1.12.0` and runs `bash scripts/run_tamarin.sh` asserting **14/14 verified** on `tamarin/daemon_mesh.spthy`, **3/3 falsified** on `tamarin/daemon_mesh_controls.spthy`, and `0` partial deconstructions.
-5. **`verus-rust-refine` (`ubuntu-latest`):** Installs Rust `1.100.1-x86_64-unknown-linux-gnu` (`--component rustc-dev`) and `verus 0.2026.12.20.7c69201` and runs `bash scripts/run_verus.sh` asserting **209 verified, 0 errors** and `0` bypass tokens across `crates/mesh-verus/`.
+1. **`verify-matrix` (`ubuntu-latest`, `macos-latest`, `windows-latest`):** Installs `leanprover/lean4:v4.36.0`, Rust stable, and `cvc5` (`cvc5 1.3.1` static releases on Ubuntu and Windows + Homebrew `cvc5` on macOS, exporting `CVC5` into `$GITHUB_ENV`), then executes `scripts/ci_gate.sh` or `scripts/ci_gate.ps1` (including default + `pq-mldsa` clippy across `sim-core`, `mesh-iroh`, `sim-eval`, and `daemon-mesh-cli`, `daemon-mesh-cli` `4/4` smoke tests, 14/14 Gate 6 replay, and 51/58 Gate 9 live transport tests).
+2. **`miri-strict-isolation` (`ubuntu-latest`):** Installs Rust `nightly` with `miri` and `rust-src`, verifies `sim-core --lib`, `sim-channel --lib` (incl. `radio_link`), and `mesh-codec --lib -- --skip prop_` (25 tests) under strict isolation with `MIRIFLAGS="-Zmiri-many-seeds=0..16"`, and verifies live FIPS 204 ML-DSA-44 + `MockHardwareEnclaveSigner` under `MIRIFLAGS="-Zmiri-seed=0" cargo +nightly miri test -p sim-core --features pq-mldsa --lib -- miri_fast_pq_mldsa_`.
+3. **`kani-codec-verify` (`ubuntu-latest`):** Installs `kani-verifier` (`CBMC`) and exhaustively verifies all **15** `mesh-codec` canonical codec, `WireProfile::PostQuantum`, `0x06 CidAnnounce`, Option A v1 & v2 Sender-Key ratchet nonce/`ct_eq_4`, and session-automata bit-vector harnesses via `cargo kani -p mesh-codec --output-format terse`.
+4. **`tamarin-protocol-verify` (`ubuntu-latest`):** Installs `maude` and `tamarin-prover 1.12.0` and runs `bash scripts/run_tamarin.sh` asserting **23/23 verified** on `tamarin/daemon_mesh.spthy`, **4/4 falsified** on `tamarin/daemon_mesh_controls.spthy`, and `0` partial deconstructions.
+5. **`verus-rust-refine` (`ubuntu-latest`):** Installs Rust `1.100.1-x86_64-unknown-linux-gnu` (`--component rustc-dev`) and `verus 0.2026.12.20.7c69201` and runs `bash scripts/run_verus.sh` asserting **253 verified, 0 errors**, `0` bypass tokens across `crates/mesh-verus/src/*.rs` and `parity_check.rs`, and full `verus --compile` vector parity (**632** golden + **9** root-transition + **28** protocol + **25** LEB128 + **3** crash-recovery).
 
 ---
 
 ## Scope Discipline
 
-All specifications, proofs, simulator models, policies, transport tests, and telemetry strictly use distributed-systems, formal-verification, and stochastic-channel-reliability abstractions (`ByzantineFault`, `Equivocation`, `StochasticChannelError`, `RevocationConvergence`, `PartitionSchedule`, `CausalAnchoring`, `TransitDelayAndCorrelation`, `RootCompromiseRecovery`). No hardware radio drivers or external relay infrastructure are included.
+All specifications, proofs, simulator models, policies, transport tests, CLI tooling, and telemetry strictly use distributed-systems, formal-verification, and stochastic-channel-reliability abstractions (`ByzantineFault`, `Equivocation`, `StochasticChannelError`, `RevocationConvergence`, `PartitionSchedule`, `CausalAnchoring`, `TransitDelayAndCorrelation`, `RootCompromiseRecovery`, `CrashRecovery`). No hardware radio drivers or external relay infrastructure are included.
 
 ---
 

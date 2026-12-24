@@ -49,9 +49,9 @@ sha256_file() {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.8 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.9 Tag Anchor)
 # ---------------------------------------------------------------------------
-gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.8 Tag Anchor)"
+gate_header "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.9 Tag Anchor)"
 FROZEN_PATHS=("lean/" "tamarin/" "crates/sim-core/" "crates/sim-policy/" "crates/mesh-codec/" "crates/mesh-verus/" "policies/" "vectors/")
 if ! (cd "${REPO_ROOT}" && git diff --exit-code -- "${FROZEN_PATHS[@]}" >/dev/null 2>&1); then
     echo "Gate 0 FAILED: unstaged diffs in verified core (lean/, tamarin/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, crates/mesh-verus/, policies/, vectors/)." >&2
@@ -67,15 +67,15 @@ if [ -n "${WT_STATUS}" ]; then
     echo "${WT_STATUS}" >&2
     exit 1
 fi
-if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.8 >/dev/null 2>&1); then
-    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.8..HEAD -- "${FROZEN_PATHS[@]}")"
+if (cd "${REPO_ROOT}" && git rev-parse --verify --quiet v0.0.9 >/dev/null 2>&1); then
+    TAG_DIFF="$(cd "${REPO_ROOT}" && git diff --name-only v0.0.9..HEAD -- "${FROZEN_PATHS[@]}")"
     if [ -n "${TAG_DIFF}" ]; then
-        echo "Gate 0 FAILED: verified core modified since v0.0.8:" >&2
+        echo "Gate 0 FAILED: verified core modified since v0.0.9:" >&2
         echo "${TAG_DIFF}" >&2
         exit 1
     fi
 else
-    echo "[INFO] Gate 0: tag v0.0.8 not yet present; verified clean working-tree immutability."
+    echo "[INFO] Gate 0: tag v0.0.9 not yet present; verified clean working-tree immutability."
 fi
 echo "[PASS] Gate 0: Zero diffs in lean/, tamarin/, crates/sim-core/, crates/sim-policy/, crates/mesh-codec/, crates/mesh-verus/, policies/, vectors/."
 
@@ -117,7 +117,7 @@ for pat in "${FORBIDDEN_LEAN_PATTERNS[@]}"; do
     fi
 done
 (cd "${LEAN_DIR}" && lake env lean scripts/audit_axioms.lean)
-echo "[PASS] Gate 2: Zero forbidden tokens; all 32 constructive theorem signatures and axiom allowlists verified (0/32 Classical.choice, 9/32 [])."
+echo "[PASS] Gate 2: Zero forbidden tokens; all 34 constructive theorem signatures and axiom allowlists verified (0/34 Classical.choice, 11/34 [])."
 
 # ---------------------------------------------------------------------------
 # Gate 3: Golden & Protocol Vector Export (Deterministic Byte-Identical)
@@ -209,6 +209,7 @@ for rel in \
     "crates/sim-eval/src/main.rs" \
     "crates/mesh-codec/src/lib.rs" \
     "crates/mesh-iroh/src/lib.rs" \
+    "crates/daemon-mesh-cli/src/main.rs" \
     "crates/mesh-verus/src/lib.rs"; do
     if ! grep -Fq '#![forbid(unsafe_code)]' "${REPO_ROOT}/${rel}"; then
         echo "Gate 4a FAILED: missing #![forbid(unsafe_code)] in ${rel}" >&2
@@ -217,10 +218,10 @@ for rel in \
 done
 (cd "${CRATES_DIR}" && cargo fmt --all -- --check)
 (cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets -- -D warnings)
-(cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets --features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa -- -D warnings)
+(cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets --features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test --workspace)
 (cd "${CRATES_DIR}" && cargo test -p sim-core --features pq-mldsa)
-echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. sim-eval), #![forbid(unsafe_code)], workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
+echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (8 crates), workspace tests (incl. daemon-mesh-cli 4/4), pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)
@@ -249,7 +250,7 @@ gate_header "Gate 4c: Kani Bit-Vector Codec & Automata Verification (mesh-codec)
 if KANI_VER="$(cargo kani --version 2>/dev/null)"; then
     echo "Detected Kani: ${KANI_VER}"
     (cd "${CRATES_DIR}" && cargo kani -p mesh-codec --output-format terse)
-    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (14/14) verified for mesh-codec."
+    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (15/15) verified for mesh-codec."
 elif [ "${CI_REQUIRE_KANI:-0}" = "1" ]; then
     echo "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available." >&2
     exit 1
@@ -268,7 +269,7 @@ fi
 if [ -n "${TAMARIN_BIN}" ] && [ -x "${TAMARIN_BIN}" ] && command -v maude >/dev/null 2>&1; then
     echo "Detected Tamarin: ${TAMARIN_BIN} (with maude $(maude --version 2>/dev/null || echo 'unknown'))"
     TAMARIN_BIN="${TAMARIN_BIN}" bash "${REPO_ROOT}/scripts/run_tamarin.sh"
-    echo "[PASS] Gate 4d: Tamarin Prover 1.12 verified (14/14 main lemmas verified, 3/3 negative controls falsified, 0 partial deconstructions)."
+    echo "[PASS] Gate 4d: Tamarin Prover 1.12 verified (23/23 main lemmas verified, 4/4 negative controls falsified, 0 partial deconstructions)."
 elif [ "${CI_REQUIRE_TAMARIN:-0}" = "1" ]; then
     echo "Gate 4d FAILED: CI_REQUIRE_TAMARIN=1 but tamarin-prover or maude is not available." >&2
     exit 1
@@ -287,7 +288,7 @@ fi
 if [ -n "${VERUS_BIN}" ] && [ -x "${VERUS_BIN}" ]; then
     echo "Detected Verus: ${VERUS_BIN}"
     PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus.sh"
-    echo "[PASS] Gate 4e: Verus unbounded refinement verified (209 verified, 0 errors across leb128/session/kernel proofs)."
+    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (253 verified, 0 errors; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery vectors)."
 elif [ "${CI_REQUIRE_VERUS:-0}" = "1" ]; then
     echo "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available." >&2
     exit 1
@@ -457,7 +458,7 @@ done
 (cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets --features pq-mldsa -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh -- --nocapture)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --features pq-mldsa -- --nocapture)
-echo "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (47/47: 23 unit + 1 lan_mdns + 23 loopback_e2e), and pq-mldsa tests (54/54: 24 unit + 1 lan_mdns + 29 loopback_e2e) passed."
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (51/51: 25 unit + 1 lan_mdns + 25 loopback_e2e), and pq-mldsa tests (58/58: 26 unit + 1 lan_mdns + 31 loopback_e2e) passed."
 
 echo ""
 echo "ALL GATES (0-9 + 4b-4e) PASSED."

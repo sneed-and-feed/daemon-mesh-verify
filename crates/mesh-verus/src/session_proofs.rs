@@ -10,7 +10,7 @@
 //! 2. `WitnessSessionMachine`:
 //!    - At-most-once receipt emission per session and per echo counter (`receipt_count <= 1`).
 //!    - Strict temporal RTT bound (`t1 >= t0 && t1 - t0 <= max_bound_rtt_ns`) on every state
-//!      reaching `ReceiptEmitted`, preserved across arbitrary event sequences.
+//!      reaching `Terminated(WitnessOutcome::Receipt)`, preserved across arbitrary event sequences.
 
 use vstd::prelude::*;
 
@@ -266,6 +266,17 @@ impl AuthSessionMachine {
     {
         match self.state {
             AuthSessionState::Terminated { .. } => true,
+            AuthSessionState::Idle | AuthSessionState::AwaitingHydration { .. } => false,
+        }
+    }
+
+    /// Return `true` iff the session terminated with `permit == true`.
+    pub fn is_permitted(&self) -> (res: bool)
+        ensures
+            res <==> (self.state == AuthSessionState::Terminated { permit: true }),
+    {
+        match self.state {
+            AuthSessionState::Terminated { permit } => permit,
             AuthSessionState::Idle | AuthSessionState::AwaitingHydration { .. } => false,
         }
     }
@@ -567,10 +578,15 @@ pub fn run_auth_trace_non_interference(
 // Part 2: WitnessSessionMachine (`DAEMON_WITNESS_ALPN`)
 // ===========================================================================
 
-/// Rejection reason for a terminated `DAEMON_WITNESS_ALPN` session without receipt issuance.
+/// Terminal or intermediate outcome of a `DAEMON_WITNESS_ALPN` session,
+/// matching `crates/mesh-codec/src/session.rs` 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WitnessRejectReason {
-    /// Rejected due to cryptographic channel-binding mismatch.
+pub enum WitnessOutcome {
+    /// Session has not yet terminated.
+    None,
+    /// Single Ed25519 proximity witness receipt issued after channel binding and RTT bound passed.
+    Receipt,
+    /// Rejected due to cryptographic channel-binding mismatch (`403`).
     RejectedChannelBinding,
     /// Rejected by witness policy (self-witnessing, revoked, equivocating, or bad epoch hash).
     RejectedPolicy,
@@ -580,7 +596,8 @@ pub enum WitnessRejectReason {
     MalformedProtocol,
 }
 
-/// State of a `DAEMON_WITNESS_ALPN` distance-bounding witness session.
+/// State of a `DAEMON_WITNESS_ALPN` distance-bounding witness session,
+/// matching `crates/mesh-codec/src/session.rs` 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessSessionState {
     /// Initial state awaiting `WitnessChallenge`.
@@ -593,15 +610,8 @@ pub enum WitnessSessionState {
         echo_nonce: u64,
         t0: u64,
     },
-    /// Absorbing terminal state after emitting a single verified proximity receipt.
-    ReceiptEmitted {
-        echo_counter: u64,
-        echo_nonce: u64,
-        t0: u64,
-        t1: u64,
-    },
-    /// Absorbing terminal rejection state with zero receipts emitted.
-    Rejected(WitnessRejectReason),
+    /// Absorbing terminal state carrying the final [`WitnessOutcome`].
+    Terminated(WitnessOutcome),
 }
 
 /// Input events driving [`WitnessSessionMachine`].
@@ -631,41 +641,65 @@ pub struct WitnessSessionMachine {
     pub receipt_count: u8,
     pub max_bound_rtt_ns: u64,
     pub emitted_counter: Option<u64>,
+    pub emitted_t0: Option<u64>,
+    pub emitted_t1: Option<u64>,
 }
 
-/// Spec predicate: whether a `WitnessSessionState` is terminal (`ReceiptEmitted` or `Rejected`).
+/// Spec predicate: whether a `WitnessSessionState` is terminal (`Terminated(_)`).
 pub open spec fn spec_witness_is_terminated(st: WitnessSessionState) -> bool {
     match st {
-        WitnessSessionState::ReceiptEmitted { .. } | WitnessSessionState::Rejected(_) => true,
+        WitnessSessionState::Terminated(_) => true,
         WitnessSessionState::Idle
         | WitnessSessionState::ChallengeVerified
         | WitnessSessionState::EchoIssued { .. } => false,
     }
 }
 
+/// Spec accessor mirroring `WitnessSessionMachine::outcome`.
+pub open spec fn spec_witness_outcome(st: WitnessSessionState) -> WitnessOutcome {
+    match st {
+        WitnessSessionState::Terminated(out) => out,
+        WitnessSessionState::Idle
+        | WitnessSessionState::ChallengeVerified
+        | WitnessSessionState::EchoIssued { .. } => WitnessOutcome::None,
+    }
+}
+
 /// Inductive safety invariant for `WitnessSessionMachine`:
-/// - Before `ReceiptEmitted` (and in any `Rejected` state): `receipt_count == 0` and `emitted_counter.is_none()`.
-/// - In `ReceiptEmitted { echo_counter, t0, t1, .. }`:
-///   `receipt_count == 1`, `emitted_counter == Some(echo_counter)`, AND strict temporal RTT bound
+/// - Before `Terminated(WitnessOutcome::Receipt)` (and in any rejected terminal state):
+///   `receipt_count == 0`, `emitted_counter.is_none()`, `emitted_t0.is_none()`, `emitted_t1.is_none()`.
+/// - `Terminated(WitnessOutcome::None)` is unreachable.
+/// - In `Terminated(WitnessOutcome::Receipt)`:
+///   `receipt_count == 1`, `emitted_counter.is_some()`, `emitted_t0 == Some(t0)`,
+///   `emitted_t1 == Some(t1)`, AND strict temporal RTT bound
 ///   `t1 >= t0 && t1 - t0 <= max_bound_rtt_ns` holds!
 pub open spec fn spec_witness_inv(m: WitnessSessionMachine) -> bool {
     match m.state {
         WitnessSessionState::Idle
         | WitnessSessionState::ChallengeVerified
-        | WitnessSessionState::EchoIssued { .. }
-        | WitnessSessionState::Rejected(_) => {
-            m.receipt_count == 0 && m.emitted_counter.is_none()
+        | WitnessSessionState::EchoIssued { .. } => {
+            m.receipt_count == 0
+                && m.emitted_counter.is_none()
+                && m.emitted_t0.is_none()
+                && m.emitted_t1.is_none()
         }
-        WitnessSessionState::ReceiptEmitted {
-            echo_counter,
-            t0,
-            t1,
-            ..
-        } => {
+        WitnessSessionState::Terminated(WitnessOutcome::None) => false,
+        WitnessSessionState::Terminated(WitnessOutcome::RejectedChannelBinding)
+        | WitnessSessionState::Terminated(WitnessOutcome::RejectedPolicy)
+        | WitnessSessionState::Terminated(WitnessOutcome::BoundTimeout)
+        | WitnessSessionState::Terminated(WitnessOutcome::MalformedProtocol) => {
+            m.receipt_count == 0
+                && m.emitted_counter.is_none()
+                && m.emitted_t0.is_none()
+                && m.emitted_t1.is_none()
+        }
+        WitnessSessionState::Terminated(WitnessOutcome::Receipt) => {
             m.receipt_count == 1
-                && m.emitted_counter == Some(echo_counter)
-                && t1 >= t0
-                && t1 - t0 <= m.max_bound_rtt_ns
+                && m.emitted_counter.is_some()
+                && match (m.emitted_t0, m.emitted_t1) {
+                    (Some(t0), Some(t1)) => t1 >= t0 && t1 - t0 <= m.max_bound_rtt_ns,
+                    _ => false,
+                }
         }
     }
 }
@@ -679,12 +713,29 @@ impl WitnessSessionMachine {
             m.receipt_count == 0,
             m.max_bound_rtt_ns == max_bound_rtt_ns,
             m.emitted_counter.is_none(),
+            m.emitted_t0.is_none(),
+            m.emitted_t1.is_none(),
     {
         WitnessSessionMachine {
             state: WitnessSessionState::Idle,
             receipt_count: 0,
             max_bound_rtt_ns,
             emitted_counter: None,
+            emitted_t0: None,
+            emitted_t1: None,
+        }
+    }
+
+    /// Return the terminal [`WitnessOutcome`], or [`WitnessOutcome::None`] if not yet terminated.
+    pub fn outcome(&self) -> (out: WitnessOutcome)
+        ensures
+            out == spec_witness_outcome(self.state),
+    {
+        match self.state {
+            WitnessSessionState::Terminated(out) => out,
+            WitnessSessionState::Idle
+            | WitnessSessionState::ChallengeVerified
+            | WitnessSessionState::EchoIssued { .. } => WitnessOutcome::None,
         }
     }
 
@@ -696,7 +747,7 @@ impl WitnessSessionMachine {
     /// - Per-counter linearity: once a receipt is emitted for `emitted_counter`, no second
     ///   receipt can ever be emitted for the same or any other counter.
     /// - Strict temporal RTT bound (`t1 >= t0 && t1 - t0 <= max_bound_rtt_ns`) on every state
-    ///   reaching `ReceiptEmitted`.
+    ///   reaching `Terminated(WitnessOutcome::Receipt)`.
     /// - Terminal-state absorption.
     pub fn step(&mut self, event: WitnessSessionEvent) -> (next_state: WitnessSessionState)
         requires
@@ -714,24 +765,26 @@ impl WitnessSessionMachine {
                     && final(self).state == old(self).state
             ),
             match final(self).state {
-                WitnessSessionState::ReceiptEmitted {
-                    echo_counter,
-                    t0,
-                    t1,
-                    ..
-                } => {
+                WitnessSessionState::Terminated(WitnessOutcome::Receipt) => {
                     final(self).receipt_count == 1
-                        && final(self).emitted_counter == Some(echo_counter)
-                        && t1 >= t0
-                        && t1 - t0 <= final(self).max_bound_rtt_ns
+                        && final(self).emitted_counter.is_some()
+                        && match (final(self).emitted_t0, final(self).emitted_t1) {
+                            (Some(t0), Some(t1)) => {
+                                t1 >= t0 && t1 - t0 <= final(self).max_bound_rtt_ns
+                            }
+                            _ => false,
+                        }
                 }
-                _ => final(self).receipt_count == 0 && final(self).emitted_counter.is_none(),
+                _ => {
+                    final(self).receipt_count == 0
+                        && final(self).emitted_counter.is_none()
+                        && final(self).emitted_t0.is_none()
+                        && final(self).emitted_t1.is_none()
+                }
             },
     {
         match self.state {
-            WitnessSessionState::ReceiptEmitted { .. } | WitnessSessionState::Rejected(_) => {
-                self.state
-            }
+            WitnessSessionState::Terminated(_) => self.state,
 
             WitnessSessionState::Idle => {
                 self.state = match event {
@@ -740,11 +793,9 @@ impl WitnessSessionMachine {
                         subject_valid,
                     } => {
                         if !channel_binding_ok {
-                            WitnessSessionState::Rejected(
-                                WitnessRejectReason::RejectedChannelBinding,
-                            )
+                            WitnessSessionState::Terminated(WitnessOutcome::RejectedChannelBinding)
                         } else if !subject_valid {
-                            WitnessSessionState::Rejected(WitnessRejectReason::RejectedPolicy)
+                            WitnessSessionState::Terminated(WitnessOutcome::RejectedPolicy)
                         } else {
                             WitnessSessionState::ChallengeVerified
                         }
@@ -752,7 +803,7 @@ impl WitnessSessionMachine {
                     WitnessSessionEvent::IssueEcho { .. }
                     | WitnessSessionEvent::RecvEchoResponse { .. }
                     | WitnessSessionEvent::RecvUnexpected => {
-                        WitnessSessionState::Rejected(WitnessRejectReason::MalformedProtocol)
+                        WitnessSessionState::Terminated(WitnessOutcome::MalformedProtocol)
                     }
                 };
                 self.state
@@ -772,7 +823,7 @@ impl WitnessSessionMachine {
                     WitnessSessionEvent::RecvChallenge { .. }
                     | WitnessSessionEvent::RecvEchoResponse { .. }
                     | WitnessSessionEvent::RecvUnexpected => {
-                        WitnessSessionState::Rejected(WitnessRejectReason::MalformedProtocol)
+                        WitnessSessionState::Terminated(WitnessOutcome::MalformedProtocol)
                     }
                 };
                 self.state
@@ -786,28 +837,24 @@ impl WitnessSessionMachine {
                 match event {
                     WitnessSessionEvent::RecvEchoResponse { resp_nonce, t1 } => {
                         if resp_nonce != echo_nonce {
-                            self.state = WitnessSessionState::Rejected(
-                                WitnessRejectReason::MalformedProtocol,
-                            );
+                            self.state =
+                                WitnessSessionState::Terminated(WitnessOutcome::MalformedProtocol);
                         } else if t1 < t0 || t1 - t0 > self.max_bound_rtt_ns {
                             self.state =
-                                WitnessSessionState::Rejected(WitnessRejectReason::BoundTimeout);
+                                WitnessSessionState::Terminated(WitnessOutcome::BoundTimeout);
                         } else {
                             self.receipt_count = self.receipt_count + 1;
                             self.emitted_counter = Some(echo_counter);
-                            self.state = WitnessSessionState::ReceiptEmitted {
-                                echo_counter,
-                                echo_nonce,
-                                t0,
-                                t1,
-                            };
+                            self.emitted_t0 = Some(t0);
+                            self.emitted_t1 = Some(t1);
+                            self.state = WitnessSessionState::Terminated(WitnessOutcome::Receipt);
                         }
                     }
                     WitnessSessionEvent::RecvChallenge { .. }
                     | WitnessSessionEvent::IssueEcho { .. }
                     | WitnessSessionEvent::RecvUnexpected => {
                         self.state =
-                            WitnessSessionState::Rejected(WitnessRejectReason::MalformedProtocol);
+                            WitnessSessionState::Terminated(WitnessOutcome::MalformedProtocol);
                     }
                 }
                 self.state
@@ -819,10 +866,10 @@ impl WitnessSessionMachine {
 /// Unbounded trace verification for `WitnessSessionMachine`:
 /// for ANY `max_bound_rtt_ns: u64` and ANY finite event sequence `events` of arbitrary length `N`:
 /// - `receipt_count <= 1` at every step and at termination.
-/// - Every reachable `ReceiptEmitted { echo_counter, t0, t1, .. }` state strictly satisfies
-///   `t1 >= t0 && t1 - t0 <= max_bound_rtt_ns` and `emitted_counter == Some(echo_counter)`.
-/// - Once `ReceiptEmitted` is reached, all subsequent events in the trace cannot alter state
-///   or emit another receipt.
+/// - Every reachable `Terminated(WitnessOutcome::Receipt)` state strictly satisfies
+///   `t1 >= t0 && t1 - t0 <= max_bound_rtt_ns` and `emitted_counter.is_some()`.
+/// - Once `Terminated(WitnessOutcome::Receipt)` is reached, all subsequent events in the trace
+///   cannot alter state or emit another receipt.
 pub fn run_witness_trace(
     max_bound_rtt_ns: u64,
     events: &[WitnessSessionEvent],
@@ -832,16 +879,13 @@ pub fn run_witness_trace(
         machine.max_bound_rtt_ns == max_bound_rtt_ns,
         machine.receipt_count <= 1,
         match machine.state {
-            WitnessSessionState::ReceiptEmitted {
-                echo_counter,
-                t0,
-                t1,
-                ..
-            } => {
+            WitnessSessionState::Terminated(WitnessOutcome::Receipt) => {
                 machine.receipt_count == 1
-                    && machine.emitted_counter == Some(echo_counter)
-                    && t1 >= t0
-                    && t1 - t0 <= max_bound_rtt_ns
+                    && machine.emitted_counter.is_some()
+                    && match (machine.emitted_t0, machine.emitted_t1) {
+                        (Some(t0), Some(t1)) => t1 >= t0 && t1 - t0 <= max_bound_rtt_ns,
+                        _ => false,
+                    }
             }
             _ => machine.receipt_count == 0 && machine.emitted_counter.is_none(),
         },
@@ -870,10 +914,7 @@ pub fn verify_witness_receipt_at_most_once(
 )
     requires
         spec_witness_inv(*old(machine)),
-        match old(machine).state {
-            WitnessSessionState::ReceiptEmitted { .. } => true,
-            _ => false,
-        },
+        old(machine).state == WitnessSessionState::Terminated(WitnessOutcome::Receipt),
     ensures
         *final(machine) == *old(machine),
         final(machine).receipt_count == 1,

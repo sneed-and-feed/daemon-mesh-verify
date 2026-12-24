@@ -18,11 +18,13 @@ mod kani_proofs;
 pub use envelope::{
     BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
     BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_RATCHET_AAD_BYTES,
-    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
-    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, ct_eq_32,
-    encode_ratchet_nonce, epoch_aad_bytes, epoch_step_aad_bytes, extract_ratchet_salt_from_nonce,
-    extract_ratchet_step_from_nonce, open_with_primitives, pad_plaintext,
-    seal_padded_with_primitives, seal_with_primitives, unpad_plaintext,
+    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_SENDER_SALT_BYTES,
+    BLINDED_GOSSIP_SENDER_TAG_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_4, ct_eq_16,
+    ct_eq_32, encode_ratchet_nonce, encode_sender_ratchet_nonce, epoch_aad_bytes,
+    epoch_step_aad_bytes, extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
+    extract_sender_salt_from_nonce, extract_sender_tag_from_nonce, open_with_primitives,
+    pad_plaintext, seal_padded_with_primitives, seal_with_primitives, unpad_plaintext,
 };
 pub use gossip_codec::{
     CID_ANNOUNCE_KIND_FAULT, CID_ANNOUNCE_KIND_GOSSIP_REKEY, CID_ANNOUNCE_KIND_KEY_ROTATION,

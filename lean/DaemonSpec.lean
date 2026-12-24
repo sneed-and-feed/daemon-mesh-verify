@@ -9,4 +9,5 @@ import DaemonSpec.NonVacuity
 import DaemonSpec.EnvelopeSpec
 import DaemonSpec.SessionAutomata
 import DaemonSpec.KeyRotation
+import DaemonSpec.CrashRecovery
 import DaemonSpec.ExportVectors

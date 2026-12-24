@@ -12,7 +12,10 @@
 //! - [`kernel_proofs`]: Unbounded delegation chain revocation fail-closed, monotonic
 //!   scope attenuation across arbitrary depth `N`, root equivocation freeze on high-tier
 //!   admission, and root transition non-zero successor commitment + strict epoch increase.
+//! - [`crash_recovery_proofs`]: Crash-safe durable security-state journaling (`DurableState`),
+//!   unbounded `recover_journal` monotonic security, and `recover_frames` torn-tail idempotence.
 
+pub mod crash_recovery_proofs;
 pub mod kernel_proofs;
 pub mod leb128_proofs;
 pub mod session_proofs;

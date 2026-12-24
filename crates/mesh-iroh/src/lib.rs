@@ -11,13 +11,15 @@ pub mod handler;
 pub mod pq_transport;
 pub mod root_recovery;
 pub mod rotation;
+pub mod store;
 pub mod transport;
 pub mod wire;
 pub mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
@@ -28,10 +30,10 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::Gossip;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use sim_core::{
-    AgileKeypair, CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did,
+    AgileKeypair, CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did, Hash,
     NodeState, PublicKeyMaterial, RootFaultEvidence, SigAlg, SignatureMaterial, SignedRecoveryVeto,
     SignedRevocation, SignedUserPresenceAttestation, SignerBackend, Timestamp, UserPresenceBody,
-    to_dag_cbor,
+    merge_equivocators, merge_revocations, to_dag_cbor,
 };
 use sim_policy::PolicyEngine;
 use thiserror::Error;
@@ -57,9 +59,14 @@ use crate::gossip::{
 };
 pub use crate::gossip::{
     BLINDED_GOSSIP_RATCHET_AAD_BYTES, BLINDED_GOSSIP_RATCHET_SALT_BYTES,
+    BLINDED_GOSSIP_SENDER_SALT_BYTES, BLINDED_GOSSIP_SENDER_TAG_BYTES,
     CID_ANNOUNCE_KIND_GOSSIP_REKEY, DOMAIN_GOSSIP_PQ_REKEY, DOMAIN_GOSSIP_RATCHET,
-    MAX_RATCHET_SKIP, encode_ratchet_nonce, epoch_step_aad_bytes, extract_ratchet_salt_from_nonce,
-    extract_ratchet_step_from_nonce,
+    DOMAIN_GOSSIP_REKEY_CHAIN, DOMAIN_GOSSIP_SENDER_RATCHET, DOMAIN_GOSSIP_SENDER_TAG_KEY,
+    DOMAIN_GOSSIP_STATIC_SUBROOT, GossipKeyMode, MAX_RATCHET_SKIP, RecvRatchetState, ct_eq_4,
+    derive_blinded_sender_tag, derive_sender_ratchet_root, derive_static_subroot,
+    encode_ratchet_nonce, encode_sender_ratchet_nonce, epoch_step_aad_bytes,
+    extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
+    extract_sender_salt_from_nonce, extract_sender_tag_from_nonce,
 };
 #[cfg(feature = "pq-mldsa")]
 pub use crate::gossip::{
@@ -83,6 +90,13 @@ use crate::root_recovery::{
 };
 use crate::rotation::{
     KeyRotationLedger, KeyRotationRecord, RotationError, RotationOutcome, apply_key_rotation,
+};
+pub use crate::store::{
+    CHECKPOINT_FILENAME, CHECKPOINT_TMP_FILENAME, DOMAIN_DURABLE_JOURNAL_CHAIN,
+    DOMAIN_DURABLE_ROLLBACK_SEAL, DOMAIN_DURABLE_SNAPSHOT_DIGEST, DurableGossipState,
+    DurableJournalEntry, DurableNodeStore, DurableRecoveryStats, DurableRecvRatchetState,
+    DurableSecuritySnapshot, JOURNAL_FILENAME, MAX_JOURNAL_ENTRY_BYTES, RecoveredState,
+    RollbackSeal, SealedCheckpoint, StoreError,
 };
 use crate::transport::{
     TransportAdapterHook, TransportError, TransportMode, bind_offline_endpoint_with_crypto_provider,
@@ -116,6 +130,8 @@ pub enum NodeError {
     Rotation(#[from] RotationError),
     #[error("owner-root recovery or rotation failed: {0}")]
     RootRecovery(#[from] RootRecoveryError),
+    #[error("durable state store error: {0}")]
+    Store(#[from] StoreError),
     #[error("witness protocol failed: {0}")]
     Witness(#[from] WitnessError),
     #[error("wire framing error: {0}")]
@@ -181,6 +197,14 @@ pub struct DaemonNodeConfig {
     /// Optional custom `rustls::crypto::CryptoProvider`. When `None` and `pq_policy.require_pq_kem`
     /// is `true`, automatically configures `pq_only_crypto_provider()`.
     pub crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+    /// Optional directory for crash-safe durable state persistence (`journal.cbor` + `checkpoint.cbor`).
+    pub durable_dir: Option<PathBuf>,
+    /// Optional signing backend (e.g., `MockHardwareEnclaveSigner`) used to sign and verify
+    /// monotonic hardware-counter [`RollbackSeal`]s on durable checkpoints.
+    pub signer_backend: Option<Arc<dyn SignerBackend>>,
+    /// Symmetric gossip key retention mode (`StaticCompat` default, or `RatchetStrict` with zero
+    /// static key retained in RAM).
+    pub gossip_key_mode: GossipKeyMode,
 }
 
 impl fmt::Debug for DaemonNodeConfig {
@@ -198,6 +222,9 @@ impl fmt::Debug for DaemonNodeConfig {
             )
             .field("pq_policy", &self.pq_policy)
             .field("has_crypto_provider", &self.crypto_provider.is_some())
+            .field("durable_dir", &self.durable_dir)
+            .field("has_signer_backend", &self.signer_backend.is_some())
+            .field("gossip_key_mode", &self.gossip_key_mode)
             .finish_non_exhaustive()
     }
 }
@@ -205,8 +232,8 @@ impl fmt::Debug for DaemonNodeConfig {
 /// High-level facade owning an offline Iroh 1.7 `Endpoint`, single shared `Router`
 /// (`DAEMON_AUTH_ALPN` + `DAEMON_WITNESS_ALPN` + `DAEMON_ARTIFACT_ALPN` + `iroh_gossip::ALPN`),
 /// blinded CRDT `GossipHandle`, `CidCache`, synchronized `KeyRotationLedger`, verified
-/// `VerifiedTrustManifest`, and unmodified `sim-core` / `sim-policy` state.
-#[derive(Debug)]
+/// `VerifiedTrustManifest`, optional crash-safe `DurableNodeStore`, and unmodified
+/// `sim-core` / `sim-policy` state.
 pub struct DaemonNode {
     did: Did,
     keypair: DaemonKeypair,
@@ -214,20 +241,172 @@ pub struct DaemonNode {
     router: Router,
     gossip: GossipHandle,
     ctx: SharedDaemonContext,
+    durable_store: Option<Arc<Mutex<DurableNodeStore>>>,
+    signer_backend: Option<Arc<dyn SignerBackend>>,
+    durable_recovery_stats: Option<DurableRecoveryStats>,
     memory_lookup: Option<MemoryLookup>,
     mdns: Option<MdnsAddressLookup>,
     mdns_error: Option<String>,
 }
 
+impl fmt::Debug for DaemonNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonNode")
+            .field("did", &self.did)
+            .field("has_durable_store", &self.durable_store.is_some())
+            .field("has_signer_backend", &self.signer_backend.is_some())
+            .field("durable_recovery_stats", &self.durable_recovery_stats)
+            .field("mdns_error", &self.mdns_error)
+            .finish_non_exhaustive()
+    }
+}
+
+fn apply_durable_snapshot(
+    state: &mut NodeState,
+    revoked_full_cids: &mut BTreeSet<Cid>,
+    rotation_ledger: &mut KeyRotationLedger,
+    gossip_key_ring: &mut GossipKeyRing,
+    snap: &DurableSecuritySnapshot,
+) {
+    if snap.root_epoch > state.active_root_epoch {
+        state.active_root_epoch = snap.root_epoch;
+    }
+    if snap.current_checkpoint_epoch > state.current_checkpoint_epoch {
+        state.current_checkpoint_epoch = snap.current_checkpoint_epoch;
+    }
+    if !snap.revoked_cids.is_empty() || !snap.revoked_dids.is_empty() {
+        let mut hashes = Vec::with_capacity(snap.revoked_cids.len());
+        for &cid in &snap.revoked_cids {
+            revoked_full_cids.insert(cid);
+            hashes.push(Hash::from(cid));
+        }
+        let dids: Vec<Did> = snap.revoked_dids.iter().copied().collect();
+        *state = merge_revocations(state, &hashes, &dids);
+    }
+    if !snap.quarantined_dids.is_empty() {
+        let q: Vec<Did> = snap.quarantined_dids.iter().copied().collect();
+        *state = merge_equivocators(state, &q);
+    }
+    for (&did, &seq) in &snap.key_rotation_seqs {
+        rotation_ledger.restore_seq(did, seq);
+    }
+    gossip_key_ring.restore_durable_state(&snap.gossip_state);
+}
+
+fn replay_durable_entry(
+    state: &mut NodeState,
+    revoked_full_cids: &mut BTreeSet<Cid>,
+    rotation_ledger: &mut KeyRotationLedger,
+    gossip_key_ring: &mut GossipKeyRing,
+    entry: &DurableJournalEntry,
+) {
+    match entry {
+        DurableJournalEntry::SetRootEpoch(epoch) => {
+            if *epoch > state.active_root_epoch {
+                state.active_root_epoch = *epoch;
+            }
+        }
+        DurableJournalEntry::SetCheckpointEpoch(cp) => {
+            if *cp > state.current_checkpoint_epoch {
+                state.current_checkpoint_epoch = *cp;
+            }
+        }
+        DurableJournalEntry::AddRevocation(cid) => {
+            revoked_full_cids.insert(*cid);
+            *state = merge_revocations(state, &[Hash::from(*cid)], &[]);
+        }
+        DurableJournalEntry::AddRevokedDid(did) => {
+            *state = merge_revocations(state, &[], &[*did]);
+        }
+        DurableJournalEntry::QuarantineDid(did) => {
+            *state = merge_equivocators(state, &[*did]);
+        }
+        DurableJournalEntry::AdvanceKeyRotation { did, seq } => {
+            rotation_ledger.restore_seq(*did, *seq);
+        }
+        DurableJournalEntry::ConsumeRatchetStep { sender, step } => {
+            gossip_key_ring.replay_consumed_ratchet_step(*sender, *step);
+        }
+        DurableJournalEntry::Checkpoint(snap) => {
+            apply_durable_snapshot(
+                state,
+                revoked_full_cids,
+                rotation_ledger,
+                gossip_key_ring,
+                snap,
+            );
+        }
+    }
+}
+
 impl DaemonNode {
     /// Bind an offline Iroh endpoint, bootstrap `KeyRegistry`, `trusted_witnesses`,
-    /// `trusted_authenticators`, and `mesh_gossip_key` from `config.trust_manifest`, spawn
-    /// `Gossip` + `DaemonAuthHandler` + `WitnessHandler` + `ArtifactFetchHandler` on one
-    /// shared `Router`, and start the background blinded CRDT gossip & key-rotation worker.
+    /// `trusted_authenticators`, enrolled peer sender-key chains, and `mesh_gossip_key` from
+    /// `config.trust_manifest`, recover any crash-safe durable state (rejecting hardware-counter
+    /// rollbacks fail-closed), spawn `Gossip` + `DaemonAuthHandler` + `WitnessHandler` +
+    /// `ArtifactFetchHandler` on one shared `Router`, and start the background blinded CRDT
+    /// gossip & key-rotation worker.
     pub async fn spawn(config: DaemonNodeConfig) -> Result<Self, NodeError> {
         let keypair = DaemonKeypair::from_seed(config.did, config.secret_seed);
         let iroh_secret = SecretKey::from_bytes(&config.secret_seed);
         debug_assert_eq!(iroh_secret.public().as_bytes(), &keypair.public_key_bytes());
+
+        // Bootstrap all cryptographic trust exclusively from the verified owner-root manifest.
+        let registry = config.trust_manifest.build_key_registry();
+        let mut initial_state = config.initial_state;
+        sync_state_from_manifest(&mut initial_state, &config.trust_manifest);
+        let root_did = Some(config.trust_manifest.root_did());
+        let topic_id = revocation_topic_id(config.trust_manifest.root_did_bytes());
+
+        // Populate enrolled peers (all enrolled devices + guardians + root) for N >= 3 per-sender Sender Keys.
+        let mut enrolled_peers = config.trust_manifest.enrolled_dids();
+        enrolled_peers.insert(config.trust_manifest.root_did());
+        for g in config.trust_manifest.guardians() {
+            enrolled_peers.insert(g.did);
+        }
+        let mut gossip_key_ring_val = GossipKeyRing::new_for_mesh(
+            config.trust_manifest.root_epoch(),
+            *config.trust_manifest.mesh_gossip_key(),
+            config.did,
+            enrolled_peers,
+            config.gossip_key_mode,
+        );
+        let mut rotation_ledger_val = KeyRotationLedger::new(root_did);
+        let mut revoked_full_cids_val: BTreeSet<Cid> = BTreeSet::new();
+
+        // Open and verify crash-safe durable state BEFORE binding network endpoints so
+        // rollback attacks fail closed immediately without exposing any socket.
+        let (durable_store, durable_recovery_stats) = if let Some(dir) = config.durable_dir {
+            let verify_pk = config.signer_backend.as_ref().map(|s| s.public_key());
+            let min_hw_counter = config
+                .signer_backend
+                .as_ref()
+                .and_then(|s| s.hardware_attestation())
+                .map_or(0, |a| a.sign_counter);
+            let (store, recovered) =
+                DurableNodeStore::open(&dir, verify_pk.as_ref(), min_hw_counter)?;
+            if let Some(ref snap) = recovered.checkpoint {
+                apply_durable_snapshot(
+                    &mut initial_state,
+                    &mut revoked_full_cids_val,
+                    &mut rotation_ledger_val,
+                    &mut gossip_key_ring_val,
+                    snap,
+                );
+            }
+            for entry in &recovered.tail_entries {
+                replay_durable_entry(
+                    &mut initial_state,
+                    &mut revoked_full_cids_val,
+                    &mut rotation_ledger_val,
+                    &mut gossip_key_ring_val,
+                    entry,
+                );
+            }
+            (Some(Arc::new(Mutex::new(store))), Some(recovered.stats))
+        } else {
+            (None, None)
+        };
 
         let policy_engine = match config.policy_engine {
             Some(pe) => pe,
@@ -253,16 +432,7 @@ impl DaemonNode {
         )
         .await?;
 
-        // Bootstrap all cryptographic trust exclusively from the verified owner-root manifest.
-        let registry = config.trust_manifest.build_key_registry();
-        let mut initial_state = config.initial_state;
-        sync_state_from_manifest(&mut initial_state, &config.trust_manifest);
-        let root_did = Some(config.trust_manifest.root_did());
-        let topic_id = revocation_topic_id(config.trust_manifest.root_did_bytes());
-        let gossip_key_ring = Arc::new(RwLock::new(GossipKeyRing::new(
-            config.trust_manifest.root_epoch(),
-            *config.trust_manifest.mesh_gossip_key(),
-        )));
+        let gossip_key_ring = Arc::new(RwLock::new(gossip_key_ring_val));
         let root_ledger = Arc::new(RwLock::new(RootTrustLedger::new(
             config.trust_manifest.clone(),
         )));
@@ -274,7 +444,7 @@ impl DaemonNode {
         let ctx = SharedDaemonContext {
             state: Arc::new(RwLock::new(initial_state)),
             registry: Arc::new(RwLock::new(registry)),
-            rotation_ledger: Arc::new(RwLock::new(KeyRotationLedger::new(root_did))),
+            rotation_ledger: Arc::new(RwLock::new(rotation_ledger_val)),
             root_ledger: Arc::clone(&root_ledger),
             gossip_key_ring: Arc::clone(&gossip_key_ring),
             cache: Arc::new(RwLock::new(CidCache::new())),
@@ -282,7 +452,7 @@ impl DaemonNode {
             policy_engine,
             clock: config.clock,
             permitted_epochs: Arc::new(RwLock::new(BTreeSet::new())),
-            revoked_full_cids: Arc::new(RwLock::new(BTreeSet::new())),
+            revoked_full_cids: Arc::new(RwLock::new(revoked_full_cids_val)),
             session_binding_verifier,
             pq_policy: config.pq_policy,
         };
@@ -308,7 +478,7 @@ impl DaemonNode {
             .accept(iroh_gossip::ALPN, gossip_proto.clone())
             .spawn();
 
-        let gossip = GossipHandle::subscribe_and_spawn(
+        let gossip = GossipHandle::subscribe_and_spawn_with_store(
             gossip_proto,
             bound.endpoint.clone(),
             topic_id,
@@ -322,6 +492,7 @@ impl DaemonNode {
             Arc::clone(&ctx.cache),
             Arc::clone(&ctx.revoked_full_cids),
             artifact_store,
+            durable_store.clone(),
         )
         .await?;
 
@@ -332,6 +503,9 @@ impl DaemonNode {
             router,
             gossip,
             ctx,
+            durable_store,
+            signer_backend: config.signer_backend,
+            durable_recovery_stats,
             memory_lookup: bound.memory_lookup,
             mdns: bound.mdns,
             mdns_error: bound.mdns_error,
@@ -493,12 +667,91 @@ impl DaemonNode {
         self.ctx.revoked_full_cids_snapshot()
     }
 
+    /// Return the configured [`GossipKeyMode`] (`StaticCompat` or `RatchetStrict`).
+    #[must_use]
+    pub fn gossip_key_mode(&self) -> GossipKeyMode {
+        self.ctx
+            .gossip_key_ring
+            .read()
+            .map_or(GossipKeyMode::StaticCompat, |kr| kr.mode())
+    }
+
+    /// Return durable recovery statistics recorded when this node booted, or `None` if in-memory.
+    #[must_use]
+    pub const fn durable_recovery_stats(&self) -> Option<DurableRecoveryStats> {
+        self.durable_recovery_stats
+    }
+
+    /// Build a [`DurableSecuritySnapshot`] capturing this node's current monotonic security state
+    /// and advanced forward-secret ratchet chains (strictly excluding any unratcheted `k_0`).
+    #[must_use]
+    pub fn durable_security_snapshot(&self) -> DurableSecuritySnapshot {
+        let (root_epoch, current_checkpoint_epoch, state_revoked_dids, quarantined_dids) =
+            match self.ctx.state.read() {
+                Ok(st) => (
+                    st.active_root_epoch,
+                    st.current_checkpoint_epoch,
+                    st.revoked_dids.iter().copied().collect::<BTreeSet<Did>>(),
+                    st.equivocators.iter().copied().collect::<BTreeSet<Did>>(),
+                ),
+                Err(_) => (0, 0, BTreeSet::new(), BTreeSet::new()),
+            };
+        let key_rotation_seqs = self
+            .ctx
+            .rotation_ledger
+            .read()
+            .map_or_else(|_| BTreeMap::new(), |l| l.all_seqs());
+        let gossip_state = self.ctx.gossip_key_ring.read().map_or_else(
+            |_| DurableGossipState::default(),
+            |kr| kr.to_durable_state(),
+        );
+        let revoked_cids = self.ctx.revoked_full_cids_snapshot();
+
+        DurableSecuritySnapshot {
+            root_epoch,
+            current_checkpoint_epoch,
+            revoked_cids,
+            revoked_dids: state_revoked_dids,
+            quarantined_dids,
+            key_rotation_seqs,
+            gossip_state,
+        }
+    }
+
+    /// Atomically persist and rollback-seal (`checkpoint.cbor.tmp -> sync_all() -> rename`)
+    /// the current [`DurableSecuritySnapshot`] via this node's configured [`SignerBackend`].
+    ///
+    /// Returns `Ok(Some(seal))` when signed, or `Ok(None)` when `durable_dir` or `signer_backend`
+    /// is not configured.
+    pub fn checkpoint_durable_state(&self) -> Result<Option<RollbackSeal>, NodeError> {
+        let Some(ref store_lock) = self.durable_store else {
+            return Ok(None);
+        };
+        let snapshot = self.durable_security_snapshot();
+        let mut store = store_lock.lock().map_err(|_| {
+            NodeError::Store(StoreError::Io(std::io::Error::other(
+                "durable store lock poisoned",
+            )))
+        })?;
+        let seal = store.write_checkpoint(&snapshot, self.signer_backend.as_deref())?;
+        Ok(seal)
+    }
+
+    fn append_durable_entry(&self, entry: &DurableJournalEntry) {
+        if let Some(ref store_lock) = self.durable_store
+            && let Ok(mut store) = store_lock.lock()
+        {
+            let _ = store.append(entry);
+        }
+    }
+
     /// Record a full 256-bit delegation `Cid` as revoked locally (without mutating `NodeState`'s
     /// native 256-bit `Hash` `revoked_cids` set), verifying full 256-bit defense-in-depth admission enforcement.
     pub fn record_revoked_full_cid(&self, cid: Cid) {
         if let Ok(mut set) = self.ctx.revoked_full_cids.write() {
             set.insert(cid);
         }
+        self.append_durable_entry(&DurableJournalEntry::AddRevocation(cid));
     }
 
     /// Sign a challenge-bound `SignedUserPresenceAttestation` at this node's current clock time.
@@ -678,7 +931,7 @@ impl DaemonNode {
         &self,
         rotation: &RootSuccessorRotation,
     ) -> Result<RootTransitionOutcome, RootRecoveryError> {
-        apply_successor_rotation(
+        let outcome = apply_successor_rotation(
             &self.ctx.state,
             &self.ctx.registry,
             &self.ctx.rotation_ledger,
@@ -686,7 +939,11 @@ impl DaemonNode {
             &self.ctx.gossip_key_ring,
             &self.ctx.cache,
             rotation,
-        )
+        )?;
+        if let RootTransitionOutcome::SuccessorRotated { new_epoch, .. } = outcome {
+            self.append_durable_entry(&DurableJournalEntry::SetRootEpoch(new_epoch));
+        }
+        Ok(outcome)
     }
 
     /// Submit a mixed `Human` + `Device` guardian-quorum recovery proposal into the
@@ -701,14 +958,18 @@ impl DaemonNode {
     /// Finalize and activate a pending unvetoed guardian recovery once `recovery_delay_epochs`
     /// checkpoint epochs have elapsed.
     pub fn finalize_guardian_recovery(&self) -> Result<RootTransitionOutcome, RootRecoveryError> {
-        finalize_guardian_recovery(
+        let outcome = finalize_guardian_recovery(
             &self.ctx.state,
             &self.ctx.registry,
             &self.ctx.rotation_ledger,
             &self.ctx.root_ledger,
             &self.ctx.gossip_key_ring,
             &self.ctx.cache,
-        )
+        )?;
+        if let RootTransitionOutcome::GuardianRecoveryActivated { new_epoch, .. } = outcome {
+            self.append_durable_entry(&DurableJournalEntry::SetRootEpoch(new_epoch));
+        }
+        Ok(outcome)
     }
 
     /// Apply an active-root-signed `SignedRecoveryVeto` during the challenge window:
@@ -734,7 +995,7 @@ impl DaemonNode {
         &self,
         transitions: &[RootTransitionBundle],
     ) -> Result<RootTransitionOutcome, RootRecoveryError> {
-        heal_partition_with_transitions(
+        let outcome = heal_partition_with_transitions(
             &self.ctx.state,
             &self.ctx.registry,
             &self.ctx.rotation_ledger,
@@ -742,7 +1003,11 @@ impl DaemonNode {
             &self.ctx.gossip_key_ring,
             &self.ctx.cache,
             transitions,
-        )
+        )?;
+        if let RootTransitionOutcome::PartitionHealed { to_epoch, .. } = outcome {
+            self.append_durable_entry(&DurableJournalEntry::SetRootEpoch(to_epoch));
+        }
+        Ok(outcome)
     }
 
     /// Monotonically advance `NodeState.current_checkpoint_epoch` and prune expired keys
@@ -751,11 +1016,13 @@ impl DaemonNode {
         &self,
         new_checkpoint_epoch: u64,
     ) -> Result<u64, RootRecoveryError> {
-        advance_checkpoint_epoch(
+        let cp = advance_checkpoint_epoch(
             &self.ctx.state,
             &self.ctx.gossip_key_ring,
             new_checkpoint_epoch,
-        )
+        )?;
+        self.append_durable_entry(&DurableJournalEntry::SetCheckpointEpoch(cp));
+        Ok(cp)
     }
 
     /// Verify and atomically apply a `KeyRotationRecord` to this node's synchronized
@@ -764,13 +1031,23 @@ impl DaemonNode {
         &self,
         record: &KeyRotationRecord,
     ) -> Result<RotationOutcome, RotationError> {
-        apply_key_rotation(
+        let outcome = apply_key_rotation(
             &self.ctx.state,
             &self.ctx.registry,
             &self.ctx.rotation_ledger,
             &self.ctx.cache,
             record,
-        )
+        )?;
+        match outcome {
+            RotationOutcome::Applied { did, seq, .. } => {
+                self.append_durable_entry(&DurableJournalEntry::AdvanceKeyRotation { did, seq });
+            }
+            RotationOutcome::EquivocationQuarantined { did, .. } => {
+                self.append_durable_entry(&DurableJournalEntry::QuarantineDid(did));
+            }
+            RotationOutcome::Duplicate { .. } => {}
+        }
+        Ok(outcome)
     }
 
     /// Send a single `WitnessChallenge` to a peer witness `DaemonNode` over `DAEMON_WITNESS_ALPN`,

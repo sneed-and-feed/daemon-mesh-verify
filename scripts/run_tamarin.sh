@@ -164,6 +164,7 @@ parse_and_assert_summary "${MAIN_LOG}" "expect_all_verified" \
     witness_receipt_reachable \
     witness_single_use_receipt \
     gossip_ratchet_and_rekey_reachable \
+    gossip_rekey_chain_domain_separation \
     gossip_ratchet_forward_secrecy \
     gossip_mlkem_post_compromise_security \
     gossip_overlap_prerotation_reachable \
@@ -183,7 +184,8 @@ CTRL_MS=$((CTRL_T1 - CTRL_T0))
 parse_and_assert_summary "${CTRL_LOG}" "expect_all_falsified" \
     ctrl_no_exporter_binding_falsified \
     ctrl_no_ratchet_erasure_falsified \
-    ctrl_no_cid_announce_overlap_check_falsified
+    ctrl_no_cid_announce_overlap_check_falsified \
+    ctrl_unseparated_active_key_retention_falsified
 echo "  -> Negative-control wall time: ${CTRL_MS} ms"
 
 END_MS="$(now_ms)"

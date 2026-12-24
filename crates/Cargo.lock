@@ -886,6 +886,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "daemon-mesh-cli"
+version = "0.1.0"
+dependencies = [
+ "iroh",
+ "mesh-codec",
+ "mesh-iroh",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "sim-policy",
+ "tokio",
+]
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

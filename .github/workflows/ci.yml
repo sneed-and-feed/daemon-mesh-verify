@@ -158,7 +158,7 @@ jobs:
           cargo kani setup
           cargo kani --version
 
-      - name: Verify mesh-codec canonical codecs and session automata with Kani (14/14 harnesses)
+      - name: Verify mesh-codec canonical codecs and session automata with Kani (15/15 harnesses)
         working-directory: crates
         run: |
           cargo kani -p mesh-codec --output-format terse
@@ -190,7 +190,7 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           "${HOME}/.local/bin/tamarin-prover" --version
 
-      - name: Verify Tamarin concurrent Dolev-Yao model (14/14 verified) and negative controls (3/3 falsified)
+      - name: Verify Tamarin unified concurrent Dolev-Yao model (23/23 verified) and negative controls (4/4 falsified)
         run: |
           chmod +x scripts/run_tamarin.sh
           bash scripts/run_tamarin.sh
@@ -220,7 +220,7 @@ jobs:
           echo "${HOME}/.local/verus/verus-x86-linux" >> "${GITHUB_PATH}"
           "${HOME}/.local/verus/verus-x86-linux/verus" --version
 
-      - name: Verify unbounded Rust refinement proofs in crates/mesh-verus (209 verified, 0 errors)
+      - name: Verify unbounded Rust refinement proofs (253 verified, 0 errors) and compiled vector parity (632 golden + 28 protocol)
         run: |
           chmod +x scripts/run_verus.sh
           bash scripts/run_verus.sh

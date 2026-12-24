@@ -318,6 +318,9 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         session_binding_verifier: None,
         pq_policy: PqEnforcementPolicy::default(),
         crypto_provider: None,
+        durable_dir: None,
+        signer_backend: None,
+        gossip_key_mode: mesh_iroh::GossipKeyMode::default(),
     })
     .await
     .expect("spawn LAN mDNS responder");
@@ -337,6 +340,9 @@ async fn test_lan_mdns_discovers_peer_by_endpoint_id_without_ip_exchange() {
         session_binding_verifier: None,
         pq_policy: PqEnforcementPolicy::default(),
         crypto_provider: None,
+        durable_dir: None,
+        signer_backend: None,
+        gossip_key_mode: mesh_iroh::GossipKeyMode::default(),
     })
     .await
     .expect("spawn LAN mDNS presenter");

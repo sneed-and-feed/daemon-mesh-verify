@@ -31,6 +31,14 @@ pub const BLINDED_GOSSIP_RATCHET_SALT_BYTES: usize = 20;
 /// Canonical byte length of the Option A `(sealed_root_epoch, ratchet_step)` AAD (`8 B LE || 4 B LE`).
 pub const BLINDED_GOSSIP_RATCHET_AAD_BYTES: usize = 12;
 
+/// Blinded sender-key routing tag byte length in an Option A v2 24-byte sender-ratchet nonce
+/// (`4 B BE step || 4 B blinded sender tag || 16 B salt`).
+pub const BLINDED_GOSSIP_SENDER_TAG_BYTES: usize = 4;
+
+/// Random salt byte length in an Option A v2 24-byte sender-ratchet nonce
+/// (`4 B BE step || 4 B blinded sender tag || 16 B salt`).
+pub const BLINDED_GOSSIP_SENDER_SALT_BYTES: usize = 16;
+
 /// Optimization barrier preventing LLVM from converting constant-time bitwise masks
 /// or accumulators into secret-dependent short-circuit branches. Disabled under Kani
 /// so CBMC verifies pure bit-vector arithmetic directly.
@@ -270,6 +278,79 @@ pub const fn extract_ratchet_salt_from_nonce(
         nonce[12], nonce[13], nonce[14], nonce[15], nonce[16], nonce[17], nonce[18], nonce[19],
         nonce[20], nonce[21], nonce[22], nonce[23],
     ]
+}
+
+/// Encode an Option A v2 24-byte sender-ratchet nonce:
+/// 4-byte big-endian `ratchet_step` || 4-byte blinded `sender_tag` || 16-byte `salt`.
+///
+/// Zero extra wire bytes relative to `encode_ratchet_nonce`, preserving exact compatibility
+/// with [`extract_ratchet_step_from_nonce`] on `nonce[0..4]`.
+#[must_use]
+pub const fn encode_sender_ratchet_nonce(
+    ratchet_step: u32,
+    sender_tag: [u8; BLINDED_GOSSIP_SENDER_TAG_BYTES],
+    salt: [u8; BLINDED_GOSSIP_SENDER_SALT_BYTES],
+) -> [u8; BLINDED_GOSSIP_NONCE_BYTES] {
+    let s = ratchet_step.to_be_bytes();
+    [
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        sender_tag[0],
+        sender_tag[1],
+        sender_tag[2],
+        sender_tag[3],
+        salt[0],
+        salt[1],
+        salt[2],
+        salt[3],
+        salt[4],
+        salt[5],
+        salt[6],
+        salt[7],
+        salt[8],
+        salt[9],
+        salt[10],
+        salt[11],
+        salt[12],
+        salt[13],
+        salt[14],
+        salt[15],
+    ]
+}
+
+/// Extract the 4-byte blinded `sender_tag` (`nonce[4..8]`) from an Option A v2 24-byte
+/// sender-ratchet nonce.
+#[must_use]
+pub const fn extract_sender_tag_from_nonce(
+    nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+) -> [u8; BLINDED_GOSSIP_SENDER_TAG_BYTES] {
+    [nonce[4], nonce[5], nonce[6], nonce[7]]
+}
+
+/// Extract the trailing 16-byte `salt` (`nonce[8..24]`) from an Option A v2 24-byte
+/// sender-ratchet nonce.
+#[must_use]
+pub const fn extract_sender_salt_from_nonce(
+    nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+) -> [u8; BLINDED_GOSSIP_SENDER_SALT_BYTES] {
+    [
+        nonce[8], nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
+        nonce[16], nonce[17], nonce[18], nonce[19], nonce[20], nonce[21], nonce[22], nonce[23],
+    ]
+}
+
+/// Branchless constant-time equality comparison for 4-byte blinded sender tags.
+#[must_use]
+pub fn ct_eq_4(a: &[u8; 4], b: &[u8; 4]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 4 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    ct_barrier_u8(diff) == 0
 }
 
 /// Branchless constant-time equality comparison for 16-byte MAC tags.
@@ -577,6 +658,52 @@ mod tests {
     }
 
     #[test]
+    fn sender_ratchet_nonce_layout_roundtrip_and_v1_step_compatibility() {
+        assert_eq!(BLINDED_GOSSIP_SENDER_TAG_BYTES, 4);
+        assert_eq!(BLINDED_GOSSIP_SENDER_SALT_BYTES, 16);
+        assert_eq!(
+            4 + BLINDED_GOSSIP_SENDER_TAG_BYTES + BLINDED_GOSSIP_SENDER_SALT_BYTES,
+            BLINDED_GOSSIP_NONCE_BYTES
+        );
+
+        let step: u32 = 0x1122_3344;
+        let sender_tag = [0xAA, 0xBB, 0xCC, 0xDD];
+        let mut salt = [0u8; BLINDED_GOSSIP_SENDER_SALT_BYTES];
+        for (idx, slot) in salt.iter_mut().enumerate() {
+            *slot = (idx as u8).wrapping_add(0x50);
+        }
+
+        let nonce = encode_sender_ratchet_nonce(step, sender_tag, salt);
+        assert_eq!(nonce.len(), BLINDED_GOSSIP_NONCE_BYTES);
+        assert_eq!(&nonce[0..4], &[0x11, 0x22, 0x33, 0x44]); // step BE
+        assert_eq!(&nonce[4..8], &sender_tag); // 4 B blinded sender tag
+        assert_eq!(&nonce[8..24], &salt); // 16 B salt
+
+        assert_eq!(extract_ratchet_step_from_nonce(&nonce), step);
+        assert_eq!(extract_sender_tag_from_nonce(&nonce), sender_tag);
+        assert_eq!(extract_sender_salt_from_nonce(&nonce), salt);
+
+        // Compatibility with v1 20-byte salt extraction: v1_salt = sender_tag || salt.
+        let v1_salt = extract_ratchet_salt_from_nonce(&nonce);
+        assert_eq!(&v1_salt[0..4], &sender_tag);
+        assert_eq!(&v1_salt[4..20], &salt);
+        assert_eq!(encode_ratchet_nonce(step, v1_salt), nonce);
+    }
+
+    #[test]
+    fn ct_eq_4_detects_every_single_bit_flip() {
+        let base4 = [0x3Cu8, 0xA5, 0x91, 0x6E];
+        assert!(ct_eq_4(&base4, &base4));
+        for i in 0..4 {
+            for bit in 0..8 {
+                let mut flipped = base4;
+                flipped[i] ^= 1u8 << bit;
+                assert!(!ct_eq_4(&base4, &flipped));
+            }
+        }
+    }
+
+    #[test]
     fn abstract_primitives_enforce_epoch_aad_and_padding() {
         let nonce = [0x42u8; BLINDED_GOSSIP_NONCE_BYTES];
         let env = seal_with_primitives(nonce, 5, b"delta-payload", test_keystream, test_mac)
@@ -627,6 +754,11 @@ mod tests {
         }
 
         #[test]
+        fn prop_ct_eq_4_matches_slice_eq(a in any::<[u8; 4]>(), b in any::<[u8; 4]>()) {
+            prop_assert_eq!(ct_eq_4(&a, &b), a == b);
+        }
+
+        #[test]
         fn prop_ct_eq_16_matches_slice_eq(a in any::<[u8; 16]>(), b in any::<[u8; 16]>()) {
             prop_assert_eq!(ct_eq_16(&a, &b), a == b);
         }
@@ -641,6 +773,26 @@ mod tests {
             let nonce = encode_ratchet_nonce(step, salt);
             prop_assert_eq!(extract_ratchet_step_from_nonce(&nonce), step);
             prop_assert_eq!(extract_ratchet_salt_from_nonce(&nonce), salt);
+        }
+
+        #[test]
+        fn prop_sender_ratchet_nonce_bijection(
+            step in any::<u32>(),
+            sender_tag in any::<[u8; 4]>(),
+            salt in any::<[u8; 16]>(),
+            raw_nonce in any::<[u8; 24]>(),
+        ) {
+            let nonce = encode_sender_ratchet_nonce(step, sender_tag, salt);
+            prop_assert_eq!(extract_ratchet_step_from_nonce(&nonce), step);
+            prop_assert_eq!(extract_sender_tag_from_nonce(&nonce), sender_tag);
+            prop_assert_eq!(extract_sender_salt_from_nonce(&nonce), salt);
+
+            let reencoded = encode_sender_ratchet_nonce(
+                extract_ratchet_step_from_nonce(&raw_nonce),
+                extract_sender_tag_from_nonce(&raw_nonce),
+                extract_sender_salt_from_nonce(&raw_nonce),
+            );
+            prop_assert_eq!(reencoded, raw_nonce);
         }
 
         #[test]

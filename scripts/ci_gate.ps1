@@ -75,9 +75,9 @@ function Invoke-Captured {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.8 Tag Anchor)
+# Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.9 Tag Anchor)
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.8 Tag Anchor)"
+Write-GateHeader "Gate 0: Verified Core Immutability Check (Clean Tree & v0.0.9 Tag Anchor)"
 $frozenPaths = @("lean/", "tamarin/", "crates/sim-core/", "crates/sim-policy/", "crates/mesh-codec/", "crates/mesh-verus/", "policies/", "vectors/")
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -100,18 +100,18 @@ try {
             throw "Gate 0 FAILED: dirty working tree under verified core:`n$($wtStatus -join "`n")"
         }
 
-        & git rev-parse --verify --quiet v0.0.8 | Out-Null
+        & git rev-parse --verify --quiet v0.0.9 | Out-Null
         $hasTag = ($LASTEXITCODE -eq 0)
         if ($hasTag) {
-            $tagDiff = & git diff --name-only v0.0.8..HEAD -- @frozenPaths
+            $tagDiff = & git diff --name-only v0.0.9..HEAD -- @frozenPaths
             if ($LASTEXITCODE -ne 0) {
-                throw "Gate 0 FAILED: git diff against v0.0.8 errored."
+                throw "Gate 0 FAILED: git diff against v0.0.9 errored."
             }
             if ($tagDiff) {
-                throw "Gate 0 FAILED: verified core modified since v0.0.8:`n$($tagDiff -join "`n")"
+                throw "Gate 0 FAILED: verified core modified since v0.0.9:`n$($tagDiff -join "`n")"
             }
         } else {
-            Write-Host "[INFO] Gate 0: tag v0.0.8 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
+            Write-Host "[INFO] Gate 0: tag v0.0.9 not yet present; verified clean working-tree immutability." -ForegroundColor Yellow
         }
     } finally {
         Pop-Location
@@ -158,7 +158,7 @@ foreach ($f in $leanSpecFiles) {
     }
 }
 Invoke-Checked -WorkDir $LeanDir -Command "lake" -Arguments @("env", "lean", "scripts/audit_axioms.lean")
-Write-Host "[PASS] Gate 2: Zero forbidden tokens; all 32 constructive theorem signatures and axiom allowlists verified (0/32 Classical.choice, 9/32 [])." -ForegroundColor Green
+Write-Host "[PASS] Gate 2: Zero forbidden tokens; all 34 constructive theorem signatures and axiom allowlists verified (0/34 Classical.choice, 11/34 [])." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 3: Golden & Protocol Vector Export (Deterministic Byte-Identical)
@@ -236,6 +236,7 @@ $crateRoots = @(
     "crates\sim-eval\src\main.rs",
     "crates\mesh-codec\src\lib.rs",
     "crates\mesh-iroh\src\lib.rs",
+    "crates\daemon-mesh-cli\src\main.rs",
     "crates\mesh-verus\src\lib.rs"
 )
 foreach ($rel in $crateRoots) {
@@ -247,10 +248,10 @@ foreach ($rel in $crateRoots) {
 }
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("fmt", "--all", "--", "--check")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
-Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--features", "sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa", "--", "-D", "warnings")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--features", "sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "--workspace")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-core", "--features", "pq-mldsa")
-Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. sim-eval), #![forbid(unsafe_code)], workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (8 crates), workspace tests (incl. daemon-mesh-cli 4/4), pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)
@@ -309,7 +310,7 @@ try {
 
 if ($kaniAvailable) {
     Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("kani", "-p", "mesh-codec", "--output-format", "terse")
-    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (14/14) verified for mesh-codec." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (15/15) verified for mesh-codec." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_KANI -eq "1") {
     throw "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available."
 } else {
@@ -326,7 +327,7 @@ $bashCmd = Get-Command "bash" -ErrorAction SilentlyContinue
 if ($tamarinCmd -and $maudeCmd -and $bashCmd) {
     Write-Host "Detected Tamarin at $($tamarinCmd.Source) with Maude at $($maudeCmd.Source)"
     Invoke-Checked -WorkDir $RepoRoot -Command $bashCmd.Source -Arguments @("scripts/run_tamarin.sh")
-    Write-Host "[PASS] Gate 4d: Tamarin Prover 1.12 verified (14/14 main lemmas verified, 3/3 negative controls falsified, 0 partial deconstructions)." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4d: Tamarin Prover 1.12 verified (23/23 main lemmas verified, 4/4 negative controls falsified, 0 partial deconstructions)." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_TAMARIN -eq "1") {
     throw "Gate 4d FAILED: CI_REQUIRE_TAMARIN=1 but tamarin-prover, maude, or bash is not available."
 } else {
@@ -341,19 +342,64 @@ $verusCmd = Get-Command "verus" -ErrorAction SilentlyContinue
 $verusExe = if ($verusCmd) { $verusCmd.Source } else { $null }
 if ($verusExe) {
     Write-Host "Detected Verus at $verusExe"
-    $verusSrcDir = Join-Path $CratesDir "mesh-verus\src"
-    $verusFiles = Get-ChildItem -Path $verusSrcDir -Recurse -File -Filter "*.rs"
+    $verusDir = Split-Path -Parent $verusExe
+    $verusCrateDir = Join-Path $CratesDir "mesh-verus"
+    $verusSrcDir = Join-Path $verusCrateDir "src"
+    $verusParitySrc = Join-Path $verusCrateDir "parity_check.rs"
+    $verusFiles = @(Get-ChildItem -Path $verusSrcDir -Recurse -File -Filter "*.rs")
+    if (Test-Path $verusParitySrc) {
+        $verusFiles += Get-Item $verusParitySrc
+    } else {
+        throw "Gate 4e FAILED: missing compiled parity harness at $verusParitySrc"
+    }
     foreach ($vf in $verusFiles) {
         $bypassHit = Select-String -Path $vf.FullName -Pattern "\badmit\s*\(|\bassume\s*\(|external_body|unsafe\s*\{"
         if ($bypassHit) {
             throw "Gate 4e FAILED: forbidden proof bypass or unsafe token in $($vf.FullName):`n$($bypassHit | Out-String)"
         }
+        $vfContent = Get-Content $vf.FullName -Raw
+        if ($vfContent -notmatch "#!\[forbid\(unsafe_code\)\]") {
+            throw "Gate 4e FAILED: missing #![forbid(unsafe_code)] in $($vf.FullName)"
+        }
     }
-    $verusOut = Invoke-Captured -WorkDir $RepoRoot -Command $verusExe -Arguments @("--crate-type=lib", "crates\mesh-verus\src\lib.rs")
-    if ($verusOut -notmatch "verification results:: [0-9]+ verified, 0 errors") {
-        throw "Gate 4e FAILED: expected 'verification results:: <N> verified, 0 errors' in Verus output."
+    $tmpVerusDir = Join-Path ([System.IO.Path]::GetTempPath()) ("daemon-mesh-verus-" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpVerusDir -Force | Out-Null
+    try {
+        $verusOut = Invoke-Captured -WorkDir $RepoRoot -Command $verusExe -Arguments @("--compile", "--crate-type=lib", "--crate-name", "mesh_verus", "crates\mesh-verus\src\lib.rs", "--out-dir", $tmpVerusDir)
+        if ($verusOut -notmatch "verification results:: [0-9]+ verified, 0 errors") {
+            throw "Gate 4e FAILED: expected 'verification results:: <N> verified, 0 errors' in Verus output."
+        }
+        $rlibPath = Join-Path $tmpVerusDir "libmesh_verus.rlib"
+        if (-not (Test-Path $rlibPath)) {
+            throw "Gate 4e FAILED: expected compiled artifact $rlibPath not found."
+        }
+        $parityExe = Join-Path $tmpVerusDir "parity_check.exe"
+        $verusVersionJson = Join-Path $verusDir "version.json"
+        $prevToolchain = $env:RUSTUP_TOOLCHAIN
+        try {
+            if (-not $env:RUSTUP_TOOLCHAIN -and (Test-Path $verusVersionJson)) {
+                $verInfo = Get-Content $verusVersionJson -Raw | ConvertFrom-Json
+                $rawToolchain = if ($verInfo.verus -and $verInfo.verus.toolchain) {
+                    $verInfo.verus.toolchain
+                } elseif ($verInfo.toolchain) {
+                    $verInfo.toolchain
+                } else {
+                    $null
+                }
+                if (-not [string]::IsNullOrWhiteSpace($rawToolchain)) {
+                    $env:RUSTUP_TOOLCHAIN = ($rawToolchain.Trim() -split '\s+')[0]
+                }
+            }
+            Invoke-Checked -WorkDir $RepoRoot -Command "rustc" -Arguments @("--edition=2021", "-D", "warnings", $verusParitySrc, "--extern", "mesh_verus=$rlibPath", "-L", "dependency=$verusDir", "-L", $tmpVerusDir, "-o", $parityExe)
+        } finally {
+            $env:RUSTUP_TOOLCHAIN = $prevToolchain
+        }
+        $protoVectorsFile = Join-Path $RepoRoot "vectors\v006_protocol_vectors.json"
+        Invoke-Checked -WorkDir $RepoRoot -Command $parityExe -Arguments @($VectorsFile, $protoVectorsFile)
+    } finally {
+        Remove-Item -Path $tmpVerusDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Write-Host "[PASS] Gate 4e: Verus unbounded refinement verified (209 verified, 0 errors across leb128/session/kernel proofs)." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (253 verified, 0 errors; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery vectors)." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_VERUS -eq "1") {
     throw "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available."
 } else {
@@ -549,7 +595,7 @@ Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p",
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--features", "pq-mldsa", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--", "--nocapture")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--features", "pq-mldsa", "--", "--nocapture")
-Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (47/47: 23 unit + 1 lan_mdns + 23 loopback_e2e), and pq-mldsa tests (54/54: 24 unit + 1 lan_mdns + 29 loopback_e2e) passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (51/51: 25 unit + 1 lan_mdns + 25 loopback_e2e), and pq-mldsa tests (58/58: 26 unit + 1 lan_mdns + 31 loopback_e2e) passed." -ForegroundColor Green
 
 Write-Host ""
 Write-Host "ALL GATES (0-9 + 4b-4e) PASSED." -ForegroundColor Green

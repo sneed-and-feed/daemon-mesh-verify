@@ -3,12 +3,18 @@
  *
  * Models concurrent multi-session execution under an active Dolev-Yao adversary with
  * dynamic compromise rules (`Reveal_DeviceKey`, `Reveal_RootKey`, `Reveal_KemKey`,
- * `Reveal_GossipKey`, `Reveal_OverlapKey`, `Reveal_ActiveKey`) across three protocol flows:
+ * `Reveal_GossipKey`, `Reveal_RekeyChainKey`, `Reveal_OverlapKey`) across three protocol flows:
  *
  *   Flow A: `DAEMON_AUTH_ALPN` + RFC 8446 / QUIC `TlsExporter` channel binding
  *   Flow B: `DAEMON_WITNESS_ALPN` single-use linear echo-nonce attestation
- *   Flow C: `GossipKeyRing` forward-secret hash ratchet, `ML-KEM-768` post-compromise
- *           rekeying, and pre-rotation overlap isolation (including `0x06 CidAnnounce`)
+ *   Flow C: Unified `GossipKeyRing` (`RatchetStrict` mode: zero retained static active key):
+ *           - Ephemeral erased epoch root `~r` derives domain-separated sub-roots:
+ *               * `k_rekey_chain = kdf_rekey_chain(~r)` (feeds future `ML-KEM-768` PCS rekeys)
+ *               * `k_sender_0    = kdf_sender(~r, $A)`  (per-sender initial ratchet key, erased on step)
+ *           - Forward-secret symmetric hash ratchet (`kdf_ratchet`) + `ML-KEM-768` PCS rekeying
+ *           - Separate retired overlap key `~k_old` strictly bounded to pre-rotation deltas
+ *             (`delta_ep < e_active`, rejecting `0x06 CidAnnounce` with `root_epoch = None`
+ *             or `actual_ep >= e_active`)
  *
  * Aligned with `crates/mesh-iroh/src/{handler,pq_transport,witness,gossip}.rs`
  * and `lean/DaemonSpec/{SessionAutomata,EnvelopeSpec}.lean`.
@@ -21,6 +27,8 @@ builtins: signing, symmetric-encryption, hashing
 
 functions:
   kdf_ratchet/1,
+  kdf_rekey_chain/1,
+  kdf_sender/2,
   kdf_rekey/2,
   kem_pk/1,
   kem_encap/2,
@@ -30,16 +38,67 @@ functions:
 equations:
   kem_decap(kem_encap(kem_pk(sk), s), sk) = s
 
-/* Custom tactic for PCS post-rekey secrecy: solve plaintext/key knowledge before
- * unrolling pre-rekey sender states. */
+/* Custom tactic for ratchet FS and ML-KEM-768 PCS secrecy: solve key/secret knowledge
+ * strictly before chasing unrelated ciphertexts/signatures or unrolling state chains. */
 tactic: pcs_ku_first
 presort: S
 prio:
-  regex "!KU\("
-  regex "!GossipSession\("
+  regex "!KU\( kdf_"
+  regex "!KU\( kem_"
+  regex "!KU\( ~"
+prio:
+  regex "!GossipKeyRing\("
 deprio:
+  regex "!KU\( senc\("
+  regex "!KU\( sign\("
+  regex "!RootPk\("
+  regex "!KemLtk\("
   regex "GossipSenderState\("
   regex "GossipReceiverState\("
+  regex "GossipRekeyState\("
+  regex "GossipRecvRekeyState\("
+
+/* Tactic for matching receiver/sender key lineage to session gid: always expand both
+ * Created action facts in lockstep before unrolling any linear state chains. */
+tactic: gid_match_first
+presort: S
+prio:
+  regex "GossipRekeyKeyCreated\("
+  regex "GossipKeyCreated\("
+prio:
+  regex "GossipRecvRekeyKeyCreated\("
+  regex "GossipRecvKeyCreated\("
+prio:
+  regex "!GossipKeyRing\("
+deprio:
+  regex "GossipRecvRekeyState\("
+  regex "GossipRekeyState\("
+  regex "GossipReceiverState\("
+  regex "GossipSenderState\("
+  regex "!KU\("
+  regex "!RootPk\("
+  regex "!KemLtk\("
+
+/* Tactic for receiver rekey-chain secrecy: solve !KU(kdf_*) strictly first, otherwise step
+ * GossipRecvRekeyState once to expose the kdf term without touching unrelated states. */
+tactic: recv_rekey_secrecy
+presort: S
+prio:
+  regex "!KU\( kdf_"
+  regex "!KU\( kem_"
+  regex "!KU\( ~"
+prio:
+  regex "!GossipKeyRing\("
+prio:
+  regex "GossipRecvRekeyState\("
+deprio:
+  regex "!KU\( senc\("
+  regex "!KU\( sign\("
+  regex "!RootPk\("
+  regex "!KemLtk\("
+  regex "GossipSenderState\("
+  regex "GossipReceiverState\("
+  regex "GossipRekeyState\("
 
 /* ============================================================================
  * Restrictions (Equality, Unique Key Registration, Strict Epoch Order)
@@ -173,179 +232,212 @@ rule Verifier_Accept_WitnessReceipt:
   [ ]
 
 /* ============================================================================
- * Flow C (Part 1): GossipKeyRing Forward-Secret Hash Ratchet + ML-KEM-768 PCS
+ * Flow C: Unified GossipKeyRing (RatchetStrict FS + ML-KEM-768 PCS + Overlap Isolation)
  * ============================================================================ */
 
-/* Initialize a synchronized sender/receiver gossip ratchet session. */
-rule Gossip_Ratchet_Init:
-  [ Fr(~gid), Fr(~k0) ]
-  --[ GossipRatchetInit(~gid, $A, $B, ~k0),
-      GossipKeyCreated(~gid, $A, $B, 'init_epoch', ~k0) ]->
-  [ !GossipSession(~gid, $A, $B),
-    GossipSenderState(~gid, 'init_epoch', ~k0, 'unrevealed'),
-    GossipReceiverState(~gid, 'init_epoch', ~k0),
+/* Initialize a cohesive GossipKeyRing after rotating from retired epoch $e_old to active
+ * epoch $e_active ($e_old < $e_active). Ephemeral epoch root `~r` is immediately erased
+ * after deriving domain-separated `k_rekey_chain = kdf_rekey_chain(~r)` and per-sender
+ * `k_sender_0 = kdf_sender(~r, $A)`. Zero static active key is retained in RatchetStrict mode. */
+rule GossipKeyRing_Init:
+  let k_rc_0 = kdf_rekey_chain(~r)
+      k_s0   = kdf_sender(~r, $A) in
+  [ Fr(~gid), Fr(~r), Fr(~k_old) ]
+  --[ GossipRingInit($B, ~gid, $e_old, $e_active),
+      GossipRatchetInit(~gid, $A, $B, k_s0),
+      GossipKeyCreated(~gid, $A, $B, 'init_epoch', k_s0),
+      GossipRekeyKeyCreated(~gid, $A, $B, 'init_epoch', k_rc_0),
+      GossipRecvKeyCreated(~gid, $A, $B, 'init_epoch', k_s0),
+      GossipRecvRekeyKeyCreated(~gid, $A, $B, 'init_epoch', k_rc_0),
+      Lt($e_old, $e_active) ]->
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    !GossipOverlapKey(~gid, $e_old, ~k_old),
+    GossipRekeyState(~gid, 'init_epoch', k_rc_0, 'unrevealed'),
+    GossipRecvRekeyState(~gid, 'init_epoch', k_rc_0),
+    GossipSenderState(~gid, 'init_epoch', k_s0, 'unrevealed'),
+    GossipReceiverState(~gid, 'init_epoch', k_s0),
     Out(~gid) ]
 
-/* Dynamic compromise of the current active ratchet key (at most once per step). */
+/* Dynamic compromise of the current sender ratchet key (at most once per step). */
 rule Reveal_GossipKey:
-  [ !GossipSession(~gid, $A, $B),
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
     GossipSenderState(~gid, ep_tag, k_cur, 'unrevealed') ]
   --[ RevealGossipKey(~gid, ep_tag, k_cur) ]->
   [ GossipSenderState(~gid, ep_tag, k_cur, 'revealed'),
     Out(k_cur) ]
 
-/* Seal a fresh secret plaintext under k_cur, erase k_cur, and advance k_next = kdf_ratchet(k_cur). */
-rule Gossip_Seal_And_Ratchet:
-  let k_next = kdf_ratchet(k_cur)
-      ct = senc(<'gossip_ratchet_pt', ~gid, ~pt>, k_cur) in
-  [ !GossipSession(~gid, $A, $B),
-    GossipSenderState(~gid, ep_tag, k_cur, rev_flag),
-    Fr(~pt) ]
-  --[ GossipSealed(~gid, $A, $B, ep_tag, k_cur, ~pt),
-      GossipKeyUsed(~gid, $A, $B, ep_tag, k_cur),
+/* Dynamic compromise of the domain-separated rekey chain sub-root `k_rekey_chain`. */
+rule Reveal_RekeyChainKey:
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    GossipRekeyState(~gid, ep_tag, k_rc, 'unrevealed') ]
+  --[ RevealRekeyChainKey(~gid, ep_tag, k_rc) ]->
+  [ GossipRekeyState(~gid, ep_tag, k_rc, 'revealed'),
+    Out(k_rc) ]
+
+/* Dynamic compromise of the separate retired overlap key `~k_old` (pre-rotation only). */
+rule Reveal_OverlapKey:
+  [ !GossipOverlapKey(~gid, $e_old, ~k_old) ]
+  --[ RevealOverlapGossipKey(~gid, $e_old) ]->
+  [ Out(~k_old) ]
+
+/* Advance sender hash ratchet by one step, erasing `k_cur` from `GossipSenderState`
+ * and allocating a single-use linear sealing slot `GossipSendSlot` for `k_cur`. */
+rule Gossip_Ratchet_Step:
+  let k_next = kdf_ratchet(k_cur) in
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    GossipSenderState(~gid, ep_tag, k_cur, rev_flag) ]
+  --[ GossipKeyUsed(~gid, $A, $B, ep_tag, k_cur),
       GossipKeyCreated(~gid, $A, $B, ep_tag, k_next),
       GossipRatchetStep(~gid, k_cur, k_next) ]->
   [ GossipSenderState(~gid, ep_tag, k_next, 'unrevealed'),
-    Out(<'gossip_ratchet_msg', ~gid, ct>) ]
+    GossipSendSlot(~gid, $A, $B, $e_active, ep_tag, k_cur) ]
 
-/* Honest receiver decrypts a sealed ratchet message and advances its key in lockstep. */
-rule Gossip_Receive_And_Ratchet:
+/* Advance receiver hash ratchet by one step, allocating a single-use linear opening slot. */
+rule Gossip_Recv_Step:
   let k_next = kdf_ratchet(k_cur) in
-  [ !GossipSession(~gid, $A, $B),
-    GossipReceiverState(~gid, ep_tag, k_cur),
-    In(<'gossip_ratchet_msg', ~gid, senc(<'gossip_ratchet_pt', ~gid, pt>, k_cur)>) ]
-  --[ GossipReceived(~gid, $A, $B, ep_tag, k_cur, pt) ]->
-  [ GossipReceiverState(~gid, ep_tag, k_next) ]
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    GossipReceiverState(~gid, ep_tag, k_cur) ]
+  --[ GossipRecvKeyUsed(~gid, $A, $B, ep_tag, k_cur),
+      GossipRecvKeyCreated(~gid, $A, $B, ep_tag, k_next) ]->
+  [ GossipReceiverState(~gid, ep_tag, k_next),
+    GossipRecvSlot(~gid, $A, $B, $e_active, ep_tag, k_cur) ]
 
-/* Sender initiates an authenticated ML-KEM-768 PCS rekey: k_healed = kdf_rekey(k_old, kem_ss). */
+/* Sender initiates an authenticated ML-KEM-768 PCS rekey from `k_rekey_chain`:
+ *   r_new    = kdf_rekey(k_rc_old, ss)  (erased immediately)
+ *   k_rc_new = kdf_rekey_chain(r_new)
+ *   k_healed = kdf_sender(r_new, $A)
+ * Both `k_rc_old` and `k_prev` are erased on transition. */
 rule Gossip_MLKEM_Rekey_Send:
-  let ss = kem_ss(pkB, ~r)
-      kem_ct = kem_encap(pkB, ss)
-      k_healed = kdf_rekey(k_old, ss)
-      ep_new = <'rekey', ~rekey_id>
-      sig = sign(<'mlkem_rekey', $A, $B, ~gid, ~rekey_id, kem_ct>, ~rskA) in
-  [ !GossipSession(~gid, $A, $B),
-    GossipSenderState(~gid, ep_old, k_old, rev_flag),
+  let ss       = kem_ss(pkB, ~kem_r)
+      kem_ct   = kem_encap(pkB, ss)
+      r_new    = kdf_rekey(k_rc_old, ss)
+      k_rc_new = kdf_rekey_chain(r_new)
+      k_healed = kdf_sender(r_new, $A)
+      ep_new   = <'rekey', ~rekey_id>
+      sig      = sign(<'mlkem_rekey', $A, $B, ~gid, ~rekey_id, kem_ct>, ~rskA) in
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    GossipRekeyState(~gid, ep_old, k_rc_old, rc_rev),
+    GossipSenderState(~gid, ep_old, k_prev, rev_flag),
     !RootLtk($A, ~rskA),
     !KemPk($B, pkB),
-    Fr(~r),
+    Fr(~kem_r),
     Fr(~rekey_id) ]
-  --[ GossipRekeySend(~gid, $A, $B, ~rekey_id, k_old, k_healed),
-      GossipKeyUsed(~gid, $A, $B, ep_old, k_old),
-      GossipKeyCreated(~gid, $A, $B, ep_new, k_healed) ]->
-  [ GossipSenderState(~gid, ep_new, k_healed, 'unrevealed'),
+  --[ GossipRekeySend(~gid, $A, $B, ~rekey_id, k_rc_old, k_healed),
+      GossipKeyCreated(~gid, $A, $B, ep_new, k_healed),
+      GossipRekeyKeyUsed(~gid, $A, $B, ep_old, k_rc_old),
+      GossipRekeyKeyCreated(~gid, $A, $B, ep_new, k_rc_new) ]->
+  [ GossipRekeyState(~gid, ep_new, k_rc_new, 'unrevealed'),
+    GossipSenderState(~gid, ep_new, k_healed, 'unrevealed'),
     Out(<'mlkem_rekey_msg', $A, $B, ~gid, ~rekey_id, kem_ct, sig>) ]
 
-/* Receiver authenticates the rekey notice, decapsulates ML-KEM-768, and heals its ratchet state. */
+/* Receiver authenticates the rekey notice, decapsulates ML-KEM-768, and heals both chains. */
 rule Gossip_MLKEM_Rekey_Recv:
-  let ss = kem_decap(kem_ct, ~kskB)
-      k_healed = kdf_rekey(k_old, ss)
-      ep_new = <'rekey', rekey_id> in
-  [ !GossipSession(~gid, $A, $B),
-    GossipReceiverState(~gid, ep_old, k_old),
+  let ss       = kem_decap(kem_ct, ~kskB)
+      r_new    = kdf_rekey(k_rc_old, ss)
+      k_rc_new = kdf_rekey_chain(r_new)
+      k_healed = kdf_sender(r_new, $A)
+      ep_new   = <'rekey', rekey_id> in
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    GossipRecvRekeyState(~gid, ep_old, k_rc_old),
+    GossipReceiverState(~gid, ep_old, k_prev),
     !RootPk($A, pkA),
     !KemLtk($B, ~kskB),
     In(<'mlkem_rekey_msg', $A, $B, ~gid, rekey_id, kem_ct, sig>) ]
   --[ Eq(verify(sig, <'mlkem_rekey', $A, $B, ~gid, rekey_id, kem_ct>, pkA), true),
-      GossipRekeyRecv(~gid, $A, $B, rekey_id, k_healed) ]->
-  [ GossipReceiverState(~gid, ep_new, k_healed) ]
+      GossipRekeyRecv(~gid, $A, $B, rekey_id, k_healed),
+      GossipRecvRekeyKeyUsed(~gid, $A, $B, ep_old, k_rc_old),
+      GossipRecvKeyCreated(~gid, $A, $B, ep_new, k_healed),
+      GossipRecvRekeyKeyCreated(~gid, $A, $B, ep_new, k_rc_new) ]->
+  [ GossipRecvRekeyState(~gid, ep_new, k_rc_new),
+    GossipReceiverState(~gid, ep_new, k_healed) ]
 
-/* ============================================================================
- * Flow C (Part 2): Pre-Rotation Overlap Isolation & 0x06 CidAnnounce Bounds
- * ============================================================================ */
+/* Seal a fresh secret plaintext under a single-use ratcheted slot key `k_cur`. */
+rule Gossip_Seal_Secret:
+  let ct = senc(<'gossip_ratchet_pt', ~gid, ~pt>, k_cur) in
+  [ GossipSendSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
+    Fr(~pt) ]
+  --[ GossipSealed(~gid, $A, $B, ep_tag, k_cur, ~pt) ]->
+  [ Out(<'gossip_ratchet_msg', ~gid, ct>) ]
 
-/* Node rotated from retired epoch $e_old to active epoch $e_active ($e_old < $e_active). */
-rule GossipRing_Init_With_Overlap:
-  [ Fr(~ring_id), Fr(~k_old), Fr(~k_active) ]
-  --[ GossipRingInit($N, ~ring_id, $e_old, $e_active),
-      Lt($e_old, $e_active) ]->
-  [ !GossipRing($N, ~ring_id, $e_old, ~k_old, $e_active, ~k_active),
-    !GossipOverlapKey(~ring_id, $e_old, ~k_old),
-    !GossipActiveKey(~ring_id, $e_active, ~k_active),
-    Out(~ring_id) ]
+/* Honest receiver decrypts a sealed ratchet message under its single-use slot key. */
+rule Gossip_Receive_Secret:
+  [ GossipRecvSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
+    In(<'gossip_ratchet_msg', ~gid, senc(<'gossip_ratchet_pt', ~gid, pt>, k_cur)>) ]
+  --[ GossipReceived(~gid, $A, $B, ep_tag, k_cur, pt) ]->
+  [ ]
 
-rule Reveal_OverlapKey:
-  [ !GossipOverlapKey(~ring_id, $e_old, ~k_old) ]
-  --[ RevealOverlapGossipKey(~ring_id, $e_old) ]->
-  [ Out(~k_old) ]
-
-rule Reveal_ActiveKey:
-  [ !GossipActiveKey(~ring_id, $e_active, ~k_active) ]
-  --[ RevealActiveGossipKey(~ring_id, $e_active) ]->
-  [ Out(~k_active) ]
-
-/* Honest sender emits an active-epoch direct root-scoped delta. */
+/* Honest sender emits an active-epoch direct root-scoped delta under a ratcheted slot key. */
 rule Gossip_Send_Active_RootDelta:
-  let env = senc(<'gossip_env', $e_active, <'root_delta', $e_post, ~body>>, ~k_active) in
-  [ !GossipActiveKey(~ring_id, $e_active, ~k_active),
+  let env = senc(<'gossip_env', ~gid, $e_active, <'root_delta', $e_post, ~body>>, k_cur) in
+  [ GossipSendSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
     Fr(~body) ]
-  --[ HonestActiveRootDelta(~ring_id, $e_active, $e_post, ~body) ]->
-  [ Out(<'gossip_wire', ~ring_id, env>) ]
+  --[ HonestActiveRootDelta(~gid, $e_active, $e_post, ~body) ]->
+  [ Out(<'gossip_wire', ~gid, env>) ]
 
-/* Honest sender emits an active-epoch 0x06 CidAnnounce for a root-scoped artifact. */
+/* Honest sender emits an active-epoch 0x06 CidAnnounce under a ratcheted slot key. */
 rule Gossip_Send_Active_CidAnnounce:
   let art = <'cid_artifact', $e_post, ~body>
       cid = h(art)
-      env = senc(<'gossip_env', $e_active, <'cid_announce_root', <'some', $e_post>, cid>>, ~k_active) in
-  [ !GossipActiveKey(~ring_id, $e_active, ~k_active),
+      env = senc(<'gossip_env', ~gid, $e_active, <'cid_announce_root', <'some', $e_post>, cid>>, k_cur) in
+  [ GossipSendSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
     Fr(~body) ]
-  --[ HonestActiveRootDelta(~ring_id, $e_active, $e_post, ~body) ]->
-  [ Out(<'gossip_wire', ~ring_id, env>),
+  --[ HonestActiveRootDelta(~gid, $e_active, $e_post, ~body) ]->
+  [ Out(<'gossip_wire', ~gid, env>),
     Out(art) ]
 
-/* Honest sender emits a pre-rotation delta under the retired overlap key. */
+/* Honest sender emits a pre-rotation delta under the separate retired overlap key `~k_old`. */
 rule Gossip_Send_Overlap_PreRotationDelta:
-  let env = senc(<'gossip_env', $e_old, <'root_delta', $e_old, ~body>>, ~k_old) in
-  [ !GossipOverlapKey(~ring_id, $e_old, ~k_old),
+  let env = senc(<'gossip_env', ~gid, $e_old, <'root_delta', $e_old, ~body>>, ~k_old) in
+  [ !GossipOverlapKey(~gid, $e_old, ~k_old),
     Fr(~body) ]
-  --[ HonestPreRotationDelta(~ring_id, $e_old, ~body) ]->
-  [ Out(<'gossip_wire', ~ring_id, env>) ]
+  --[ HonestPreRotationDelta(~gid, $e_old, ~body) ]->
+  [ Out(<'gossip_wire', ~gid, env>) ]
 
-/* Active-key path: accepts direct root-scoped delta encrypted under ~k_active. */
+/* Active ratcheted path: accepts direct root-scoped delta under a ratcheted slot key. */
 rule Gossip_Accept_Active_RootDelta:
-  [ !GossipRing($N, ~ring_id, $e_old, ~k_old, $e_active, ~k_active),
-    In(<'gossip_wire', ~ring_id, senc(<'gossip_env', $e_active, <'root_delta', delta_ep, body>>, ~k_active)>) ]
-  --[ GossipAcceptRootDelta($N, ~ring_id, $e_active, delta_ep, body) ]->
+  [ GossipRecvSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
+    In(<'gossip_wire', ~gid, senc(<'gossip_env', ~gid, $e_active, <'root_delta', delta_ep, body>>, k_cur)>) ]
+  --[ GossipAcceptRootDelta($B, ~gid, $e_active, delta_ep, body) ]->
   [ ]
 
-/* Active-key path: accepts 0x06 CidAnnounce (explicit root_epoch = Some) after verifying match. */
+/* Active ratcheted path: accepts 0x06 CidAnnounce (root_epoch = Some) after verifying match. */
 rule Gossip_Accept_Active_CidAnnounce_Some:
   let art = <'cid_artifact', actual_ep, body> in
-  [ !GossipRing($N, ~ring_id, $e_old, ~k_old, $e_active, ~k_active),
-    In(<'gossip_wire', ~ring_id, senc(<'gossip_env', $e_active, <'cid_announce_root', <'some', ann_ep>, h(art)>>, ~k_active)>),
+  [ GossipRecvSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
+    In(<'gossip_wire', ~gid, senc(<'gossip_env', ~gid, $e_active, <'cid_announce_root', <'some', ann_ep>, h(art)>>, k_cur)>),
     In(art) ]
   --[ Eq(ann_ep, actual_ep),
-      GossipAcceptRootDelta($N, ~ring_id, $e_active, actual_ep, body) ]->
+      GossipAcceptRootDelta($B, ~gid, $e_active, actual_ep, body) ]->
   [ ]
 
-/* Active-key path: accepts 0x06 CidAnnounce (root_epoch = None) under active epoch key. */
+/* Active ratcheted path: accepts 0x06 CidAnnounce (root_epoch = None) under ratcheted slot key. */
 rule Gossip_Accept_Active_CidAnnounce_None:
   let art = <'cid_artifact', actual_ep, body> in
-  [ !GossipRing($N, ~ring_id, $e_old, ~k_old, $e_active, ~k_active),
-    In(<'gossip_wire', ~ring_id, senc(<'gossip_env', $e_active, <'cid_announce_root', 'none', h(art)>>, ~k_active)>),
+  [ GossipRecvSlot(~gid, $A, $B, $e_active, ep_tag, k_cur),
+    In(<'gossip_wire', ~gid, senc(<'gossip_env', ~gid, $e_active, <'cid_announce_root', 'none', h(art)>>, k_cur)>),
     In(art) ]
-  --[ GossipAcceptRootDelta($N, ~ring_id, $e_active, actual_ep, body) ]->
+  --[ GossipAcceptRootDelta($B, ~gid, $e_active, actual_ep, body) ]->
   [ ]
 
-/* Overlap-key path: strictly bounded to pre-rotation deltas (delta_ep < e_active). */
+/* Retired overlap-key path: strictly bounded to pre-rotation deltas (delta_ep < e_active). */
 rule Gossip_Accept_Overlap_RootDelta:
-  [ !GossipRing($N, ~ring_id, $e_old, ~k_old, $e_active, ~k_active),
-    In(<'gossip_wire', ~ring_id, senc(<'gossip_env', $e_old, <'root_delta', delta_ep, body>>, ~k_old)>) ]
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    In(<'gossip_wire', ~gid, senc(<'gossip_env', ~gid, $e_old, <'root_delta', delta_ep, body>>, ~k_old)>) ]
   --[ Lt(delta_ep, $e_active),
-      GossipAcceptRootDelta($N, ~ring_id, $e_active, delta_ep, body),
-      GossipAcceptedViaOverlap($N, ~ring_id, $e_old, delta_ep, body) ]->
+      GossipAcceptRootDelta($B, ~gid, $e_active, delta_ep, body),
+      GossipAcceptedViaOverlap($B, ~gid, $e_old, delta_ep, body) ]->
   [ ]
 
-/* Overlap-key path for 0x06 CidAnnounce: rejects root_epoch = None and rejects actual_ep >= e_active. */
+/* Retired overlap-key path for 0x06 CidAnnounce: rejects root_epoch = None and actual_ep >= e_active. */
 rule Gossip_Accept_Overlap_CidAnnounce:
   let art = <'cid_artifact', actual_ep, body> in
-  [ !GossipRing($N, ~ring_id, $e_old, ~k_old, $e_active, ~k_active),
-    In(<'gossip_wire', ~ring_id, senc(<'gossip_env', $e_old, <'cid_announce_root', <'some', ann_ep>, h(art)>>, ~k_old)>),
+  [ !GossipKeyRing(~gid, $A, $B, $e_old, ~k_old, $e_active),
+    In(<'gossip_wire', ~gid, senc(<'gossip_env', ~gid, $e_old, <'cid_announce_root', <'some', ann_ep>, h(art)>>, ~k_old)>),
     In(art) ]
   --[ Eq(ann_ep, actual_ep),
       Lt(actual_ep, $e_active),
-      GossipAcceptRootDelta($N, ~ring_id, $e_active, actual_ep, body),
-      GossipAcceptedViaOverlap($N, ~ring_id, $e_old, actual_ep, body) ]->
+      GossipAcceptRootDelta($B, ~gid, $e_active, actual_ep, body),
+      GossipAcceptedViaOverlap($B, ~gid, $e_old, actual_ep, body) ]->
   [ ]
 
 /* ============================================================================
@@ -393,15 +485,27 @@ lemma witness_single_use_receipt:
           | (Ex #r. RevealDeviceKey(W) @ #r))"
 
 /* ============================================================================
- * Lemmas — Flow C (GossipKeyRing Ratchet FS, ML-KEM-768 PCS, Overlap Isolation)
+ * Lemmas — Flow C (Unified GossipKeyRing: Ratchet FS, ML-KEM-768 PCS, Overlap Isolation)
  * ============================================================================ */
 
 /* Helper inductive invariants for unbounded ratchet & ML-KEM-768 rekey chains. */
+lemma gossip_rekey_key_unique [reuse, use_induction]:
+  "All gid1 gid2 A1 A2 B1 B2 ep1 ep2 k_rc #i #j.
+    GossipRekeyKeyCreated(gid1, A1, B1, ep1, k_rc) @ #i
+    & GossipRekeyKeyCreated(gid2, A2, B2, ep2, k_rc) @ #j
+    ==> #i = #j"
+
 lemma gossip_key_unique [reuse, use_induction]:
   "All gid1 gid2 A1 A2 B1 B2 ep1 ep2 k #i #j.
     GossipKeyCreated(gid1, A1, B1, ep1, k) @ #i
     & GossipKeyCreated(gid2, A2, B2, ep2, k) @ #j
     ==> #i = #j"
+
+lemma gossip_rekey_key_reveal_before_use [reuse]:
+  "All gid1 gid2 A B ep1 ep2 k_rc #i #r.
+    GossipRekeyKeyUsed(gid1, A, B, ep1, k_rc) @ #i
+    & RevealRekeyChainKey(gid2, ep2, k_rc) @ #r
+    ==> #r < #i & gid1 = gid2 & ep1 = ep2"
 
 lemma gossip_reveal_before_use [reuse]:
   "All gid1 gid2 A B ep1 ep2 k #i #r.
@@ -410,15 +514,15 @@ lemma gossip_reveal_before_use [reuse]:
     ==> #r < #i & gid1 = gid2 & ep1 = ep2"
 
 lemma gossip_rekey_before_reveal [reuse, use_induction]:
-  "All gid A B rekey_id k_old k_healed k_rev #rekey #r.
-    GossipRekeySend(gid, A, B, rekey_id, k_old, k_healed) @ #rekey
+  "All gid A B rekey_id k_rc_old k_healed k_rev #rekey #r.
+    GossipRekeySend(gid, A, B, rekey_id, k_rc_old, k_healed) @ #rekey
     & RevealGossipKey(gid, <'rekey', rekey_id>, k_rev) @ #r
     ==> #rekey < #r"
 
-lemma gossip_key_forward_secrecy_inductive [reuse, use_induction]:
-  "All gid A B ep k #i #j.
-    GossipKeyUsed(gid, A, B, ep, k) @ #i & KU(k) @ #j
-    ==> Ex ep_rev k_rev #r. RevealGossipKey(gid, ep_rev, k_rev) @ #r & #r < #i"
+lemma gossip_rekey_key_secrecy_inductive [reuse, use_induction, heuristic={pcs_ku_first}]:
+  "All gid A B ep k_rc #i #j.
+    GossipRekeyKeyUsed(gid, A, B, ep, k_rc) @ #i & KU(k_rc) @ #j
+    ==> Ex ep_rev k_rev #r. RevealRekeyChainKey(gid, ep_rev, k_rev) @ #r & #r < #i"
 
 lemma gossip_key_pcs_inductive [reuse, use_induction, heuristic={pcs_ku_first}]:
   "All gid A B rekey_id k #i #j.
@@ -426,34 +530,82 @@ lemma gossip_key_pcs_inductive [reuse, use_induction, heuristic={pcs_ku_first}]:
     ==> (Ex k_rev #r. RevealGossipKey(gid, <'rekey', rekey_id>, k_rev) @ #r & #r < #i)
         | (Ex #rk. RevealKemKey(B) @ #rk)"
 
-/* Sanity reachability: seal -> ratchet -> ML-KEM-768 rekey -> post-rekey seal & receive. */
+lemma gossip_init_epoch_domain_separation_inductive [reuse, use_induction, heuristic={pcs_ku_first}]:
+  "All gid A B k #i #j.
+    GossipKeyUsed(gid, A, B, 'init_epoch', k) @ #i & KU(k) @ #j
+    ==> Ex k_rev #r. RevealGossipKey(gid, 'init_epoch', k_rev) @ #r & #r < #i"
+
+lemma gossip_key_forward_secrecy_inductive [reuse, use_induction, heuristic={pcs_ku_first}]:
+  "All gid A B ep k #i #j.
+    GossipKeyUsed(gid, A, B, ep, k) @ #i & KU(k) @ #j
+    ==> (Ex ep_rev k_rev #r. RevealGossipKey(gid, ep_rev, k_rev) @ #r & #r < #i)
+        | (Ex ep_rc k_rc #r #rk.
+            RevealRekeyChainKey(gid, ep_rc, k_rc) @ #r & #r < #i & RevealKemKey(B) @ #rk)"
+
+/* Helper invariants linking receiver key lineage to session `gid` for unified overlap isolation. */
+lemma gossip_recv_rekey_gid_match [reuse, use_induction, heuristic={gid_match_first}]:
+  "All gid1 gid2 A1 A2 B1 B2 ep1 ep2 k_rc #i #j.
+    GossipRecvRekeyKeyCreated(gid1, A1, B1, ep1, k_rc) @ #i
+    & GossipRekeyKeyCreated(gid2, A2, B2, ep2, k_rc) @ #j
+    ==> gid1 = gid2"
+
+lemma gossip_recv_key_gid_match [reuse, use_induction, heuristic={gid_match_first}]:
+  "All gid1 gid2 A1 A2 B1 B2 ep1 ep2 k #i #j.
+    GossipRecvKeyCreated(gid1, A1, B1, ep1, k) @ #i
+    & GossipKeyCreated(gid2, A2, B2, ep2, k) @ #j
+    ==> gid1 = gid2"
+
+lemma gossip_recv_rekey_key_secrecy [reuse, use_induction, heuristic={recv_rekey_secrecy}]:
+  "All gid A B ep k_rc #i #j.
+    GossipRecvRekeyKeyUsed(gid, A, B, ep, k_rc) @ #i & KU(k_rc) @ #j
+    ==> Ex ep_rc k_rev #r. RevealRekeyChainKey(gid, ep_rc, k_rev) @ #r"
+
+lemma gossip_recv_key_secrecy [reuse, use_induction, heuristic={pcs_ku_first}]:
+  "All gid A B ep k #i #j.
+    GossipRecvKeyUsed(gid, A, B, ep, k) @ #i & KU(k) @ #j
+    ==> (Ex ep_rev k_rev #r. RevealGossipKey(gid, ep_rev, k_rev) @ #r)
+        | (Ex ep_rc k_rc #r. RevealRekeyChainKey(gid, ep_rc, k_rc) @ #r)"
+
+/* Sanity reachability: init -> seal -> ratchet -> ML-KEM-768 rekey -> post-rekey seal & receive. */
 lemma gossip_ratchet_and_rekey_reachable:
   exists-trace
-  "Ex gid A B k0 rekey_id k_healed pt0 pt1 #t0 #t1 #t2 #t3 #t4 #t5 #t6.
+  "Ex gid A B k0 rekey_id k_rc_0 k_healed pt0 pt1 #t0 #t1 #t2 #t3 #t4 #t5 #t6.
     GossipRatchetInit(gid, A, B, k0) @ #t0
+    & GossipRekeyKeyCreated(gid, A, B, 'init_epoch', k_rc_0) @ #t0
     & GossipSealed(gid, A, B, 'init_epoch', k0, pt0) @ #t1
     & GossipReceived(gid, A, B, 'init_epoch', k0, pt0) @ #t2
-    & GossipRekeySend(gid, A, B, rekey_id, kdf_ratchet(k0), k_healed) @ #t3
+    & GossipRekeySend(gid, A, B, rekey_id, k_rc_0, k_healed) @ #t3
     & GossipRekeyRecv(gid, A, B, rekey_id, k_healed) @ #t4
     & GossipSealed(gid, A, B, <'rekey', rekey_id>, k_healed, pt1) @ #t5
     & GossipReceived(gid, A, B, <'rekey', rekey_id>, k_healed, pt1) @ #t6
     & #t0 < #t1 & #t1 < #t2 & #t2 < #t3 & #t3 < #t4 & #t4 < #t5 & #t5 < #t6
     & not (Ex ep_r k_r #r. RevealGossipKey(gid, ep_r, k_r) @ #r)
+    & not (Ex ep_rc k_rc #r. RevealRekeyChainKey(gid, ep_rc, k_rc) @ #r)
     & not (Ex #rk. RevealKemKey(B) @ #rk)"
+
+/* Domain separation: revealing `k_rekey_chain = kdf_rekey_chain(~r)` (even alongside KEM and
+ * overlap key reveals) CANNOT derive `k_sender_0 = kdf_sender(~r, $A)` or decrypt initial-epoch
+ * sealed messages. */
+lemma gossip_rekey_chain_domain_separation [heuristic={pcs_ku_first}]:
+  "All gid A B k pt #i #j.
+    GossipSealed(gid, A, B, 'init_epoch', k, pt) @ #i & K(pt) @ #j
+    ==> Ex k_rev #r. RevealGossipKey(gid, 'init_epoch', k_rev) @ #r & #r < #i"
 
 /* Forward secrecy: revealing the ratcheted key at step s1 (after #i) does NOT allow
  * the adversary to learn a secret plaintext sealed at an earlier step s0 (#i). */
-lemma gossip_ratchet_forward_secrecy:
+lemma gossip_ratchet_forward_secrecy [heuristic={pcs_ku_first}]:
   "All gid A B ep k pt #i #j.
     GossipSealed(gid, A, B, ep, k, pt) @ #i & K(pt) @ #j
-    ==> Ex ep_rev k_rev #r. RevealGossipKey(gid, ep_rev, k_rev) @ #r & #r < #i"
+    ==> (Ex ep_rev k_rev #r. RevealGossipKey(gid, ep_rev, k_rev) @ #r & #r < #i)
+        | (Ex ep_rc k_rc #r #rk.
+            RevealRekeyChainKey(gid, ep_rc, k_rc) @ #r & #r < #i & RevealKemKey(B) @ #rk)"
 
-/* Post-compromise security: revealing a pre-rekey gossip key BEFORE an honest ML-KEM-768
- * rekey does NOT allow the adversary to learn a secret plaintext sealed AFTER the rekey,
- * unless the recipient's ML-KEM secret key or a post-rekey key is revealed. */
-lemma gossip_mlkem_post_compromise_security [heuristic={pcs_ku_first}]:
-  "All gid A B rekey_id k_old k_healed k pt #rekey #i #j.
-    GossipRekeySend(gid, A, B, rekey_id, k_old, k_healed) @ #rekey
+/* Post-compromise security: revealing pre-rekey sender or rekey-chain keys BEFORE an honest
+ * ML-KEM-768 rekey does NOT allow the adversary to learn a secret plaintext sealed AFTER the
+ * rekey, unless the recipient's ML-KEM secret key or a post-rekey sender key is revealed. */
+lemma gossip_mlkem_post_compromise_security [hide_lemma=gossip_key_forward_secrecy_inductive, heuristic={pcs_ku_first}]:
+  "All gid A B rekey_id k_rc_old k_healed k pt #rekey #i #j.
+    GossipRekeySend(gid, A, B, rekey_id, k_rc_old, k_healed) @ #rekey
     & GossipSealed(gid, A, B, <'rekey', rekey_id>, k, pt) @ #i
     & K(pt) @ #j
     ==> (Ex k_rev #r. RevealGossipKey(gid, <'rekey', rekey_id>, k_rev) @ #r & #rekey < #r & #r < #i)
@@ -462,22 +614,24 @@ lemma gossip_mlkem_post_compromise_security [heuristic={pcs_ku_first}]:
 /* Sanity reachability: retired overlap key legitimately accepts a pre-rotation delta. */
 lemma gossip_overlap_prerotation_reachable:
   exists-trace
-  "Ex N ring_id e_old e_active body #t0 #t1 #t2.
-    GossipRingInit(N, ring_id, e_old, e_active) @ #t0
-    & HonestPreRotationDelta(ring_id, e_old, body) @ #t1
-    & GossipAcceptedViaOverlap(N, ring_id, e_old, e_old, body) @ #t2
+  "Ex N gid e_old e_active body #t0 #t1 #t2.
+    GossipRingInit(N, gid, e_old, e_active) @ #t0
+    & HonestPreRotationDelta(gid, e_old, body) @ #t1
+    & GossipAcceptedViaOverlap(N, gid, e_old, e_old, body) @ #t2
     & #t0 < #t1 & #t1 < #t2
-    & not (Ex #r. RevealOverlapGossipKey(ring_id, e_old) @ #r)
-    & not (Ex #r2. RevealActiveGossipKey(ring_id, e_active) @ #r2)"
+    & not (Ex #r. RevealOverlapGossipKey(gid, e_old) @ #r)
+    & not (Ex ep_r k_r #r2. RevealGossipKey(gid, ep_r, k_r) @ #r2)
+    & not (Ex ep_rc k_rc #r3. RevealRekeyChainKey(gid, ep_rc, k_rc) @ #r3)"
 
 /* Pre-rotation overlap isolation: a revealed retired overlap key from e_old CANNOT cause
  * a node at e_active > e_old to accept a post-rotation root-scoped delta (including via
- * 0x06 CidAnnounce) unless the active epoch key is revealed. */
+ * 0x06 CidAnnounce) unless an active-epoch ratcheted sender key or rekey-chain key is revealed. */
 lemma gossip_overlap_root_isolation:
-  "All N ring_id e_active actual_epoch body #i.
-    GossipAcceptRootDelta(N, ring_id, e_active, actual_epoch, body) @ #i
+  "All N gid e_active actual_epoch body #i.
+    GossipAcceptRootDelta(N, gid, e_active, actual_epoch, body) @ #i
     & not (Ex #lt. Lt(actual_epoch, e_active) @ #lt)
-    ==> (Ex #h. HonestActiveRootDelta(ring_id, e_active, actual_epoch, body) @ #h & #h < #i)
-        | (Ex #r. RevealActiveGossipKey(ring_id, e_active) @ #r)"
+    ==> (Ex #h. HonestActiveRootDelta(gid, e_active, actual_epoch, body) @ #h & #h < #i)
+        | (Ex ep_rev k_rev #r. RevealGossipKey(gid, ep_rev, k_rev) @ #r)
+        | (Ex ep_rc k_rc #r. RevealRekeyChainKey(gid, ep_rc, k_rc) @ #r)"
 
 end

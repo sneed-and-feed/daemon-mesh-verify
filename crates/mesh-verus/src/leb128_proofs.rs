@@ -28,8 +28,6 @@ pub enum Leb128Error {
     Unterminated,
     /// Non-minimal encoding with redundant trailing zero byte(s) (e.g., `[0x80, 0x00]`).
     NonCanonical,
-    /// Trailing unconsumed bytes remained after decoding a complete LEB128 integer.
-    TrailingBytes,
 }
 
 /// Pure mathematical power of 128 (`128^k = 2^(7*k)`).
@@ -663,7 +661,7 @@ pub fn decode_u64_leb128(bytes: &[u8]) -> (res: Result<u64, Leb128Error>)
                     assert(bytes@[consumed - 1] == sub[consumed - 1]);
                     assert(0 <= consumed - 1 < bytes@.len() - 1);
                 }
-                Err(Leb128Error::TrailingBytes)
+                Err(Leb128Error::NonCanonical)
             } else {
                 proof {
                     assert(bytes@.subrange(0, consumed as int) =~= bytes@);

@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -60,14 +60,19 @@ use crate::enrollment::RootTrustManifest;
 use crate::pq_transport::is_pq_kem_negotiated;
 use crate::root_recovery::{RootTrustLedger, apply_recovery_veto, ingest_root_manifest};
 use crate::rotation::{KeyRotationLedger, KeyRotationRecord, RotationOutcome, apply_key_rotation};
+use crate::store::{
+    DurableGossipState, DurableJournalEntry, DurableNodeStore, DurableRecvRatchetState,
+};
 use crate::wire::MAX_FRAME_BYTES;
 
 pub use mesh_codec::envelope::{
     BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
     BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_RATCHET_AAD_BYTES,
-    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
-    BLINDED_GOSSIP_WIRE_BYTES, encode_ratchet_nonce, epoch_step_aad_bytes,
-    extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
+    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_SENDER_SALT_BYTES,
+    BLINDED_GOSSIP_SENDER_TAG_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES, ct_eq_4, encode_ratchet_nonce, encode_sender_ratchet_nonce,
+    epoch_step_aad_bytes, extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
+    extract_sender_salt_from_nonce, extract_sender_tag_from_nonce,
 };
 pub use mesh_codec::gossip_codec::{
     CID_ANNOUNCE_KIND_FAULT, CID_ANNOUNCE_KIND_GOSSIP_REKEY, CID_ANNOUNCE_KIND_KEY_ROTATION,
@@ -115,6 +120,22 @@ pub const MAX_RATCHET_SKIP: u32 = 32;
 
 /// Domain separation context for advancing the forward-secret symmetric gossip ratchet chain key.
 pub const DOMAIN_GOSSIP_RATCHET: &str = "daemon-mesh/gossip-ratchet/v1";
+
+/// Domain separation context for deriving the `StaticCompat` static gossip sub-root
+/// (never instantiated in `GossipKeyMode::RatchetStrict`).
+pub const DOMAIN_GOSSIP_STATIC_SUBROOT: &str = "daemon-mesh/gossip-static-subroot/v1";
+
+/// Domain separation context for deriving the per-epoch blinded sender routing tag key.
+pub const DOMAIN_GOSSIP_SENDER_TAG_KEY: &str = "daemon-mesh/gossip-sender-tag-key/v1";
+
+/// Domain separation context for deriving the post-compromise ML-KEM-768 rekey chaining key.
+pub const DOMAIN_GOSSIP_REKEY_CHAIN: &str = "daemon-mesh/gossip-rekey-chain/v1";
+
+/// Domain separation context for deriving per-sender forward-secret ratchet chain roots.
+pub const DOMAIN_GOSSIP_SENDER_RATCHET: &str = "daemon-mesh/gossip-sender-ratchet/v1";
+
+/// Domain separation context for deriving the legacy 2-node single-chain ratchet root.
+const DOMAIN_GOSSIP_LEGACY_RATCHET: &str = "daemon-mesh/gossip-legacy-ratchet/v1";
 
 /// Domain separation context for mixing FIPS 203 ML-KEM-768 shared secrets into `GossipKeyRing`
 /// and signing `GossipRekeyBundle` payloads.
@@ -478,46 +499,268 @@ impl Drop for OverlapKeyEntry {
 
 impl ZeroizeOnDrop for OverlapKeyEntry {}
 
-/// Bounded ring of symmetric `mesh_gossip_key`s supporting seamless owner-root rotation,
-/// Option A forward-secret symmetric hash-chain ratcheting (exact 256 B wire envelopes),
-/// and FIPS 203 `ML-KEM-768` post-compromise security (PCS) re-keying.
-///
-/// Outgoing non-ratcheted envelopes are sealed under `(active_epoch, active_key)` with
-/// 8-byte `active_epoch` AAD. Outgoing ratcheted envelopes are sealed via
-/// [`Self::seal_ratcheted_envelope`] using 12-byte `(active_epoch, step)` AAD and
-/// `encode_ratchet_nonce(step, salt)`, advancing `send_chain_key` and zeroizing previous
-/// chain/step keys immediately.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GossipKeyRing {
-    active_epoch: u64,
-    active_key: [u8; 32],
-    overlap_keys: Vec<OverlapKeyEntry>,
-    max_overlap_keys: usize,
-    overlap_window_epochs: u64,
-    send_chain_key: [u8; 32],
-    send_step: u32,
-    recv_chain_key: [u8; 32],
-    recv_chain_step: u32,
-    recv_floor: u32,
-    consumed_steps: BTreeSet<u32>,
-    skipped_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
-    rekey_gen: u64,
+/// Operating mode controlling whether a domain-separated static symmetric sub-root is
+/// retained in `GossipKeyRing` RAM (`StaticCompat`) or eliminated completely (`RatchetStrict`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GossipKeyMode {
+    #[default]
+    StaticCompat,
+    RatchetStrict,
 }
 
-impl Zeroize for GossipKeyRing {
-    fn zeroize(&mut self) {
-        self.active_key.zeroize();
-        self.send_chain_key.zeroize();
-        self.recv_chain_key.zeroize();
-        for entry in &mut self.overlap_keys {
-            entry.zeroize();
+/// Derive the `StaticCompat` static symmetric sub-root from a transient `epoch_root`.
+///
+/// Shares zero preimage with any ratchet chain key, sender tag key, or ML-KEM rekey chain key.
+#[must_use]
+pub fn derive_static_subroot(epoch_root: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_STATIC_SUBROOT, epoch_root))
+}
+
+/// Derive a per-sender forward-secret ratchet chain root `k_{0, did}` from `epoch_root` and `did`:
+/// `BLAKE3_derive(DOMAIN_GOSSIP_SENDER_RATCHET, epoch_root || did.to_be_bytes())`.
+#[must_use]
+pub fn derive_sender_ratchet_root(epoch_root: &[u8; 32], did: Did) -> Zeroizing<[u8; 32]> {
+    let mut input = Zeroizing::new([0u8; 40]);
+    input[..32].copy_from_slice(epoch_root);
+    input[32..].copy_from_slice(&did.to_be_bytes());
+    Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_SENDER_RATCHET, &*input))
+}
+
+/// Derive the 4-byte blinded per-message sender routing tag (zero cleartext DIDs on wire):
+/// `blake3::keyed_hash(epoch_tag_key, step_be || salt_16 || sender_did_be)[0..4]`.
+#[must_use]
+pub fn derive_blinded_sender_tag(
+    epoch_tag_key: &[u8; 32],
+    step: u32,
+    salt_16: &[u8; BLINDED_GOSSIP_SENDER_SALT_BYTES],
+    sender_did: Did,
+) -> [u8; BLINDED_GOSSIP_SENDER_TAG_BYTES] {
+    let mut hasher = blake3::Hasher::new_keyed(epoch_tag_key);
+    hasher.update(&step.to_be_bytes());
+    hasher.update(salt_16);
+    hasher.update(&sender_did.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut tag = [0u8; BLINDED_GOSSIP_SENDER_TAG_BYTES];
+    tag.copy_from_slice(&digest.as_bytes()[..BLINDED_GOSSIP_SENDER_TAG_BYTES]);
+    tag
+}
+
+/// Per-sender receive ratchet state with bounded out-of-order skipped-key cache.
+///
+/// Implements `Zeroize` + `ZeroizeOnDrop` so chain and skipped step keys are wiped from RAM
+/// immediately upon consumption, rotation, re-keying, or drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecvRatchetState {
+    chain_key: Zeroizing<[u8; 32]>,
+    chain_step: u32,
+    floor: u32,
+    skipped_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
+    consumed_steps: BTreeSet<u32>,
+}
+
+impl RecvRatchetState {
+    #[must_use]
+    pub fn new(chain_key: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            chain_key,
+            chain_step: 0,
+            floor: 0,
+            skipped_keys: BTreeMap::new(),
+            consumed_steps: BTreeSet::new(),
         }
-        self.overlap_keys.clear();
+    }
+
+    #[must_use]
+    pub fn chain_key(&self) -> &[u8; 32] {
+        &self.chain_key
+    }
+
+    #[must_use]
+    pub const fn chain_step(&self) -> u32 {
+        self.chain_step
+    }
+
+    #[must_use]
+    pub const fn floor(&self) -> u32 {
+        self.floor
+    }
+
+    #[must_use]
+    pub fn skipped_keys_len(&self) -> usize {
+        self.skipped_keys.len()
+    }
+
+    #[must_use]
+    pub const fn consumed_steps(&self) -> &BTreeSet<u32> {
+        &self.consumed_steps
+    }
+
+    #[must_use]
+    pub const fn skipped_keys(&self) -> &BTreeMap<u32, Zeroizing<[u8; 32]>> {
+        &self.skipped_keys
+    }
+
+    fn prune_below_floor(&mut self) {
+        let stale_steps: Vec<u32> = self
+            .skipped_keys
+            .keys()
+            .copied()
+            .take_while(|&k| k < self.floor)
+            .collect();
+        for stale in stale_steps {
+            if let Some(mut k) = self.skipped_keys.remove(&stale) {
+                k.zeroize();
+            }
+        }
+    }
+
+    /// Resolve a candidate step key without mutating `self`, verifying step bounds and replay state.
+    #[allow(clippy::type_complexity)]
+    fn derive_candidate_step(
+        &self,
+        step: u32,
+    ) -> Result<
+        (
+            Zeroizing<[u8; 32]>,
+            Vec<(u32, Zeroizing<[u8; 32]>)>,
+            Option<(Zeroizing<[u8; 32]>, u32)>,
+        ),
+        GossipError,
+    > {
+        let max_step = self.floor.saturating_add(MAX_RATCHET_SKIP);
+        if step < self.floor || step > max_step || self.consumed_steps.contains(&step) {
+            return Err(GossipError::RatchetReplayOrOutOfWindow {
+                step,
+                recv_floor: self.floor,
+                max_step,
+            });
+        }
+
+        let mut derived_skipped: Vec<(u32, Zeroizing<[u8; 32]>)> = Vec::new();
+        if step < self.chain_step {
+            let Some(cached) = self.skipped_keys.get(&step) else {
+                return Err(GossipError::RatchetReplayOrOutOfWindow {
+                    step,
+                    recv_floor: self.floor,
+                    max_step,
+                });
+            };
+            Ok((Zeroizing::new(**cached), derived_skipped, None))
+        } else {
+            let mut cur_chain = Zeroizing::new(*self.chain_key);
+            for s in self.chain_step..step {
+                derived_skipped.push((s, Zeroizing::new(*cur_chain)));
+                let next = kdf_ratchet(&cur_chain);
+                *cur_chain = *next;
+            }
+            let step_key = Zeroizing::new(*cur_chain);
+            let next_after_step = kdf_ratchet(&cur_chain);
+            let next_step = step
+                .checked_add(1)
+                .ok_or(GossipError::RatchetReplayOrOutOfWindow {
+                    step,
+                    recv_floor: self.floor,
+                    max_step,
+                })?;
+            Ok((
+                step_key,
+                derived_skipped,
+                Some((next_after_step, next_step)),
+            ))
+        }
+    }
+
+    /// Commit an authenticated step consumption, zeroizing consumed and stale skipped keys immediately.
+    fn commit_step(
+        &mut self,
+        step: u32,
+        derived_skipped: Vec<(u32, Zeroizing<[u8; 32]>)>,
+        next_chain_state: Option<(Zeroizing<[u8; 32]>, u32)>,
+    ) {
+        if let Some((new_chain, new_chain_step)) = next_chain_state {
+            for (skipped_step, skipped_key) in derived_skipped {
+                self.skipped_keys.insert(skipped_step, skipped_key);
+            }
+            self.chain_key.zeroize();
+            *self.chain_key = *new_chain;
+            self.chain_step = new_chain_step;
+        } else if let Some(mut consumed_key) = self.skipped_keys.remove(&step) {
+            consumed_key.zeroize();
+        }
+
+        self.consumed_steps.insert(step);
+        while self.consumed_steps.remove(&self.floor) {
+            self.floor = self.floor.saturating_add(1);
+        }
+        self.prune_below_floor();
+    }
+}
+
+impl Zeroize for RecvRatchetState {
+    fn zeroize(&mut self) {
+        self.chain_key.zeroize();
         for key in self.skipped_keys.values_mut() {
             key.zeroize();
         }
         self.skipped_keys.clear();
         self.consumed_steps.clear();
+    }
+}
+
+impl Drop for RecvRatchetState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RecvRatchetState {}
+
+/// Bounded ring of symmetric `mesh_gossip_key`s supporting seamless owner-root rotation,
+/// domain-separated forward-secret sub-roots (zero `epoch_root` RAM retention and optional
+/// `GossipKeyMode::RatchetStrict` with zero static key in RAM), per-sender Option A v2 Sender
+/// Keys for $N \ge 3$ daemons (exact 256 B wire envelopes), and FIPS 203 `ML-KEM-768`
+/// post-compromise security (PCS) re-keying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GossipKeyRing {
+    mode: GossipKeyMode,
+    active_epoch: u64,
+    /// Domain-separated static sub-root present ONLY in `StaticCompat`; always `None` in `RatchetStrict`.
+    static_key: Option<Zeroizing<[u8; 32]>>,
+    /// Domain-separated sub-root deriving 4-byte blinded per-message sender routing tags.
+    epoch_tag_key: Zeroizing<[u8; 32]>,
+    /// Domain-separated sub-root chaining into `apply_mlkem_rekey`.
+    rekey_chaining_key: Zeroizing<[u8; 32]>,
+    overlap_keys: Vec<OverlapKeyEntry>,
+    max_overlap_keys: usize,
+    overlap_window_epochs: u64,
+    local_did: Did,
+    enrolled_peers: BTreeSet<Did>,
+    send_chain_key: Zeroizing<[u8; 32]>,
+    send_step: u32,
+    recv_chains: BTreeMap<Did, RecvRatchetState>,
+    legacy_recv_state: RecvRatchetState,
+    sender_keys_enabled: bool,
+    rekey_gen: u64,
+}
+
+impl Zeroize for GossipKeyRing {
+    fn zeroize(&mut self) {
+        if let Some(ref mut sk) = self.static_key {
+            sk.zeroize();
+        }
+        self.static_key = None;
+        self.epoch_tag_key.zeroize();
+        self.rekey_chaining_key.zeroize();
+        self.send_chain_key.zeroize();
+        for entry in &mut self.overlap_keys {
+            entry.zeroize();
+        }
+        self.overlap_keys.clear();
+        for recv in self.recv_chains.values_mut() {
+            recv.zeroize();
+        }
+        self.recv_chains.clear();
+        self.legacy_recv_state.zeroize();
     }
 }
 
@@ -545,67 +788,226 @@ fn derive_ratchet_step_subkeys(
     (enc, mac)
 }
 
-fn kdf_pq_rekey(old_key: &[u8; 32], mlkem_shared_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+fn kdf_pq_rekey(
+    rekey_chaining_key: &[u8; 32],
+    mlkem_shared_secret: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
     let mut ikm = Zeroizing::new([0u8; 64]);
-    ikm[..32].copy_from_slice(old_key);
+    ikm[..32].copy_from_slice(rekey_chaining_key);
     ikm[32..].copy_from_slice(mlkem_shared_secret);
     Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_PQ_REKEY, &*ikm))
 }
 
+struct DerivedEpochSubroots {
+    static_key: Option<Zeroizing<[u8; 32]>>,
+    epoch_tag_key: Zeroizing<[u8; 32]>,
+    rekey_chaining_key: Zeroizing<[u8; 32]>,
+    send_chain_key: Zeroizing<[u8; 32]>,
+    recv_chains: BTreeMap<Did, RecvRatchetState>,
+    legacy_recv_state: RecvRatchetState,
+}
+
+fn derive_epoch_subroots(
+    mut epoch_root: Zeroizing<[u8; 32]>,
+    mode: GossipKeyMode,
+    local_did: Did,
+    enrolled_peers: &BTreeSet<Did>,
+    sender_keys_enabled: bool,
+) -> DerivedEpochSubroots {
+    let static_key = match mode {
+        GossipKeyMode::StaticCompat => Some(derive_static_subroot(&epoch_root)),
+        GossipKeyMode::RatchetStrict => None,
+    };
+    let epoch_tag_key = Zeroizing::new(blake3::derive_key(
+        DOMAIN_GOSSIP_SENDER_TAG_KEY,
+        &*epoch_root,
+    ));
+    let rekey_chaining_key =
+        Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_REKEY_CHAIN, &*epoch_root));
+
+    let (send_chain_key, recv_chains, legacy_recv_state) = if sender_keys_enabled {
+        let send_root = derive_sender_ratchet_root(&epoch_root, local_did);
+        let mut chains = BTreeMap::new();
+        for &peer_did in enrolled_peers {
+            // Do NOT retain a duplicate `k_{0, local_did}` in `recv_chains` so advancing
+            // `send_chain_key` immediately erases `k_{0, local_did}` from local RAM.
+            if peer_did != local_did {
+                chains.insert(
+                    peer_did,
+                    RecvRatchetState::new(derive_sender_ratchet_root(&epoch_root, peer_did)),
+                );
+            }
+        }
+        (
+            send_root,
+            chains,
+            RecvRatchetState::new(Zeroizing::new([0u8; 32])),
+        )
+    } else {
+        let legacy_root = Zeroizing::new(blake3::derive_key(
+            DOMAIN_GOSSIP_LEGACY_RATCHET,
+            &*epoch_root,
+        ));
+        (
+            legacy_root.clone(),
+            BTreeMap::new(),
+            RecvRatchetState::new(legacy_root),
+        )
+    };
+
+    // Immediately zeroize the transient epoch root before returning.
+    epoch_root.zeroize();
+
+    DerivedEpochSubroots {
+        static_key,
+        epoch_tag_key,
+        rekey_chaining_key,
+        send_chain_key,
+        recv_chains,
+        legacy_recv_state,
+    }
+}
+
 impl GossipKeyRing {
-    /// Create a fresh `GossipKeyRing` at `root_epoch` with `initial_key` and default
-    /// bounded overlap (`MAX_GOSSIP_OVERLAP_KEYS = 1`, `DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS = 2`).
+    /// Create a fresh legacy-compatible `GossipKeyRing` at `root_epoch` with `initial_key`,
+    /// `GossipKeyMode::StaticCompat`, and default bounded overlap (`MAX_GOSSIP_OVERLAP_KEYS = 1`,
+    /// `DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS = 2`).
+    ///
+    /// Derives domain-separated sub-roots from `initial_key` and immediately zeroizes the
+    /// transient `epoch_root` preimage before returning.
     #[must_use]
-    pub const fn new(root_epoch: u64, initial_key: [u8; 32]) -> Self {
+    pub fn new(root_epoch: u64, mut initial_key: [u8; 32]) -> Self {
+        let ring =
+            Self::with_overlap_window(root_epoch, initial_key, DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS);
+        initial_key.zeroize();
+        ring
+    }
+
+    /// Create a legacy-compatible `GossipKeyRing` with an explicit checkpoint-epoch overlap window.
+    #[must_use]
+    pub fn with_overlap_window(
+        root_epoch: u64,
+        mut initial_key: [u8; 32],
+        overlap_window_epochs: u64,
+    ) -> Self {
+        let enrolled_peers = BTreeSet::new();
+        let sub = derive_epoch_subroots(
+            Zeroizing::new(initial_key),
+            GossipKeyMode::StaticCompat,
+            0,
+            &enrolled_peers,
+            false,
+        );
+        initial_key.zeroize();
         Self {
+            mode: GossipKeyMode::StaticCompat,
             active_epoch: root_epoch,
-            active_key: initial_key,
+            static_key: sub.static_key,
+            epoch_tag_key: sub.epoch_tag_key,
+            rekey_chaining_key: sub.rekey_chaining_key,
             overlap_keys: Vec::new(),
             max_overlap_keys: MAX_GOSSIP_OVERLAP_KEYS,
-            overlap_window_epochs: DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS,
-            send_chain_key: initial_key,
+            overlap_window_epochs,
+            local_did: 0,
+            enrolled_peers,
+            send_chain_key: sub.send_chain_key,
             send_step: 0,
-            recv_chain_key: initial_key,
-            recv_chain_step: 0,
-            recv_floor: 0,
-            consumed_steps: BTreeSet::new(),
-            skipped_keys: BTreeMap::new(),
+            recv_chains: sub.recv_chains,
+            legacy_recv_state: sub.legacy_recv_state,
+            sender_keys_enabled: false,
             rekey_gen: 0,
         }
     }
 
-    /// Create a `GossipKeyRing` with an explicit checkpoint-epoch overlap window.
+    /// Create a multi-daemon ($N \ge 3$) `GossipKeyRing` with per-sender Option A v2 Sender Keys
+    /// and explicit [`GossipKeyMode`] (`StaticCompat` or `RatchetStrict`).
+    ///
+    /// Derives strictly domain-separated sub-roots (`static_key` only in `StaticCompat`,
+    /// `epoch_tag_key`, `rekey_chaining_key`, `send_chain_key`, and per-peer `recv_chains`) and
+    /// immediately zeroizes the transient `epoch_root` before returning.
     #[must_use]
-    pub const fn with_overlap_window(
+    pub fn new_for_mesh(
         root_epoch: u64,
-        initial_key: [u8; 32],
-        overlap_window_epochs: u64,
+        mut initial_key: [u8; 32],
+        local_did: Did,
+        enrolled_peers: BTreeSet<Did>,
+        mode: GossipKeyMode,
     ) -> Self {
+        let ring = Self::with_overlap_window_for_mesh(
+            root_epoch,
+            initial_key,
+            DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS,
+            local_did,
+            enrolled_peers,
+            mode,
+        );
+        initial_key.zeroize();
+        ring
+    }
+
+    /// Create a multi-daemon `GossipKeyRing` with an explicit checkpoint-epoch overlap window.
+    #[must_use]
+    pub fn with_overlap_window_for_mesh(
+        root_epoch: u64,
+        mut initial_key: [u8; 32],
+        overlap_window_epochs: u64,
+        local_did: Did,
+        enrolled_peers: BTreeSet<Did>,
+        mode: GossipKeyMode,
+    ) -> Self {
+        let sub = derive_epoch_subroots(
+            Zeroizing::new(initial_key),
+            mode,
+            local_did,
+            &enrolled_peers,
+            true,
+        );
+        initial_key.zeroize();
         Self {
+            mode,
             active_epoch: root_epoch,
-            active_key: initial_key,
+            static_key: sub.static_key,
+            epoch_tag_key: sub.epoch_tag_key,
+            rekey_chaining_key: sub.rekey_chaining_key,
             overlap_keys: Vec::new(),
             max_overlap_keys: MAX_GOSSIP_OVERLAP_KEYS,
             overlap_window_epochs,
-            send_chain_key: initial_key,
+            local_did,
+            enrolled_peers,
+            send_chain_key: sub.send_chain_key,
             send_step: 0,
-            recv_chain_key: initial_key,
-            recv_chain_step: 0,
-            recv_floor: 0,
-            consumed_steps: BTreeSet::new(),
-            skipped_keys: BTreeMap::new(),
+            recv_chains: sub.recv_chains,
+            legacy_recv_state: sub.legacy_recv_state,
+            sender_keys_enabled: true,
             rekey_gen: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> GossipKeyMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn has_static_key(&self) -> bool {
+        self.static_key.is_some()
+    }
+
+    /// Return the domain-separated `StaticCompat` static sub-root, or `None` in `RatchetStrict`.
+    #[must_use]
+    pub fn static_key(&self) -> Option<&[u8; 32]> {
+        self.static_key.as_deref()
+    }
+
+    /// Alias for [`Self::static_key`]: returns `None` in `GossipKeyMode::RatchetStrict`.
+    #[must_use]
+    pub fn active_key(&self) -> Option<&[u8; 32]> {
+        self.static_key()
     }
 
     #[must_use]
     pub const fn active_epoch(&self) -> u64 {
         self.active_epoch
-    }
-
-    #[must_use]
-    pub const fn active_key(&self) -> &[u8; 32] {
-        &self.active_key
     }
 
     #[must_use]
@@ -618,16 +1020,31 @@ impl GossipKeyRing {
         self.overlap_window_epochs
     }
 
+    #[must_use]
+    pub const fn local_did(&self) -> Did {
+        self.local_did
+    }
+
+    #[must_use]
+    pub const fn enrolled_peers(&self) -> &BTreeSet<Did> {
+        &self.enrolled_peers
+    }
+
+    #[must_use]
+    pub const fn sender_keys_enabled(&self) -> bool {
+        self.sender_keys_enabled
+    }
+
     /// Current forward-secret send ratchet chain key.
     #[must_use]
-    pub const fn send_chain_key(&self) -> &[u8; 32] {
+    pub fn send_chain_key(&self) -> &[u8; 32] {
         &self.send_chain_key
     }
 
-    /// Current forward-secret receive ratchet chain key.
+    /// Current forward-secret legacy single-chain receive key (unused when per-sender keys are enabled).
     #[must_use]
-    pub const fn recv_chain_key(&self) -> &[u8; 32] {
-        &self.recv_chain_key
+    pub fn recv_chain_key(&self) -> &[u8; 32] {
+        self.legacy_recv_state.chain_key()
     }
 
     /// Next outgoing ratchet step counter.
@@ -636,16 +1053,63 @@ impl GossipKeyRing {
         self.send_step
     }
 
-    /// Lowest unconsumed receive ratchet step (`step < recv_floor` is rejected).
+    /// Lowest unconsumed receive ratchet step (legacy single-chain floor, or maximum peer floor in mesh mode).
     #[must_use]
-    pub const fn recv_floor(&self) -> u32 {
-        self.recv_floor
+    pub fn recv_floor(&self) -> u32 {
+        if self.sender_keys_enabled {
+            self.recv_chains
+                .values()
+                .map(RecvRatchetState::floor)
+                .max()
+                .unwrap_or(0)
+        } else {
+            self.legacy_recv_state.floor()
+        }
     }
 
-    /// Number of currently cached out-of-order skipped step keys (`<= MAX_RATCHET_SKIP`).
+    /// Lowest unconsumed receive ratchet step for a specific enrolled peer `sender`.
+    #[must_use]
+    pub fn recv_floor_for(&self, sender: Did) -> Option<u32> {
+        self.recv_chains.get(&sender).map(RecvRatchetState::floor)
+    }
+
+    /// Inspect a specific enrolled peer's per-sender [`RecvRatchetState`].
+    #[must_use]
+    pub fn recv_chain_state(&self, sender: Did) -> Option<&RecvRatchetState> {
+        self.recv_chains.get(&sender)
+    }
+
+    /// Inspect all per-sender receive ratchet states indexed by peer DID.
+    #[must_use]
+    pub const fn recv_chains(&self) -> &BTreeMap<Did, RecvRatchetState> {
+        &self.recv_chains
+    }
+
+    /// Number of currently cached out-of-order skipped step keys (`<= MAX_RATCHET_SKIP` per sender).
     #[must_use]
     pub fn skipped_keys_len(&self) -> usize {
-        self.skipped_keys.len()
+        if self.sender_keys_enabled {
+            self.total_skipped_keys_len()
+        } else {
+            self.legacy_recv_state.skipped_keys_len()
+        }
+    }
+
+    /// Number of currently cached skipped step keys for a specific enrolled peer `sender`.
+    #[must_use]
+    pub fn skipped_keys_len_for(&self, sender: Did) -> usize {
+        self.recv_chains
+            .get(&sender)
+            .map_or(0, RecvRatchetState::skipped_keys_len)
+    }
+
+    /// Total cached skipped step keys across all enrolled peers.
+    #[must_use]
+    pub fn total_skipped_keys_len(&self) -> usize {
+        self.recv_chains
+            .values()
+            .map(RecvRatchetState::skipped_keys_len)
+            .sum()
     }
 
     /// Current strictly monotonic ML-KEM-768 PCS rekey generation.
@@ -654,36 +1118,82 @@ impl GossipKeyRing {
         self.rekey_gen
     }
 
-    /// Rotate to `(new_epoch, new_key)`, moving the previous `(active_epoch, active_key)` into
-    /// the bounded overlap ring valid through `current_checkpoint_epoch + overlap_window_epochs`
-    /// whenever either the key or the epoch advances, and resetting ratchet chains for the new epoch.
-    pub fn rotate(&mut self, new_epoch: u64, new_key: [u8; 32], current_checkpoint_epoch: u64) {
-        if new_key != self.active_key || new_epoch != self.active_epoch {
+    /// Derive domain-separated nonce material without requiring `static_key` to be present.
+    pub(crate) fn nonce_key_material(&self) -> Zeroizing<[u8; 32]> {
+        let mut h = blake3::Hasher::new_derive_key(DOMAIN_GOSSIP_NONCE);
+        h.update(&*self.epoch_tag_key);
+        h.update(&*self.rekey_chaining_key);
+        if let Some(ref sk) = self.static_key {
+            h.update(&**sk);
+        }
+        Zeroizing::new(*h.finalize().as_bytes())
+    }
+
+    /// Rotate to `(new_epoch, new_epoch_root)`, deriving fresh domain-separated sub-roots and
+    /// immediately zeroizing `new_epoch_root`.
+    ///
+    /// In `StaticCompat`, moves the retiring `static_key` into the bounded overlap ring valid
+    /// through `current_checkpoint_epoch + overlap_window_epochs`. In `RatchetStrict`, zero
+    /// static key is created or retained across rotations.
+    pub fn rotate_epoch(
+        &mut self,
+        new_epoch: u64,
+        mut new_epoch_root: [u8; 32],
+        current_checkpoint_epoch: u64,
+        new_enrolled_peers: Option<&BTreeSet<Did>>,
+    ) {
+        if let Some(peers) = new_enrolled_peers {
+            self.enrolled_peers = peers.clone();
+            self.sender_keys_enabled = true;
+        }
+        let sub = derive_epoch_subroots(
+            Zeroizing::new(new_epoch_root),
+            self.mode,
+            self.local_did,
+            &self.enrolled_peers,
+            self.sender_keys_enabled,
+        );
+        new_epoch_root.zeroize();
+
+        if let Some(ref old_sk) = self.static_key
+            && (sub.static_key.as_deref() != Some(&**old_sk) || new_epoch != self.active_epoch)
+        {
             let entry = OverlapKeyEntry {
                 root_epoch: self.active_epoch,
-                key: self.active_key,
+                key: **old_sk,
                 valid_until_checkpoint_epoch: current_checkpoint_epoch
                     .saturating_add(self.overlap_window_epochs),
             };
             self.overlap_keys.insert(0, entry);
             self.overlap_keys.truncate(self.max_overlap_keys);
         }
-        self.active_key.zeroize();
-        self.send_chain_key.zeroize();
-        self.recv_chain_key.zeroize();
-        for key in self.skipped_keys.values_mut() {
-            key.zeroize();
+
+        if let Some(ref mut sk) = self.static_key {
+            sk.zeroize();
         }
-        self.skipped_keys.clear();
-        self.consumed_steps.clear();
+        self.epoch_tag_key.zeroize();
+        self.rekey_chaining_key.zeroize();
+        self.send_chain_key.zeroize();
+        for recv in self.recv_chains.values_mut() {
+            recv.zeroize();
+        }
+        self.recv_chains.clear();
+        self.legacy_recv_state.zeroize();
 
         self.active_epoch = new_epoch;
-        self.active_key = new_key;
-        self.send_chain_key = new_key;
+        self.static_key = sub.static_key;
+        self.epoch_tag_key = sub.epoch_tag_key;
+        self.rekey_chaining_key = sub.rekey_chaining_key;
+        self.send_chain_key = sub.send_chain_key;
         self.send_step = 0;
-        self.recv_chain_key = new_key;
-        self.recv_chain_step = 0;
-        self.recv_floor = 0;
+        self.recv_chains = sub.recv_chains;
+        self.legacy_recv_state = sub.legacy_recv_state;
+    }
+
+    /// Rotate to `(new_epoch, new_key)`, preserving the current enrolled peer set.
+    pub fn rotate(&mut self, new_epoch: u64, mut new_key: [u8; 32], current_checkpoint_epoch: u64) {
+        self.rotate_epoch(new_epoch, new_key, current_checkpoint_epoch, None);
+        new_key.zeroize();
     }
 
     /// Evict any overlap key whose checkpoint-epoch window has elapsed (zeroizing evicted keys on drop).
@@ -692,7 +1202,134 @@ impl GossipKeyRing {
             .retain(|entry| current_checkpoint_epoch <= entry.valid_until_checkpoint_epoch);
     }
 
-    /// Seal `delta` into an exact 256-byte forward-secret Option A ratcheted envelope
+    /// Seal `delta` into an exact 256-byte forward-secret Option A v2 per-sender ratcheted
+    /// envelope (`version = 0x01`, `nonce = encode_sender_ratchet_nonce(step, sender_tag, salt_16)`,
+    /// 12-byte AAD `epoch_step_aad_bytes(active_epoch, step)`).
+    ///
+    /// Immediately advances `send_chain_key = kdf_ratchet(send_chain_key)` and zeroizes
+    /// the previous chain key and per-step encryption/MAC subkeys. Zero cleartext DIDs appear on wire.
+    pub fn seal_sender_ratcheted_envelope(
+        &mut self,
+        delta: &GossipDelta,
+        salt_16: [u8; BLINDED_GOSSIP_SENDER_SALT_BYTES],
+    ) -> Result<BlindedGossipEnvelope, GossipError> {
+        let plain = delta.encode_compact()?;
+        let padded = Zeroizing::new(pad_plaintext(&plain)?);
+        let step = self.send_step;
+        let next_step = step
+            .checked_add(1)
+            .ok_or(GossipError::RatchetReplayOrOutOfWindow {
+                step,
+                recv_floor: self.recv_floor(),
+                max_step: u32::MAX,
+            })?;
+
+        let sender_tag =
+            derive_blinded_sender_tag(&self.epoch_tag_key, step, &salt_16, self.local_did);
+        let nonce = encode_sender_ratchet_nonce(step, sender_tag, salt_16);
+        let aad = epoch_step_aad_bytes(self.active_epoch, step);
+        let (enc_key, mac_key) = derive_ratchet_step_subkeys(&self.send_chain_key, step);
+        let stream = Zeroizing::new(BlindedGossipEnvelope::keystream(
+            &enc_key,
+            BLINDED_GOSSIP_VERSION,
+            &nonce,
+        ));
+
+        let mut ciphertext = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
+        for i in 0..BLINDED_GOSSIP_CIPHERTEXT_BYTES {
+            ciphertext[i] = padded[i] ^ stream[i];
+        }
+        let tag = BlindedGossipEnvelope::compute_mac_with_aad(
+            &mac_key,
+            BLINDED_GOSSIP_VERSION,
+            &nonce,
+            &aad,
+            &ciphertext,
+        );
+
+        let next_chain = kdf_ratchet(&self.send_chain_key);
+        self.send_chain_key.zeroize();
+        *self.send_chain_key = *next_chain;
+        self.send_step = next_step;
+
+        Ok(BlindedGossipEnvelope {
+            version: BLINDED_GOSSIP_VERSION,
+            nonce,
+            ciphertext,
+            tag,
+        })
+    }
+
+    /// Authenticate and open a 256-byte Option A v2 per-sender forward-secret ratcheted envelope.
+    ///
+    /// - Extracts `(step, wire_tag, salt_16)` from the 24-byte nonce.
+    /// - Scans all enrolled peers in `recv_chains` using constant-time [`ct_eq_4`] (handling
+    ///   theoretical 32-bit blinded tag collisions cleanly).
+    /// - Authenticates matching candidate(s) via [`BlindedGossipEnvelope::open_frame_ct`] BEFORE
+    ///   mutating any ratchet state.
+    /// - Commits ONLY the authenticated sender's [`RecvRatchetState`] and immediately zeroizes
+    ///   the consumed step key.
+    /// - Returns `(delta, active_epoch, sender_did, step)`.
+    pub fn open_sender_ratcheted_envelope(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<(GossipDelta, u64, Did, u32), GossipError> {
+        let frame = BlindedEnvelopeFrame::from_bytes(raw)?;
+        let step = extract_ratchet_step_from_nonce(&frame.nonce);
+        let wire_tag = extract_sender_tag_from_nonce(&frame.nonce);
+        let salt_16 = extract_sender_salt_from_nonce(&frame.nonce);
+
+        // Scan every enrolled peer unconditionally via constant-time 4-byte comparison.
+        let mut candidates: Vec<Did> = Vec::new();
+        for &peer_did in self.recv_chains.keys() {
+            let expected_tag =
+                derive_blinded_sender_tag(&self.epoch_tag_key, step, &salt_16, peer_did);
+            if ct_eq_4(&expected_tag, &wire_tag) {
+                candidates.push(peer_did);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(GossipError::AuthenticationFailed);
+        }
+
+        let aad = epoch_step_aad_bytes(self.active_epoch, step);
+        let mut window_err: Option<GossipError> = None;
+
+        for peer_did in candidates {
+            let Some(recv_state) = self.recv_chains.get(&peer_did) else {
+                continue;
+            };
+            let (candidate_step_key, derived_skipped, next_chain_state) =
+                match recv_state.derive_candidate_step(step) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if window_err.is_none() {
+                            window_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+
+            let (enc_key, mac_key) = derive_ratchet_step_subkeys(&candidate_step_key, step);
+            match BlindedGossipEnvelope::open_frame_ct(&enc_key, &mac_key, &aad, raw) {
+                Ok(delta) => {
+                    if let Some(recv_mut) = self.recv_chains.get_mut(&peer_did) {
+                        recv_mut.commit_step(step, derived_skipped, next_chain_state);
+                    }
+                    return Ok((delta, self.active_epoch, peer_did, step));
+                }
+                Err(GossipError::AuthenticationFailed) => {}
+                Err(other) => return Err(other),
+            }
+        }
+
+        if let Some(err) = window_err {
+            return Err(err);
+        }
+        Err(GossipError::AuthenticationFailed)
+    }
+
+    /// Seal `delta` into an exact 256-byte legacy v1 forward-secret Option A ratcheted envelope
     /// (`version = 0x01`, `nonce = encode_ratchet_nonce(step, salt)`, 12-byte AAD
     /// `epoch_step_aad_bytes(active_epoch, step)`).
     ///
@@ -710,7 +1347,7 @@ impl GossipKeyRing {
             .checked_add(1)
             .ok_or(GossipError::RatchetReplayOrOutOfWindow {
                 step,
-                recv_floor: self.recv_floor,
+                recv_floor: self.recv_floor(),
                 max_step: u32::MAX,
             })?;
 
@@ -737,7 +1374,7 @@ impl GossipKeyRing {
 
         let next_chain = kdf_ratchet(&self.send_chain_key);
         self.send_chain_key.zeroize();
-        self.send_chain_key = *next_chain;
+        *self.send_chain_key = *next_chain;
         self.send_step = next_step;
 
         Ok(BlindedGossipEnvelope {
@@ -748,91 +1385,22 @@ impl GossipKeyRing {
         })
     }
 
-    /// Authenticate and open a 256-byte Option A forward-secret ratcheted envelope.
-    ///
-    /// - Extracts `step = extract_ratchet_step_from_nonce(&nonce)`.
-    /// - Rejects `step < recv_floor`, `step > recv_floor + MAX_RATCHET_SKIP`, or already-consumed
-    ///   `step` with [`GossipError::RatchetReplayOrOutOfWindow`].
-    /// - Verifies the 12-byte `(active_epoch, step)` AAD MAC in constant time and unpads
-    ///   branchlessly BEFORE committing any ratchet state advancement or skipped-key caching.
-    /// - Immediately removes and zeroizes the consumed step key and advances `recv_floor`.
+    /// Authenticate and open a legacy 256-byte Option A v1 forward-secret ratcheted envelope.
     pub fn open_ratcheted_envelope(
         &mut self,
         raw: &[u8],
     ) -> Result<(GossipDelta, u64, u32), GossipError> {
         let frame = BlindedEnvelopeFrame::from_bytes(raw)?;
         let step = extract_ratchet_step_from_nonce(&frame.nonce);
-        let max_step = self.recv_floor.saturating_add(MAX_RATCHET_SKIP);
-        if step < self.recv_floor || step > max_step || self.consumed_steps.contains(&step) {
-            return Err(GossipError::RatchetReplayOrOutOfWindow {
-                step,
-                recv_floor: self.recv_floor,
-                max_step,
-            });
-        }
-
-        // Resolve candidate step key without mutating self until authentication succeeds.
-        let mut derived_skipped: Vec<(u32, Zeroizing<[u8; 32]>)> = Vec::new();
-        let (candidate_step_key, next_chain_state) = if step < self.recv_chain_step {
-            let Some(cached) = self.skipped_keys.get(&step) else {
-                return Err(GossipError::RatchetReplayOrOutOfWindow {
-                    step,
-                    recv_floor: self.recv_floor,
-                    max_step,
-                });
-            };
-            (Zeroizing::new(**cached), None)
-        } else {
-            let mut cur_chain = Zeroizing::new(self.recv_chain_key);
-            for s in self.recv_chain_step..step {
-                derived_skipped.push((s, Zeroizing::new(*cur_chain)));
-                let next = kdf_ratchet(&cur_chain);
-                *cur_chain = *next;
-            }
-            let step_key = Zeroizing::new(*cur_chain);
-            let next_after_step = kdf_ratchet(&cur_chain);
-            let next_step = step
-                .checked_add(1)
-                .ok_or(GossipError::RatchetReplayOrOutOfWindow {
-                    step,
-                    recv_floor: self.recv_floor,
-                    max_step,
-                })?;
-            (step_key, Some((next_after_step, next_step)))
-        };
+        let (candidate_step_key, derived_skipped, next_chain_state) =
+            self.legacy_recv_state.derive_candidate_step(step)?;
 
         let aad = epoch_step_aad_bytes(self.active_epoch, step);
         let (enc_key, mac_key) = derive_ratchet_step_subkeys(&candidate_step_key, step);
         let delta = BlindedGossipEnvelope::open_frame_ct(&enc_key, &mac_key, &aad, raw)?;
 
-        // Authentication, unpadding, and compact decode succeeded: commit state & wipe consumed key.
-        if let Some((new_chain, new_chain_step)) = next_chain_state {
-            for (skipped_step, skipped_key) in derived_skipped {
-                self.skipped_keys.insert(skipped_step, skipped_key);
-            }
-            self.recv_chain_key.zeroize();
-            self.recv_chain_key = *new_chain;
-            self.recv_chain_step = new_chain_step;
-        } else if let Some(mut consumed_key) = self.skipped_keys.remove(&step) {
-            consumed_key.zeroize();
-        }
-
-        self.consumed_steps.insert(step);
-        while self.consumed_steps.remove(&self.recv_floor) {
-            self.recv_floor = self.recv_floor.saturating_add(1);
-        }
-        // Defensively wipe any skipped key strictly below recv_floor.
-        let stale_steps: Vec<u32> = self
-            .skipped_keys
-            .keys()
-            .copied()
-            .take_while(|&k| k < self.recv_floor)
-            .collect();
-        for stale in stale_steps {
-            if let Some(mut k) = self.skipped_keys.remove(&stale) {
-                k.zeroize();
-            }
-        }
+        self.legacy_recv_state
+            .commit_step(step, derived_skipped, next_chain_state);
 
         Ok((delta, self.active_epoch, step))
     }
@@ -840,9 +1408,10 @@ impl GossipKeyRing {
     /// Apply a FIPS 203 `ML-KEM-768` post-compromise security (PCS) re-key to this key ring.
     ///
     /// Enforces strictly increasing `rekey_gen`, derives
-    /// `new_chain_key = BLAKE3-KDF(old_key, mlkem_shared_secret, DOMAIN_GOSSIP_PQ_REKEY)`,
-    /// zeroizes `old_key`, `mlkem_shared_secret`, overlap keys, and skipped ratchet keys,
-    /// and resets `send_step`, `recv_chain_step`, `recv_floor`, `consumed_steps`, and `skipped_keys`.
+    /// `new_epoch_root = kdf_pq_rekey(&self.rekey_chaining_key, &mlkem_shared_secret)`,
+    /// re-derives fresh domain-separated sub-roots and per-sender chains, immediately zeroizes
+    /// `new_epoch_root`, `mlkem_shared_secret`, previous keys, overlap keys, and skipped ratchet
+    /// keys, and resets all ratchet steps/floors.
     pub fn apply_mlkem_rekey(
         &mut self,
         rekey_gen: u64,
@@ -856,48 +1425,167 @@ impl GossipKeyRing {
             });
         }
 
-        let new_chain_key = kdf_pq_rekey(&self.active_key, &mlkem_shared_secret);
+        let new_epoch_root = kdf_pq_rekey(&self.rekey_chaining_key, &mlkem_shared_secret);
         mlkem_shared_secret.zeroize();
 
-        self.active_key.zeroize();
+        let sub = derive_epoch_subroots(
+            new_epoch_root,
+            self.mode,
+            self.local_did,
+            &self.enrolled_peers,
+            self.sender_keys_enabled,
+        );
+
+        if let Some(ref mut sk) = self.static_key {
+            sk.zeroize();
+        }
+        self.epoch_tag_key.zeroize();
+        self.rekey_chaining_key.zeroize();
         self.send_chain_key.zeroize();
-        self.recv_chain_key.zeroize();
         for entry in &mut self.overlap_keys {
             entry.zeroize();
         }
         self.overlap_keys.clear();
-        for key in self.skipped_keys.values_mut() {
-            key.zeroize();
+        for recv in self.recv_chains.values_mut() {
+            recv.zeroize();
         }
-        self.skipped_keys.clear();
-        self.consumed_steps.clear();
+        self.recv_chains.clear();
+        self.legacy_recv_state.zeroize();
 
-        self.active_key = *new_chain_key;
-        self.send_chain_key = *new_chain_key;
-        self.recv_chain_key = *new_chain_key;
+        self.static_key = sub.static_key;
+        self.epoch_tag_key = sub.epoch_tag_key;
+        self.rekey_chaining_key = sub.rekey_chaining_key;
+        self.send_chain_key = sub.send_chain_key;
         self.send_step = 0;
-        self.recv_chain_step = 0;
-        self.recv_floor = 0;
+        self.recv_chains = sub.recv_chains;
+        self.legacy_recv_state = sub.legacy_recv_state;
         self.rekey_gen = rekey_gen;
         Ok(())
     }
 
-    /// Authenticate and decrypt `raw` using `(active_epoch, active_key)` or a non-expired
-    /// pre-rotation `(entry.root_epoch, entry.key)` overlap entry.
-    /// Returns `(delta, matched_root_epoch, used_overlap_key)`.
-    pub fn open_envelope(
+    /// Export advanced ratcheted state for crash-safe durable checkpoints.
+    ///
+    /// Strictly NEVER persists unratcheted `k_0` or `epoch_root` keys: `send_chain_key` is
+    /// included ONLY when `send_step > 0`, per-sender `chain_key` ONLY when `chain_step > 0`,
+    /// and skipped keys strictly for `step > 0`.
+    #[must_use]
+    pub fn to_durable_state(&self) -> DurableGossipState {
+        let mut recv_chains = BTreeMap::new();
+        for (&peer_did, st) in &self.recv_chains {
+            if st.chain_step > 0 || st.floor > 0 || !st.consumed_steps.is_empty() {
+                let skipped_keys = st
+                    .skipped_keys
+                    .iter()
+                    .filter(|&(&step, _)| step > 0)
+                    .map(|(&step, key)| (step, **key))
+                    .collect();
+                recv_chains.insert(
+                    peer_did,
+                    DurableRecvRatchetState {
+                        chain_key: (st.chain_step > 0).then(|| *st.chain_key),
+                        chain_step: st.chain_step,
+                        floor: st.floor,
+                        consumed_steps: st.consumed_steps.clone(),
+                        skipped_keys,
+                    },
+                );
+            }
+        }
+        DurableGossipState {
+            mode: self.mode,
+            active_epoch: self.active_epoch,
+            rekey_gen: self.rekey_gen,
+            send_chain_key: (self.send_step > 0).then(|| *self.send_chain_key),
+            send_step: self.send_step,
+            recv_chains,
+        }
+    }
+
+    /// Monotonically restore advanced ratcheted state from a durable checkpoint snapshot.
+    pub fn restore_durable_state(&mut self, durable: &DurableGossipState) {
+        if durable.active_epoch != self.active_epoch || durable.rekey_gen != self.rekey_gen {
+            return;
+        }
+        if durable.send_step > self.send_step
+            && let Some(k) = durable.send_chain_key
+        {
+            self.send_chain_key.zeroize();
+            *self.send_chain_key = k;
+            self.send_step = durable.send_step;
+        }
+        for (&peer_did, d_state) in &durable.recv_chains {
+            if let Some(recv) = self.recv_chains.get_mut(&peer_did) {
+                if d_state.chain_step > recv.chain_step
+                    && let Some(k) = d_state.chain_key
+                {
+                    recv.chain_key.zeroize();
+                    *recv.chain_key = k;
+                    recv.chain_step = d_state.chain_step;
+                }
+                if d_state.floor > recv.floor {
+                    recv.floor = d_state.floor;
+                }
+                for &s in &d_state.consumed_steps {
+                    if s >= recv.floor {
+                        recv.consumed_steps.insert(s);
+                    }
+                }
+                while recv.consumed_steps.remove(&recv.floor) {
+                    recv.floor = recv.floor.saturating_add(1);
+                }
+                for (&s, &k) in &d_state.skipped_keys {
+                    if s > 0
+                        && s >= recv.floor
+                        && s < recv.chain_step
+                        && !recv.consumed_steps.contains(&s)
+                    {
+                        recv.skipped_keys.insert(s, Zeroizing::new(k));
+                    }
+                }
+                recv.prune_below_floor();
+            }
+        }
+    }
+
+    /// Replay a persisted `ConsumeRatchetStep { sender, step }` journal entry on reboot,
+    /// advancing the sender's receive chain past `step` and zeroizing all consumed/intermediate `k_0` keys.
+    pub fn replay_consumed_ratchet_step(&mut self, sender: Did, step: u32) {
+        let Some(recv) = self.recv_chains.get_mut(&sender) else {
+            return;
+        };
+        if step < recv.floor || recv.consumed_steps.contains(&step) {
+            return;
+        }
+        if step >= recv.chain_step {
+            let mut cur = Zeroizing::new(*recv.chain_key);
+            for s in recv.chain_step..step {
+                if s > 0 && s >= recv.floor && !recv.consumed_steps.contains(&s) {
+                    recv.skipped_keys.insert(s, Zeroizing::new(*cur));
+                }
+                let next = kdf_ratchet(&cur);
+                *cur = *next;
+            }
+            let next_after = kdf_ratchet(&cur);
+            recv.chain_key.zeroize();
+            *recv.chain_key = *next_after;
+            recv.chain_step = step.saturating_add(1);
+        } else if let Some(mut k) = recv.skipped_keys.remove(&step) {
+            k.zeroize();
+        }
+        recv.consumed_steps.insert(step);
+        while recv.consumed_steps.remove(&recv.floor) {
+            recv.floor = recv.floor.saturating_add(1);
+        }
+        recv.prune_below_floor();
+    }
+
+    /// Authenticate and decrypt `raw` using ONLY non-expired pre-rotation overlap keys
+    /// (skipping any static active key — used directly in `GossipKeyMode::RatchetStrict`).
+    pub fn open_overlap_envelope(
         &self,
         raw: &[u8],
         current_checkpoint_epoch: u64,
     ) -> Result<(GossipDelta, u64, bool), GossipError> {
-        // 1. Try current active key with active_epoch AAD first.
-        match BlindedGossipEnvelope::open(&self.active_key, self.active_epoch, raw) {
-            Ok(delta) => return Ok((delta, self.active_epoch, false)),
-            Err(GossipError::AuthenticationFailed) => {}
-            Err(other) => return Err(other),
-        }
-
-        // 2. Try non-expired pre-rotation entries in the bounded overlap ring.
         for entry in &self.overlap_keys {
             if entry.root_epoch >= self.active_epoch
                 || current_checkpoint_epoch > entry.valid_until_checkpoint_epoch
@@ -935,8 +1623,28 @@ impl GossipKeyRing {
                 Err(other) => return Err(other),
             }
         }
-
         Err(GossipError::AuthenticationFailed)
+    }
+
+    /// Authenticate and decrypt `raw` using `(active_epoch, static_key)` (only when in
+    /// `GossipKeyMode::StaticCompat`) or a non-expired pre-rotation `(entry.root_epoch, entry.key)`
+    /// overlap entry. Returns `(delta, matched_root_epoch, used_overlap_key)`.
+    pub fn open_envelope(
+        &self,
+        raw: &[u8],
+        current_checkpoint_epoch: u64,
+    ) -> Result<(GossipDelta, u64, bool), GossipError> {
+        // 1. Try current domain-separated static sub-root ONLY in StaticCompat mode.
+        if let Some(ref static_key) = self.static_key {
+            match BlindedGossipEnvelope::open(static_key, self.active_epoch, raw) {
+                Ok(delta) => return Ok((delta, self.active_epoch, false)),
+                Err(GossipError::AuthenticationFailed) => {}
+                Err(other) => return Err(other),
+            }
+        }
+
+        // 2. Try non-expired pre-rotation entries in the bounded overlap ring.
+        self.open_overlap_envelope(raw, current_checkpoint_epoch)
     }
 }
 
@@ -2122,6 +2830,44 @@ impl GossipHandle {
         revoked_full_cids: Arc<RwLock<BTreeSet<Cid>>>,
         artifact_store: Arc<RwLock<ArtifactStore>>,
     ) -> Result<Self, GossipError> {
+        Self::subscribe_and_spawn_with_store(
+            gossip,
+            endpoint,
+            topic_id,
+            bootstrap,
+            local_endpoint_id,
+            key_ring,
+            state,
+            registry,
+            rotation_ledger,
+            root_ledger,
+            cache,
+            revoked_full_cids,
+            artifact_store,
+            None,
+        )
+        .await
+    }
+
+    /// Subscribe to `topic_id` and spawn the gossip ingestion worker with optional crash-safe
+    /// [`DurableNodeStore`] journaling on every accepted security-state mutation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subscribe_and_spawn_with_store(
+        gossip: Gossip,
+        endpoint: Endpoint,
+        topic_id: TopicId,
+        bootstrap: Vec<EndpointId>,
+        local_endpoint_id: EndpointId,
+        key_ring: Arc<RwLock<GossipKeyRing>>,
+        state: Arc<RwLock<NodeState>>,
+        registry: Arc<RwLock<KeyRegistry>>,
+        rotation_ledger: Arc<RwLock<KeyRotationLedger>>,
+        root_ledger: Arc<RwLock<RootTrustLedger>>,
+        cache: Arc<RwLock<CidCache>>,
+        revoked_full_cids: Arc<RwLock<BTreeSet<Cid>>>,
+        artifact_store: Arc<RwLock<ArtifactStore>>,
+        durable_store: Option<Arc<Mutex<DurableNodeStore>>>,
+    ) -> Result<Self, GossipError> {
         let topic = gossip
             .subscribe(topic_id, bootstrap)
             .await
@@ -2132,12 +2878,10 @@ impl GossipHandle {
         #[cfg(feature = "pq-mldsa")]
         let kem_keypair: Arc<RwLock<Option<GossipKemKeypair>>> = Arc::new(RwLock::new(None));
 
-        let initial_key = Zeroizing::new(
-            key_ring
-                .read()
-                .map(|kr| *kr.active_key())
-                .unwrap_or([0u8; 32]),
-        );
+        let initial_key = key_ring
+            .read()
+            .map(|kr| kr.nonce_key_material())
+            .unwrap_or_else(|_| Zeroizing::new([0u8; 32]));
         let mut nonce_material = Zeroizing::new(Vec::with_capacity(80));
         nonce_material.extend_from_slice(&*initial_key);
         nonce_material.extend_from_slice(local_endpoint_id.as_bytes());
@@ -2151,6 +2895,7 @@ impl GossipHandle {
         let key_ring_bg = Arc::clone(&key_ring);
         #[cfg(feature = "pq-mldsa")]
         let kem_keypair_bg = Arc::clone(&kem_keypair);
+        let durable_store_bg = durable_store;
         let worker = tokio::spawn(async move {
             let mut version: u64 = 0;
             while let Some(item) = receiver.next().await {
@@ -2186,26 +2931,100 @@ impl GossipHandle {
                         };
 
                         let active_epoch = key_ring_snap.active_epoch();
-                        let (delta, matched_epoch, used_overlap, used_ratchet) = match key_ring_snap
-                            .open_envelope(&msg.content, current_cp)
-                        {
-                            Ok((d, matched_epoch, overlap)) => (d, matched_epoch, overlap, false),
-                            Err(GossipError::AuthenticationFailed) => {
-                                // Try forward-secret Option A ratcheted envelope on snapshot first
-                                // (zero write lock acquired on forged frames!).
-                                match key_ring_snap.open_ratcheted_envelope(&msg.content) {
-                                    Ok(_) => {
-                                        // Commit step consumption atomically under key_ring write lock.
-                                        let committed = key_ring_bg
-                                            .write()
-                                            .map_err(|_| GossipError::AuthenticationFailed)
-                                            .and_then(|mut kr| {
-                                                kr.open_ratcheted_envelope(&msg.content)
-                                            });
-                                        match committed {
-                                            Ok((d, ep, _step)) => (d, ep, false, true),
+                        let open_static_or_overlap = match key_ring_snap.mode() {
+                            GossipKeyMode::StaticCompat => {
+                                key_ring_snap.open_envelope(&msg.content, current_cp)
+                            }
+                            // In RatchetStrict mode, skip static active_key decryption completely;
+                            // check only non-expired pre-rotation overlap keys (if any), then ratchet.
+                            GossipKeyMode::RatchetStrict => {
+                                key_ring_snap.open_overlap_envelope(&msg.content, current_cp)
+                            }
+                        };
+
+                        let mut journal_entries: Vec<DurableJournalEntry> = Vec::new();
+                        let (delta, matched_epoch, used_overlap, used_ratchet) =
+                            match open_static_or_overlap {
+                                Ok((d, matched_epoch, overlap)) => {
+                                    (d, matched_epoch, overlap, false)
+                                }
+                                Err(GossipError::AuthenticationFailed) => {
+                                    // Try forward-secret Option A ratcheted envelope on snapshot first
+                                    // (zero write lock acquired on forged frames!).
+                                    if key_ring_snap.sender_keys_enabled() {
+                                        match key_ring_snap
+                                            .open_sender_ratcheted_envelope(&msg.content)
+                                        {
+                                            Ok(_) => {
+                                                let committed = key_ring_bg
+                                                    .write()
+                                                    .map_err(|_| GossipError::AuthenticationFailed)
+                                                    .and_then(|mut kr| {
+                                                        kr.open_sender_ratcheted_envelope(
+                                                            &msg.content,
+                                                        )
+                                                    });
+                                                match committed {
+                                                    Ok((d, ep, sender_did, step)) => {
+                                                        journal_entries.push(
+                                                            DurableJournalEntry::ConsumeRatchetStep {
+                                                                sender: sender_did,
+                                                                step,
+                                                            },
+                                                        );
+                                                        (d, ep, false, true)
+                                                    }
+                                                    Err(err) => {
+                                                        warn!(error = %err, "rejected per-sender ratcheted blinded gossip envelope");
+                                                        if let Ok(mut m) = metrics_bg.write() {
+                                                            m.rejected_invalid_messages = m
+                                                                .rejected_invalid_messages
+                                                                .saturating_add(1);
+                                                        }
+                                                        version = version.saturating_add(1);
+                                                        let _ = version_tx.send(version);
+                                                        continue;
+                                                    }
+                                                }
+                                            }
                                             Err(err) => {
-                                                warn!(error = %err, "rejected ratcheted blinded gossip envelope");
+                                                warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
+                                                if let Ok(mut m) = metrics_bg.write() {
+                                                    m.rejected_invalid_messages = m
+                                                        .rejected_invalid_messages
+                                                        .saturating_add(1);
+                                                }
+                                                version = version.saturating_add(1);
+                                                let _ = version_tx.send(version);
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        match key_ring_snap.open_ratcheted_envelope(&msg.content) {
+                                            Ok(_) => {
+                                                let committed = key_ring_bg
+                                                    .write()
+                                                    .map_err(|_| GossipError::AuthenticationFailed)
+                                                    .and_then(|mut kr| {
+                                                        kr.open_ratcheted_envelope(&msg.content)
+                                                    });
+                                                match committed {
+                                                    Ok((d, ep, _step)) => (d, ep, false, true),
+                                                    Err(err) => {
+                                                        warn!(error = %err, "rejected ratcheted blinded gossip envelope");
+                                                        if let Ok(mut m) = metrics_bg.write() {
+                                                            m.rejected_invalid_messages = m
+                                                                .rejected_invalid_messages
+                                                                .saturating_add(1);
+                                                        }
+                                                        version = version.saturating_add(1);
+                                                        let _ = version_tx.send(version);
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
                                                 if let Ok(mut m) = metrics_bg.write() {
                                                     m.rejected_invalid_messages = m
                                                         .rejected_invalid_messages
@@ -2217,29 +3036,18 @@ impl GossipHandle {
                                             }
                                         }
                                     }
-                                    Err(err) => {
-                                        warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
-                                        if let Ok(mut m) = metrics_bg.write() {
-                                            m.rejected_invalid_messages =
-                                                m.rejected_invalid_messages.saturating_add(1);
-                                        }
-                                        version = version.saturating_add(1);
-                                        let _ = version_tx.send(version);
-                                        continue;
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
+                                    if let Ok(mut m) = metrics_bg.write() {
+                                        m.rejected_invalid_messages =
+                                            m.rejected_invalid_messages.saturating_add(1);
                                     }
+                                    version = version.saturating_add(1);
+                                    let _ = version_tx.send(version);
+                                    continue;
                                 }
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
-                                if let Ok(mut m) = metrics_bg.write() {
-                                    m.rejected_invalid_messages =
-                                        m.rejected_invalid_messages.saturating_add(1);
-                                }
-                                version = version.saturating_add(1);
-                                let _ = version_tx.send(version);
-                                continue;
-                            }
-                        };
+                            };
 
                         if used_overlap && let Ok(mut m) = metrics_bg.write() {
                             m.overlap_key_decryptions = m.overlap_key_decryptions.saturating_add(1);
@@ -2277,6 +3085,13 @@ impl GossipHandle {
                                             } else {
                                                 return;
                                             }
+                                            journal_entries
+                                                .push(DurableJournalEntry::AddRevocation(full_cid));
+                                        }
+                                        if let Some(target_did) = rev.body.target_did {
+                                            journal_entries.push(
+                                                DurableJournalEntry::AddRevokedDid(target_did),
+                                            );
                                         }
                                         let cids: Vec<Hash> = rev
                                             .body
@@ -2308,6 +3123,11 @@ impl GossipHandle {
                                                 &st,
                                                 &[fault.body.evidence.actor],
                                             );
+                                            journal_entries.push(
+                                                DurableJournalEntry::QuarantineDid(
+                                                    fault.body.evidence.actor,
+                                                ),
+                                            );
                                             Ok(AppliedKind::Fault)
                                         } else {
                                             Err("state-lock-poisoned".to_owned())
@@ -2324,10 +3144,17 @@ impl GossipHandle {
                                     &cache,
                                     &record,
                                 ) {
-                                    Ok(RotationOutcome::Applied { .. }) => {
+                                    Ok(RotationOutcome::Applied { did, seq, .. }) => {
+                                        journal_entries.push(
+                                            DurableJournalEntry::AdvanceKeyRotation { did, seq },
+                                        );
                                         Ok(AppliedKind::Rotation)
                                     }
-                                    Ok(RotationOutcome::EquivocationQuarantined { .. }) => {
+                                    Ok(RotationOutcome::EquivocationQuarantined {
+                                        did, ..
+                                    }) => {
+                                        journal_entries
+                                            .push(DurableJournalEntry::QuarantineDid(did));
                                         Ok(AppliedKind::RotationEquivocation)
                                     }
                                     Ok(RotationOutcome::Duplicate { .. }) => {
@@ -2409,6 +3236,16 @@ impl GossipHandle {
                                                                     } else {
                                                                         return;
                                                                     }
+                                                                    journal_entries.push(
+                                                                        DurableJournalEntry::AddRevocation(full_cid),
+                                                                    );
+                                                                }
+                                                                if let Some(target_did) =
+                                                                    rev.body.target_did
+                                                                {
+                                                                    journal_entries.push(
+                                                                        DurableJournalEntry::AddRevokedDid(target_did),
+                                                                    );
                                                                 }
                                                                 let cids: Vec<Hash> = rev
                                                                     .body
@@ -2482,6 +3319,11 @@ impl GossipHandle {
                                                                             .body
                                                                             .evidence
                                                                             .actor],
+                                                                    );
+                                                                    journal_entries.push(
+                                                                        DurableJournalEntry::QuarantineDid(
+                                                                            fault.body.evidence.actor,
+                                                                        ),
                                                                     );
                                                                     Ok(AppliedKind::CidAnnounceOther)
                                                                 } else {
@@ -2557,7 +3399,31 @@ impl GossipHandle {
                                                             &cache,
                                                             &rec,
                                                         ) {
-                                                            Ok(_) => {
+                                                            Ok(RotationOutcome::Applied {
+                                                                did,
+                                                                seq,
+                                                                ..
+                                                            }) => {
+                                                                journal_entries.push(
+                                                                    DurableJournalEntry::AdvanceKeyRotation {
+                                                                        did,
+                                                                        seq,
+                                                                    },
+                                                                );
+                                                                Ok(AppliedKind::CidAnnounceOther)
+                                                            }
+                                                            Ok(
+                                                                RotationOutcome::EquivocationQuarantined {
+                                                                    did,
+                                                                    ..
+                                                                },
+                                                            ) => {
+                                                                journal_entries.push(
+                                                                    DurableJournalEntry::QuarantineDid(did),
+                                                                );
+                                                                Ok(AppliedKind::CidAnnounceOther)
+                                                            }
+                                                            Ok(RotationOutcome::Duplicate { .. }) => {
                                                                 Ok(AppliedKind::CidAnnounceOther)
                                                             }
                                                             Err(err) => Err(err.to_string()),
@@ -2711,6 +3577,19 @@ impl GossipHandle {
                             }
                         };
 
+                        // Flush committed journal entries (including ratchet step consumption) to
+                        // durable storage BEFORE notifying watchers so crash/reboot sees them atomically.
+                        if !journal_entries.is_empty()
+                            && let Some(ref store_lock) = durable_store_bg
+                            && let Ok(mut store) = store_lock.lock()
+                        {
+                            for entry in &journal_entries {
+                                if let Err(err) = store.append(entry) {
+                                    warn!(error = %err, "failed to append durable journal entry");
+                                }
+                            }
+                        }
+
                         match outcome {
                             Ok(AppliedKind::Duplicate) => {}
                             Ok(kind) => {
@@ -2826,28 +3705,43 @@ impl GossipHandle {
         self.key_ring.read().expect("key_ring lock").clone()
     }
 
-    /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope` using this node's active
-    /// `(active_epoch, active_key)` read atomically under the key-ring lock.
+    /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope`.
+    ///
+    /// In `GossipKeyMode::StaticCompat`, seals under `(active_epoch, static_key)`.
+    /// In `GossipKeyMode::RatchetStrict` (zero static key in RAM), automatically delegates to
+    /// [`Self::seal_ratcheted_delta`] so all gossip broadcasts remain forward-secret.
     pub fn seal_delta(&self, delta: &GossipDelta) -> Result<BlindedGossipEnvelope, GossipError> {
-        let (active_epoch, active_key) = {
+        let maybe_static = {
             let kr = self.key_ring.read().expect("key_ring lock");
-            (kr.active_epoch(), Zeroizing::new(*kr.active_key()))
+            kr.static_key()
+                .map(|sk| (kr.active_epoch(), Zeroizing::new(*sk)))
         };
-        let nonce = self.next_nonce();
-        BlindedGossipEnvelope::seal(&active_key, active_epoch, nonce, delta)
+        if let Some((active_epoch, active_key)) = maybe_static {
+            let nonce = self.next_nonce();
+            BlindedGossipEnvelope::seal(&active_key, active_epoch, nonce, delta)
+        } else {
+            self.seal_ratcheted_delta(delta)
+        }
     }
 
-    /// Seal `delta` into an exact 256-byte forward-secret Option A ratcheted envelope,
+    /// Seal `delta` into an exact 256-byte forward-secret Option A ratcheted envelope
+    /// (per-sender Option A v2 Sender Key when enrolled peers are configured, else legacy v1),
     /// immediately advancing `GossipKeyRing`'s send ratchet chain and zeroizing previous step keys.
     pub fn seal_ratcheted_delta(
         &self,
         delta: &GossipDelta,
     ) -> Result<BlindedGossipEnvelope, GossipError> {
         let nonce = self.next_nonce();
-        let mut salt = [0u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES];
-        salt.copy_from_slice(&nonce[4..]);
         let mut kr = self.key_ring.write().expect("key_ring lock");
-        kr.seal_ratcheted_envelope(delta, salt)
+        if kr.sender_keys_enabled() {
+            let mut salt_16 = [0u8; BLINDED_GOSSIP_SENDER_SALT_BYTES];
+            salt_16.copy_from_slice(&nonce[8..]);
+            kr.seal_sender_ratcheted_envelope(delta, salt_16)
+        } else {
+            let mut salt = [0u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES];
+            salt.copy_from_slice(&nonce[4..]);
+            kr.seal_ratcheted_envelope(delta, salt)
+        }
     }
 
     /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope` using an explicit 32-byte key
@@ -3163,6 +4057,7 @@ mod tests {
     #[test]
     fn gossip_key_ring_overlap_decrypts_pre_rotation_only_and_expires_bounded() {
         let key_e0 = blake3::derive_key("test/gossip-key", b"epoch-0");
+        let static_e0 = *derive_static_subroot(&key_e0);
         let key_e1 = blake3::derive_key("test/gossip-key", b"epoch-1");
         let key_e2 = blake3::derive_key("test/gossip-key", b"epoch-2");
         let kp_root = DaemonKeypair::from_seed(1, test_seed(1, 3));
@@ -3178,7 +4073,7 @@ mod tests {
         )
         .expect("sign rev");
         let env_e0 = BlindedGossipEnvelope::seal(
-            &key_e0,
+            &static_e0,
             0,
             [1u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::RevocationNotice(rev.clone()),
@@ -3199,7 +4094,7 @@ mod tests {
         )
         .expect("sign post-rot fault");
         let env_e0_claiming_e1 = BlindedGossipEnvelope::seal(
-            &key_e0,
+            &static_e0,
             0,
             [2u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::RootFaultEvidenceNotice(post_rot_fault),
@@ -3208,7 +4103,7 @@ mod tests {
         .to_bytes();
 
         let env_e0_cid_announce_e1 = BlindedGossipEnvelope::seal(
-            &key_e0,
+            &static_e0,
             0,
             [3u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::CidAnnounce {
@@ -3262,7 +4157,7 @@ mod tests {
             let mut nonce = [4u8; BLINDED_GOSSIP_NONCE_BYTES];
             nonce[0] = 4 + idx as u8;
             let env_e0_root_none = BlindedGossipEnvelope::seal(
-                &key_e0,
+                &static_e0,
                 0,
                 nonce,
                 &GossipDelta::CidAnnounce {
@@ -3283,7 +4178,7 @@ mod tests {
             ));
         }
         let env_e0_rev_announce_none = BlindedGossipEnvelope::seal(
-            &key_e0,
+            &static_e0,
             0,
             [9u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::CidAnnounce {
@@ -3348,6 +4243,7 @@ mod tests {
     #[test]
     fn same_key_epoch_rotation_retains_overlap_and_enforces_epoch_aad() {
         let shared_key = blake3::derive_key("test/gossip-key", b"same-key-epoch-rotation");
+        let shared_static = *derive_static_subroot(&shared_key);
         let kp_root = DaemonKeypair::from_seed(1, test_seed(1, 9));
 
         let rev = SignedRevocation::sign(
@@ -3361,7 +4257,7 @@ mod tests {
         )
         .expect("sign rev");
         let env_e0 = BlindedGossipEnvelope::seal(
-            &shared_key,
+            &shared_static,
             0,
             [9u8; BLINDED_GOSSIP_NONCE_BYTES],
             &GossipDelta::RevocationNotice(rev.clone()),
@@ -3411,6 +4307,7 @@ mod tests {
     fn ratcheted_gossip_enforces_forward_secrecy_out_of_order_replay_and_window() {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<OverlapKeyEntry>();
+        assert_zeroize_on_drop::<RecvRatchetState>();
         assert_zeroize_on_drop::<GossipKeyRing>();
 
         let initial_key = blake3::derive_key("test/ratchet-key", b"mesh-ratchet-v008");
@@ -3418,6 +4315,9 @@ mod tests {
 
         let mut sender = GossipKeyRing::new(5, initial_key);
         let mut receiver = GossipKeyRing::new(5, initial_key);
+        assert_ne!(sender.static_key(), Some(&initial_key));
+        assert_ne!(sender.send_chain_key(), &initial_key);
+        assert_ne!(sender.static_key(), Some(sender.send_chain_key()));
 
         let make_rev = |target_did: u64, ts: u64| {
             GossipDelta::RevocationNotice(
@@ -3521,6 +4421,128 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn ratchet_strict_and_five_sender_keys_eliminate_k0_and_step0_collisions() {
+        let epoch_root = blake3::derive_key("test/sender-keys", b"mesh-v009-5node");
+        let static_sub = *derive_static_subroot(&epoch_root);
+        let peers: BTreeSet<Did> = [1, 2, 3, 4, 5].into_iter().collect();
+        let kp_root = DaemonKeypair::from_seed(1, test_seed(1, 31));
+
+        let mut rings: BTreeMap<Did, GossipKeyRing> = peers
+            .iter()
+            .map(|&did| {
+                let ring = GossipKeyRing::new_for_mesh(
+                    7,
+                    epoch_root,
+                    did,
+                    peers.clone(),
+                    GossipKeyMode::RatchetStrict,
+                );
+                assert_eq!(ring.mode(), GossipKeyMode::RatchetStrict);
+                assert!(!ring.has_static_key());
+                assert!(ring.static_key().is_none());
+                assert!(ring.recv_chain_state(did).is_none());
+                (did, ring)
+            })
+            .collect();
+
+        // Static envelope sealed under the derived static sub-root MUST fail in RatchetStrict!
+        let static_delta = GossipDelta::RevocationNotice(
+            SignedRevocation::sign(
+                &kp_root,
+                RevocationBody {
+                    target_cid: None,
+                    target_did: Some(500),
+                    issuer: 1,
+                    timestamp: 10,
+                },
+            )
+            .expect("sign rev"),
+        );
+        let static_env = BlindedGossipEnvelope::seal(&static_sub, 7, [0xAA; 24], &static_delta)
+            .expect("seal static")
+            .to_bytes();
+        assert!(matches!(
+            rings[&1].open_envelope(&static_env, 0),
+            Err(GossipError::AuthenticationFailed)
+        ));
+
+        // Durable export before any step MUST NOT persist unratcheted k_0!
+        let pre_step_durable = rings[&1].to_durable_state();
+        assert!(pre_step_durable.send_chain_key.is_none());
+        assert!(pre_step_durable.recv_chains.is_empty());
+
+        // All 5 nodes concurrently emit steps 0, 1, 2 with zero step-0 collisions!
+        let mut envelopes: Vec<(Did, u32, [u8; BLINDED_GOSSIP_WIRE_BYTES], GossipDelta)> =
+            Vec::new();
+        for &sender_did in &peers {
+            let ring = rings.get_mut(&sender_did).expect("sender ring");
+            for step in 0..3u32 {
+                let delta = GossipDelta::RevocationNotice(
+                    SignedRevocation::sign(
+                        &kp_root,
+                        RevocationBody {
+                            target_cid: None,
+                            target_did: Some(sender_did * 100 + u64::from(step)),
+                            issuer: 1,
+                            timestamp: 100 + sender_did * 10 + u64::from(step),
+                        },
+                    )
+                    .expect("sign delta"),
+                );
+                let mut salt_16 = [0u8; BLINDED_GOSSIP_SENDER_SALT_BYTES];
+                salt_16[0] = sender_did as u8;
+                salt_16[1] = step as u8;
+                let env = ring
+                    .seal_sender_ratcheted_envelope(&delta, salt_16)
+                    .expect("seal sender ratcheted");
+                let wire = env.to_bytes();
+                assert_eq!(wire.len(), 256);
+                envelopes.push((sender_did, step, wire, delta));
+            }
+        }
+
+        // Deliver all envelopes from other 4 peers to each node and verify exact sender attribution + zero k_0 retention.
+        for &recv_did in &peers {
+            let ring = rings.get_mut(&recv_did).expect("recv ring");
+            for (sender_did, expected_step, wire, expected_delta) in &envelopes {
+                if *sender_did == recv_did {
+                    continue;
+                }
+                let (opened, ep, got_sender, got_step) = ring
+                    .open_sender_ratcheted_envelope(wire)
+                    .expect("open peer sender-key envelope");
+                assert_eq!(ep, 7);
+                assert_eq!(got_sender, *sender_did);
+                assert_eq!(got_step, *expected_step);
+                assert_eq!(&opened, expected_delta);
+
+                // Replay rejected per-sender!
+                assert!(matches!(
+                    ring.open_sender_ratcheted_envelope(wire),
+                    Err(GossipError::RatchetReplayOrOutOfWindow {
+                        step,
+                        ..
+                    }) if step == *expected_step
+                ));
+            }
+
+            // Verify zero k_{0, did} retained in RAM for self or any peer.
+            let k0_self = derive_sender_ratchet_root(&epoch_root, recv_did);
+            assert_ne!(ring.send_chain_key(), &*k0_self);
+            for &peer_did in &peers {
+                if peer_did == recv_did {
+                    continue;
+                }
+                let k0_peer = derive_sender_ratchet_root(&epoch_root, peer_did);
+                let st = ring.recv_chain_state(peer_did).expect("peer state");
+                assert_eq!(st.floor(), 3);
+                assert_eq!(st.skipped_keys_len(), 0);
+                assert_ne!(st.chain_key(), &*k0_peer);
+            }
+        }
+    }
+
     #[cfg(feature = "pq-mldsa")]
     #[test]
     fn mlkem768_rekey_bundle_verifies_decapsulates_and_heals_key_ring() {
@@ -3587,6 +4609,7 @@ mod tests {
 
         // Applying ML-KEM rekey heals both rings to identical post-rekey state and enforces monotonic rekey_gen.
         let compromised_key = blake3::derive_key("test/compromised", b"pre-rekey");
+        let compromised_static = *derive_static_subroot(&compromised_key);
         let mut ring_a = GossipKeyRing::new(2, compromised_key);
         let mut ring_b = GossipKeyRing::new(2, compromised_key);
         ring_a
@@ -3596,8 +4619,9 @@ mod tests {
             .apply_mlkem_rekey(1, *sec_b)
             .expect("apply rekey gen 1 on B");
         assert_eq!(ring_a.rekey_gen(), 1);
-        assert_eq!(ring_a.active_key(), ring_b.active_key());
-        assert_ne!(ring_a.active_key(), &compromised_key);
+        assert_eq!(ring_a.static_key(), ring_b.static_key());
+        assert_ne!(ring_a.static_key(), Some(&compromised_static));
+        assert_ne!(ring_a.static_key(), Some(&compromised_key));
 
         // Replay of same or older rekey_gen fails closed.
         assert!(matches!(

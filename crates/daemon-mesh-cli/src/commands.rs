@@ -868,7 +868,7 @@ pub async fn cmd_demo(explicit_mesh_dir: Option<PathBuf>) -> Result<(), String> 
         }
     };
 
-    let result = run_demo_stages(&mesh_dir, demo_start).await;
+    let result = Box::pin(run_demo_stages(&mesh_dir, demo_start)).await;
     if cleanup_temp {
         let _ = fs::remove_dir_all(&mesh_dir);
     }

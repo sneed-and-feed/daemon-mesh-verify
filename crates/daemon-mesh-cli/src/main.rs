@@ -120,9 +120,44 @@ USAGE:
 OPTIONS:
   --mesh-dir <dir>   Optional working directory (default: temporary directory cleaned on exit)";
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+const CLI_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let handle = match std::thread::Builder::new()
+        .name("daemon-mesh-main".to_owned())
+        .stack_size(CLI_STACK_SIZE_BYTES)
+        .spawn(run_runtime)
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("error: failed to spawn runtime thread: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match handle.join() {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("error: runtime thread panicked");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_runtime() -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(CLI_STACK_SIZE_BYTES)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to build Tokio runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -162,12 +197,12 @@ async fn run() -> Result<(), String> {
 
     match subcmd {
         "enroll" => parse_and_run_enroll(rest),
-        "serve" => parse_and_run_serve(rest).await,
-        "witness" => parse_and_run_witness(rest).await,
-        "invoke" => parse_and_run_invoke(rest).await,
-        "revoke" => parse_and_run_revoke(rest).await,
-        "recover" => parse_and_run_recover(rest).await,
-        "demo" => parse_and_run_demo(rest).await,
+        "serve" => Box::pin(parse_and_run_serve(rest)).await,
+        "witness" => Box::pin(parse_and_run_witness(rest)).await,
+        "invoke" => Box::pin(parse_and_run_invoke(rest)).await,
+        "revoke" => Box::pin(parse_and_run_revoke(rest)).await,
+        "recover" => Box::pin(parse_and_run_recover(rest)).await,
+        "demo" => Box::pin(parse_and_run_demo(rest)).await,
         other => Err(format!("unknown subcommand '{other}' (try `--help`)")),
     }
 }

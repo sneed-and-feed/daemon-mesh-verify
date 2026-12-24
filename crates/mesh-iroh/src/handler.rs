@@ -699,7 +699,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                 }
             };
             session_binding = SessionBinding::TlsExporter {
-                exporter_token,
+                exporter_token: *exporter_token,
                 alpn: conn.alpn().to_vec(),
                 l7_binding_proof: Some(proof),
             };

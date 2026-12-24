@@ -25,6 +25,9 @@ cedar-policy-symcc = "0.9.1"
 
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-44"] }
+ml-kem = { version = "0.3.8", default-features = false }
+subtle = "2.6.1"
+zeroize = { version = "1.9.2", features = ["derive"] }
 blake3 = "1"
 ciborium = "0.2"
 

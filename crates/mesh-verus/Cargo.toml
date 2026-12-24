@@ -1,0 +1,10 @@
+[package]
+name = "mesh-verus"
+version = "0.1.0"
+edition = "2021"
+license = "CC0-1.0"
+description = "Standalone Verus unbounded refinement verification crate for daemon-mesh-verify (Gate 4e)"
+
+# Intentionally excluded from crates/Cargo.toml workspace members so standard
+# cargo test / Miri / Kani builds never require the verus binary.
+[workspace]

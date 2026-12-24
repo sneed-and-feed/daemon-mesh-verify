@@ -9,7 +9,7 @@ import DaemonSpec.KeyRotation
 # DaemonSpec Axiom & Theorem Signature Audit Script
 
 Verifies:
-1. All 10 required `Soundness` theorems plus all `v0.0.6` `NonVacuity`, `EnvelopeSpec`,
+1. All 10 required `Soundness` theorems plus all `v0.0.6`/`v0.0.8` `NonVacuity`, `EnvelopeSpec`,
    `SessionAutomata`, and `KeyRotation` theorems exist with their exact locked types
    (prevents accidental signature weakening during proof golfing).
 2. Every theorem's transitive axiom footprint is strictly a subset of
@@ -345,6 +345,40 @@ example :
         currentCheckpoint ≤ entry.validUntilCheckpoint :=
   @DaemonSpec.keyring_overlap_strictly_pre_rotation
 
+-- v0.0.8 EnvelopeSpec Option A Ratchet & PQ Rekey Signature Locks
+example :
+    ∀ (st st' : RatchetState) (s : Nat),
+      acceptRatchetStep st s = some st' →
+      acceptRatchetStep st' s = none :=
+  @DaemonSpec.ratchet_consumed_step_rejected
+
+example :
+    ∀ (streamFn : StreamFn) (macFn : RatchetMacFn) (kdf : Key → Nat → Key)
+      (st1 st2 : RatchetState) (step1 step2 : Nat) (salt1 salt2 p1 p2 : List Byte),
+      salt1.length = ratchetSaltBytes →
+      salt2.length = ratchetSaltBytes →
+      (∀ k n, n.length = envelopeNonceBytes →
+        (streamFn k envelopeVersion n).length = envelopeCiphertextBytes) →
+      (∀ k aad n ct, aad.length = ratchetAadBytes → n.length = envelopeNonceBytes →
+        ct.length = envelopeCiphertextBytes →
+        (macFn k aad envelopeVersion n ct).length = envelopeTagBytes) →
+      1 ≤ p1.length → p1.length ≤ envelopeMaxPlaintextBytes →
+      1 ≤ p2.length → p2.length ≤ envelopeMaxPlaintextBytes →
+      ∃ e1 e2 : BlindedEnvelope,
+        sealRatchetEnvelope streamFn macFn kdf st1 step1 salt1 p1 = some e1 ∧
+        sealRatchetEnvelope streamFn macFn kdf st2 step2 salt2 p2 = some e2 ∧
+        e1.structuralHeader = e2.structuralHeader ∧
+        e1.publicHeader.version = e2.publicHeader.version ∧
+        e1.publicHeader.version = envelopeVersion ∧
+        e1.publicHeader.wireLen = e2.publicHeader.wireLen ∧
+        e1.publicHeader.wireLen = envelopeWireBytes ∧
+        e1.publicHeader.ciphertextLen = e2.publicHeader.ciphertextLen ∧
+        e1.publicHeader.ciphertextLen = envelopeCiphertextBytes ∧
+        e1.publicHeader.nonce.length = e2.publicHeader.nonce.length ∧
+        e1.publicHeader.nonce.length = envelopeNonceBytes ∧
+        (step1 = step2 → salt1 = salt2 → e1.publicHeader = e2.publicHeader) :=
+  @DaemonSpec.ratchet_rekey_epoch_projection_invariant
+
 -- v0.0.6 SessionAutomata Signature Locks
 example :
     ∀ (cache reqCids missing : List CidId) (permit : Bool) (blobs : List ProvidedBlob),
@@ -468,6 +502,9 @@ open Lean in
     `DaemonSpec.envelope_nonzero_pad_rejected,
     `DaemonSpec.envelope_epoch_aad_binding,
     `DaemonSpec.keyring_overlap_strictly_pre_rotation,
+    -- v0.0.8 EnvelopeSpec Option A Ratchet & PQ Rekey (2 locked theorems)
+    `DaemonSpec.ratchet_consumed_step_rejected,
+    `DaemonSpec.ratchet_rekey_epoch_projection_invariant,
     -- v0.0.6 SessionAutomata (5 locked theorems)
     `DaemonSpec.auth_hydration_cache_non_interference_mismatch,
     `DaemonSpec.auth_hydration_cache_non_interference_deny,
@@ -512,6 +549,8 @@ open Lean in
 #print axioms DaemonSpec.envelope_nonzero_pad_rejected
 #print axioms DaemonSpec.envelope_epoch_aad_binding
 #print axioms DaemonSpec.keyring_overlap_strictly_pre_rotation
+#print axioms DaemonSpec.ratchet_consumed_step_rejected
+#print axioms DaemonSpec.ratchet_rekey_epoch_projection_invariant
 #print axioms DaemonSpec.auth_hydration_cache_non_interference_mismatch
 #print axioms DaemonSpec.auth_hydration_cache_non_interference_deny
 #print axioms DaemonSpec.auth_hydrated_cold_bisimulation

@@ -3,18 +3,21 @@
 //! Uses zero-allocation stack encoders, the CaDiCaL SAT backend
 //! (`#[kani::solver(cadical)]`), and mathematically equivalent universal
 //! symbolic-index equality (`∀ idx < N, a[idx] == b[idx]`) to avoid CBMC's
-//! `<builtin-library-memcmp>` loop unwinding so all 13 harnesses verify
+//! `<builtin-library-memcmp>` loop unwinding so all 14 harnesses verify
 //! exhaustively in seconds.
 
 use crate::envelope::{
     BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
-    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
-    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, epoch_aad_bytes,
-    pad_plaintext, unpad_plaintext,
+    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_RATCHET_AAD_BYTES,
+    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, ct_eq_32,
+    encode_ratchet_nonce, epoch_aad_bytes, epoch_step_aad_bytes, extract_ratchet_salt_from_nonce,
+    extract_ratchet_step_from_nonce, pad_plaintext, unpad_plaintext,
 };
 use crate::gossip_codec::{
-    CID_ANNOUNCE_KIND_MAX, CID_ANNOUNCE_KIND_MIN, CompactGossipDelta, CompactGossipDeltaBorrowed,
-    DELTA_TAG_CID_ANNOUNCE, DELTA_TAG_ROTATION, GossipCodecError, encode_cid_announce_into_slice,
+    CID_ANNOUNCE_KIND_GOSSIP_REKEY, CID_ANNOUNCE_KIND_MAX, CID_ANNOUNCE_KIND_MIN,
+    CompactGossipDelta, CompactGossipDeltaBorrowed, DELTA_TAG_CID_ANNOUNCE, DELTA_TAG_ROTATION,
+    GossipCodecError, encode_cid_announce_into_slice,
 };
 use crate::leb128::{decode_u64_leb128, encode_u64_leb128_array};
 use crate::session::{
@@ -821,6 +824,10 @@ fn proof_wire_profile_pq_length_equivalence_and_bounds() {
 #[kani::solver(cadical)]
 #[kani::unwind(4)]
 fn proof_gossip_delta_cid_announce_partial_bijection() {
+    assert_eq!(CID_ANNOUNCE_KIND_MIN, 1);
+    assert_eq!(CID_ANNOUNCE_KIND_GOSSIP_REKEY, 7);
+    assert_eq!(CID_ANNOUNCE_KIND_MAX, 7);
+
     // Part A: Exhaustive forward bijection + encode-side validation across all 256 kinds,
     // `root_epoch` in `{None, Some(u7)}`, all 2^256 CIDs, and 1..=3-byte LEB128 `byte_len` (0..=u16::MAX).
     let kind: u8 = kani::any();
@@ -870,7 +877,7 @@ fn proof_gossip_delta_cid_announce_partial_bijection() {
     }
 
     // Part B: Exhaustive backward canonicality `decode(b) == Ok(x) => encode(x) == b`
-    // over arbitrary symbolic body bytes covering None & Some(epoch), invalid kinds (0, 7..=255),
+    // over arbitrary symbolic body bytes covering None & Some(epoch), invalid kinds (0, 8..=255),
     // invalid flags (2..=255), truncation, 0 rejection, non-canonical LEB128, and trailing bytes.
     let raw: [u8; 37] = kani::any();
     let raw_len: usize = kani::any();
@@ -883,6 +890,7 @@ fn proof_gossip_delta_cid_announce_partial_bijection() {
         byte_len: d_len,
     }) = CompactGossipDeltaBorrowed::decode_cid_announce_body(&raw[..raw_len])
     {
+        assert!((1..=7).contains(&d_kind));
         let mut rebuf = [0u8; 39];
         let relen = encode_cid_announce_into_slice(d_kind, d_epoch, d_cid, d_len, &mut rebuf)
             .expect("decoded canonical CidAnnounce must re-encode");
@@ -890,4 +898,70 @@ fn proof_gossip_delta_cid_announce_partial_bijection() {
         assert_eq!(relen - 1, raw_len);
         assert_slice_eq_universal(&rebuf[1..relen], &raw[..raw_len]);
     }
+}
+
+/// Harness 11: Exhaustive Option A 24-byte ratchet nonce bijection (`4 B BE step || 20 B salt`),
+/// strict injectivity of 12-byte `(sealed_root_epoch, ratchet_step)` AAD encoding, and
+/// exact equivalence of branchless `ct_eq_16` / `ct_eq_32` against byte equality.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(34)]
+fn proof_ratchet_nonce_and_epoch_step_aad_bijection() {
+    // Part A: Forward & backward bijection for Option A 24-byte ratchet nonce.
+    let ratchet_step: u32 = kani::any();
+    let salt: [u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES] = kani::any();
+    let nonce = encode_ratchet_nonce(ratchet_step, salt);
+    assert_eq!(nonce.len(), BLINDED_GOSSIP_NONCE_BYTES);
+    assert_eq!(extract_ratchet_step_from_nonce(&nonce), ratchet_step);
+    let extracted_salt = extract_ratchet_salt_from_nonce(&nonce);
+    assert_slice_eq_universal(&extracted_salt, &salt);
+
+    let raw_nonce: [u8; BLINDED_GOSSIP_NONCE_BYTES] = kani::any();
+    let raw_step = extract_ratchet_step_from_nonce(&raw_nonce);
+    let raw_salt = extract_ratchet_salt_from_nonce(&raw_nonce);
+    let reencoded_nonce = encode_ratchet_nonce(raw_step, raw_salt);
+    assert_slice_eq_universal(&reencoded_nonce, &raw_nonce);
+
+    // Part B: Strict injectivity of 12-byte `(sealed_root_epoch, ratchet_step)` AAD.
+    let e1: u64 = kani::any();
+    let s1: u32 = kani::any();
+    let e2: u64 = kani::any();
+    let s2: u32 = kani::any();
+    let aad1 = epoch_step_aad_bytes(e1, s1);
+    let aad2 = epoch_step_aad_bytes(e2, s2);
+    assert_eq!(aad1.len(), BLINDED_GOSSIP_RATCHET_AAD_BYTES);
+    let mut aad_eq = true;
+    let mut k = 0usize;
+    while k < BLINDED_GOSSIP_RATCHET_AAD_BYTES {
+        if aad1[k] != aad2[k] {
+            aad_eq = false;
+        }
+        k += 1;
+    }
+    assert_eq!(aad_eq, e1 == e2 && s1 == s2);
+
+    // Part C: Exact equivalence of branchless `ct_eq_16` and `ct_eq_32` with `==`.
+    let a16: [u8; 16] = kani::any();
+    let b16: [u8; 16] = kani::any();
+    let mut eq16 = true;
+    let mut i = 0usize;
+    while i < 16 {
+        if a16[i] != b16[i] {
+            eq16 = false;
+        }
+        i += 1;
+    }
+    assert_eq!(ct_eq_16(&a16, &b16), eq16);
+
+    let a32: [u8; 32] = kani::any();
+    let b32: [u8; 32] = kani::any();
+    let mut eq32 = true;
+    let mut j = 0usize;
+    while j < 32 {
+        if a32[j] != b32[j] {
+            eq32 = false;
+        }
+        j += 1;
+    }
+    assert_eq!(ct_eq_32(&a32, &b32), eq32);
 }

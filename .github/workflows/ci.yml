@@ -158,7 +158,69 @@ jobs:
           cargo kani setup
           cargo kani --version
 
-      - name: Verify mesh-codec canonical codecs and session automata with Kani (13/13 harnesses)
+      - name: Verify mesh-codec canonical codecs and session automata with Kani (14/14 harnesses)
         working-directory: crates
         run: |
           cargo kani -p mesh-codec --output-format terse
+
+  tamarin-protocol-verify:
+    name: Gate 4d Tamarin Concurrent Protocol Verification (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Maude and Tamarin Prover 1.12.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y maude
+          mkdir -p /tmp/tamarin-extract "${HOME}/.local/bin"
+          curl -sSfL "https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz" -o /tmp/tamarin.tar.gz
+          tar -xzf /tmp/tamarin.tar.gz -C /tmp/tamarin-extract
+          TAMARIN_SRC="$(find /tmp/tamarin-extract -type f -name tamarin-prover | head -n 1)"
+          if [ -z "${TAMARIN_SRC}" ]; then
+            echo "tamarin-prover binary not found in extracted archive" >&2
+            exit 1
+          fi
+          install -m 0755 "${TAMARIN_SRC}" "${HOME}/.local/bin/tamarin-prover"
+          rm -rf /tmp/tamarin.tar.gz /tmp/tamarin-extract
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/tamarin-prover" --version
+
+      - name: Verify Tamarin concurrent Dolev-Yao model (14/14 verified) and negative controls (3/3 falsified)
+        run: |
+          chmod +x scripts/run_tamarin.sh
+          bash scripts/run_tamarin.sh
+
+  verus-rust-refine:
+    name: Gate 4e Verus Unbounded Rust Refinement (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust 1.100.1 toolchain required by Verus 0.2026.12.20
+        run: |
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal --component rustc-dev
+          rustup toolchain list
+
+      - name: Install Verus 0.2026.12.20.7c69201
+        run: |
+          mkdir -p "${HOME}/.local/verus"
+          curl -sSfL "https://github.com/verus-lang/verus/releases/download/release%2F0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip" -o /tmp/verus.zip
+          unzip -q /tmp/verus.zip -d "${HOME}/.local/verus"
+          rm -f /tmp/verus.zip
+          chmod +x "${HOME}/.local/verus/verus-x86-linux/verus" "${HOME}/.local/verus/verus-x86-linux/rust_verify" "${HOME}/.local/verus/verus-x86-linux/z3"
+          echo "${HOME}/.local/verus/verus-x86-linux" >> "${GITHUB_PATH}"
+          "${HOME}/.local/verus/verus-x86-linux/verus" --version
+
+      - name: Verify unbounded Rust refinement proofs in crates/mesh-verus (209 verified, 0 errors)
+        run: |
+          chmod +x scripts/run_verus.sh
+          bash scripts/run_verus.sh

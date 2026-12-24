@@ -82,13 +82,14 @@ fn fmt6(v: f64) -> String {
     format!("{v:.6}")
 }
 
-/// Write all seven deterministic telemetry files into `out_dir`:
+/// Write all eight deterministic telemetry files into `out_dir`:
 /// - `fault_matrix.csv`
 /// - `revocation_pareto.csv`
 /// - `ranging_roc.csv`
 /// - `transit_and_correlation.csv`
 /// - `root_recovery.csv`
 /// - `latency_and_bytes.csv`
+/// - `radio_link_budget.csv`
 /// - `incident_traces.jsonl`
 pub fn write_all_outputs(
     out_dir: &Path,
@@ -103,6 +104,7 @@ pub fn write_all_outputs(
     write_transit_and_correlation(&out_dir.join("transit_and_correlation.csv"), meta, report)?;
     write_root_recovery(&out_dir.join("root_recovery.csv"), meta, report)?;
     write_latency_and_bytes(&out_dir.join("latency_and_bytes.csv"), meta, report)?;
+    write_radio_link_budget(&out_dir.join("radio_link_budget.csv"), meta, report)?;
     write_incident_traces(&out_dir.join("incident_traces.jsonl"), report)?;
 
     Ok(())
@@ -390,6 +392,49 @@ fn write_latency_and_bytes(
             &row.compact_cbor_with_presence_bytes.to_string(),
             &row.cbor_payload_bytes.to_string(),
             &row.jsonrpc_envelope_bytes.to_string(),
+        ])?;
+    }
+    wtr.flush()?;
+    Ok(())
+}
+
+fn write_radio_link_budget(
+    path: &Path,
+    meta: &EvalMetadata,
+    report: &FullEvalReport,
+) -> Result<(), OutputError> {
+    let mut wtr = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_path(path)?;
+    wtr.write_record([
+        "seed_spec",
+        "git_sha",
+        "lean_toolchain",
+        "profile",
+        "workload",
+        "frame_bytes",
+        "pdu_count",
+        "fits_single_frame",
+        "expected_latency_us",
+        "p95_latency_us",
+        "energy_uj",
+        "within_witness_rtt_budget",
+    ])?;
+
+    for row in &report.radio_link_budget {
+        wtr.write_record([
+            meta.seed_spec.as_str(),
+            meta.git_sha.as_str(),
+            meta.lean_toolchain.as_str(),
+            row.profile_name.as_str(),
+            row.workload_name.as_str(),
+            &row.frame_bytes.to_string(),
+            &row.pdu_count.to_string(),
+            &row.fits_single_frame.to_string(),
+            &row.expected_latency_us.to_string(),
+            &row.p95_latency_us.to_string(),
+            &row.energy_uj.to_string(),
+            &row.within_witness_rtt_budget.to_string(),
         ])?;
     }
     wtr.flush()?;

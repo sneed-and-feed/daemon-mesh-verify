@@ -7,7 +7,7 @@ description = "Offline-first Iroh 1.7 + iroh-gossip + LAN mDNS transport shell o
 
 [features]
 default = []
-pq-mldsa = ["sim-core/pq-mldsa"]
+pq-mldsa = ["sim-core/pq-mldsa", "dep:ml-kem"]
 
 [dependencies]
 mesh-codec.workspace = true
@@ -25,6 +25,9 @@ n0-future = "0.3"
 bytes = "1"
 blake3.workspace = true
 ed25519-dalek.workspace = true
+ml-kem = { workspace = true, optional = true }
+subtle.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 serde_bytes = "0.11"
 thiserror.workspace = true

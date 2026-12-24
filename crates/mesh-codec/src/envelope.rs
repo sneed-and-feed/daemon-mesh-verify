@@ -25,6 +25,40 @@ pub const BLINDED_GOSSIP_WIRE_BYTES: usize =
 /// Maximum compact plaintext bytes carried inside the 215 B padded block (`1 B len + <= 214 B`).
 pub const BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES: usize = BLINDED_GOSSIP_CIPHERTEXT_BYTES - 1;
 
+/// Random salt byte length in an Option A 24-byte ratchet nonce (`4 B BE step || 20 B salt`).
+pub const BLINDED_GOSSIP_RATCHET_SALT_BYTES: usize = 20;
+
+/// Canonical byte length of the Option A `(sealed_root_epoch, ratchet_step)` AAD (`8 B LE || 4 B LE`).
+pub const BLINDED_GOSSIP_RATCHET_AAD_BYTES: usize = 12;
+
+/// Optimization barrier preventing LLVM from converting constant-time bitwise masks
+/// or accumulators into secret-dependent short-circuit branches. Disabled under Kani
+/// so CBMC verifies pure bit-vector arithmetic directly.
+#[inline(always)]
+fn ct_barrier_u8(v: u8) -> u8 {
+    #[cfg(not(kani))]
+    {
+        core::hint::black_box(v)
+    }
+    #[cfg(kani)]
+    {
+        v
+    }
+}
+
+/// 32-bit optimization barrier paired with [`ct_barrier_u8`].
+#[inline(always)]
+fn ct_barrier_u32(v: u32) -> u32 {
+    #[cfg(not(kani))]
+    {
+        core::hint::black_box(v)
+    }
+    #[cfg(kani)]
+    {
+        v
+    }
+}
+
 /// Errors produced while framing, padding, or authenticating blinded gossip envelopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeCodecError {
@@ -145,7 +179,8 @@ pub fn pad_plaintext(
 /// Canonical unpadding of a 215-byte plaintext block.
 ///
 /// Rejects `len == 0`, `len > 214`, and any non-zero byte in `padded[1 + len..]`.
-/// Scans the full padding region in constant time before returning any error.
+/// Scans all 214 payload/padding positions (`offset = 1..215`) using pure branchless
+/// bitwise arithmetic masks before branching on the final accumulated result.
 pub fn unpad_plaintext(
     padded: &[u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES],
 ) -> Result<&[u8], EnvelopeCodecError> {
@@ -154,19 +189,31 @@ pub fn unpad_plaintext(
         return Err(EnvelopeCodecError::InvalidPaddedLength { len: plain_len });
     }
     let pad_start = 1 + plain_len;
-    let mut bad_offset = 0usize;
+    let pad_start_u32 = pad_start as u32;
+    let mut bad_offset = 0u32;
     let mut bad_byte = 0u8;
     let mut offset = 1usize;
     while offset < BLINDED_GOSSIP_CIPHERTEXT_BYTES {
-        if offset >= pad_start && padded[offset] != 0 && bad_offset == 0 {
-            bad_offset = offset;
-            bad_byte = padded[offset];
-        }
+        let b = padded[offset];
+        let offset_u32 = offset as u32;
+        // Branchless `offset >= pad_start` (both <= 215 < 2^31): 1 if in padding, else 0.
+        let in_pad = (((offset_u32.wrapping_sub(pad_start_u32)) >> 31) ^ 1) as u8;
+        // Branchless `b != 0`: 1 if non-zero, else 0.
+        let is_nz = (b | b.wrapping_neg()) >> 7;
+        // Branchless `bad_offset == 0`: 1 if no bad padding byte recorded yet, else 0.
+        let is_unset = (((bad_offset | bad_offset.wrapping_neg()) >> 31) ^ 1) as u8;
+        let first_bad = ct_barrier_u8(in_pad & is_nz & is_unset);
+        let mask_u8 = 0u8.wrapping_sub(first_bad);
+        let mask_u32 = 0u32.wrapping_sub(u32::from(first_bad));
+        bad_offset = (bad_offset & !mask_u32) | (offset_u32 & mask_u32);
+        bad_byte = (bad_byte & !mask_u8) | (b & mask_u8);
         offset += 1;
     }
+    let bad_offset = ct_barrier_u32(bad_offset);
+    let bad_byte = ct_barrier_u8(bad_byte);
     if bad_offset != 0 {
         return Err(EnvelopeCodecError::NonZeroPadding {
-            offset: bad_offset,
+            offset: bad_offset as usize,
             byte: bad_byte,
         });
     }
@@ -179,14 +226,74 @@ pub const fn epoch_aad_bytes(sealed_root_epoch: u64) -> [u8; 8] {
     sealed_root_epoch.to_le_bytes()
 }
 
-/// Constant-time equality comparison for 16-byte MAC tags.
+/// Canonical 12-byte little-endian Associated Authenticated Data (AAD) binding
+/// `(sealed_root_epoch: u64 LE || ratchet_step: u32 LE)`.
+#[must_use]
+pub const fn epoch_step_aad_bytes(
+    sealed_root_epoch: u64,
+    ratchet_step: u32,
+) -> [u8; BLINDED_GOSSIP_RATCHET_AAD_BYTES] {
+    let e = sealed_root_epoch.to_le_bytes();
+    let s = ratchet_step.to_le_bytes();
+    [
+        e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], s[0], s[1], s[2], s[3],
+    ]
+}
+
+/// Encode an Option A 24-byte ratchet nonce: 4-byte big-endian `ratchet_step` || 20-byte `salt`.
+#[must_use]
+pub const fn encode_ratchet_nonce(
+    ratchet_step: u32,
+    salt: [u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES],
+) -> [u8; BLINDED_GOSSIP_NONCE_BYTES] {
+    let s = ratchet_step.to_be_bytes();
+    [
+        s[0], s[1], s[2], s[3], salt[0], salt[1], salt[2], salt[3], salt[4], salt[5], salt[6],
+        salt[7], salt[8], salt[9], salt[10], salt[11], salt[12], salt[13], salt[14], salt[15],
+        salt[16], salt[17], salt[18], salt[19],
+    ]
+}
+
+/// Extract the leading 4-byte big-endian `ratchet_step` from an Option A 24-byte ratchet nonce.
+#[must_use]
+pub const fn extract_ratchet_step_from_nonce(nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES]) -> u32 {
+    u32::from_be_bytes([nonce[0], nonce[1], nonce[2], nonce[3]])
+}
+
+/// Extract the trailing 20-byte `salt` from an Option A 24-byte ratchet nonce.
+#[must_use]
+pub const fn extract_ratchet_salt_from_nonce(
+    nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+) -> [u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES] {
+    [
+        nonce[4], nonce[5], nonce[6], nonce[7], nonce[8], nonce[9], nonce[10], nonce[11],
+        nonce[12], nonce[13], nonce[14], nonce[15], nonce[16], nonce[17], nonce[18], nonce[19],
+        nonce[20], nonce[21], nonce[22], nonce[23],
+    ]
+}
+
+/// Branchless constant-time equality comparison for 16-byte MAC tags.
 #[must_use]
 pub fn ct_eq_16(a: &[u8; BLINDED_GOSSIP_TAG_BYTES], b: &[u8; BLINDED_GOSSIP_TAG_BYTES]) -> bool {
     let mut diff = 0u8;
-    for i in 0..BLINDED_GOSSIP_TAG_BYTES {
+    let mut i = 0usize;
+    while i < BLINDED_GOSSIP_TAG_BYTES {
         diff |= a[i] ^ b[i];
+        i += 1;
     }
-    diff == 0
+    ct_barrier_u8(diff) == 0
+}
+
+/// Branchless constant-time equality comparison for 32-byte digests, keys, or tags.
+#[must_use]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    ct_barrier_u8(diff) == 0
 }
 
 /// Seal a pre-padded 215-byte block into a 256-byte `BlindedEnvelopeFrame` using
@@ -378,6 +485,95 @@ mod tests {
             unpad_plaintext(&zero_len),
             Err(EnvelopeCodecError::InvalidPaddedLength { len: 0 })
         );
+
+        let mut oversize_len = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
+        oversize_len[0] = (BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES + 1) as u8;
+        assert_eq!(
+            unpad_plaintext(&oversize_len),
+            Err(EnvelopeCodecError::InvalidPaddedLength {
+                len: BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES + 1
+            })
+        );
+
+        // Multiple non-zero padding bytes must deterministically report the FIRST offset and byte.
+        let mut multi_bad = pad_plaintext(b"ab").expect("pad");
+        multi_bad[3] = 0x11;
+        multi_bad[50] = 0x22;
+        multi_bad[214] = 0x33;
+        assert_eq!(
+            unpad_plaintext(&multi_bad),
+            Err(EnvelopeCodecError::NonZeroPadding {
+                offset: 3,
+                byte: 0x11
+            })
+        );
+
+        // Last padding byte alone (offset 214) must be detected.
+        let mut last_bad = pad_plaintext(b"x").expect("pad");
+        last_bad[214] = 0x01;
+        assert_eq!(
+            unpad_plaintext(&last_bad),
+            Err(EnvelopeCodecError::NonZeroPadding {
+                offset: 214,
+                byte: 0x01
+            })
+        );
+
+        // Exact max plaintext (214 bytes, zero padding bytes) must succeed.
+        let max_plain = [0xABu8; BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES];
+        let max_padded = pad_plaintext(&max_plain).expect("max pad");
+        assert_eq!(unpad_plaintext(&max_padded), Ok(max_plain.as_slice()));
+    }
+
+    #[test]
+    fn ratchet_nonce_and_epoch_step_aad_layout_and_roundtrip() {
+        assert_eq!(BLINDED_GOSSIP_RATCHET_SALT_BYTES, 20);
+        assert_eq!(BLINDED_GOSSIP_RATCHET_AAD_BYTES, 12);
+
+        let epoch: u64 = 0x0102_0304_0506_0708;
+        let step: u32 = 0x1122_3344;
+        let aad = epoch_step_aad_bytes(epoch, step);
+        assert_eq!(
+            aad,
+            [
+                0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // epoch LE
+                0x44, 0x33, 0x22, 0x11, // step LE
+            ]
+        );
+        assert_eq!(&aad[..8], &epoch_aad_bytes(epoch));
+
+        let mut salt = [0u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES];
+        for (idx, slot) in salt.iter_mut().enumerate() {
+            *slot = (idx as u8).wrapping_add(0xA0);
+        }
+        let nonce = encode_ratchet_nonce(step, salt);
+        assert_eq!(&nonce[..4], &[0x11, 0x22, 0x33, 0x44]); // step BE
+        assert_eq!(&nonce[4..], &salt);
+        assert_eq!(extract_ratchet_step_from_nonce(&nonce), step);
+        assert_eq!(extract_ratchet_salt_from_nonce(&nonce), salt);
+    }
+
+    #[test]
+    fn ct_eq_16_and_ct_eq_32_detect_every_single_bit_flip() {
+        let base16 = [0x5Au8; 16];
+        assert!(ct_eq_16(&base16, &base16));
+        for i in 0..16 {
+            for bit in 0..8 {
+                let mut flipped = base16;
+                flipped[i] ^= 1u8 << bit;
+                assert!(!ct_eq_16(&base16, &flipped));
+            }
+        }
+
+        let base32 = [0xC3u8; 32];
+        assert!(ct_eq_32(&base32, &base32));
+        for i in 0..32 {
+            for bit in 0..8 {
+                let mut flipped = base32;
+                flipped[i] ^= 1u8 << bit;
+                assert!(!ct_eq_32(&base32, &flipped));
+            }
+        }
     }
 
     #[test]
@@ -433,6 +629,31 @@ mod tests {
         #[test]
         fn prop_ct_eq_16_matches_slice_eq(a in any::<[u8; 16]>(), b in any::<[u8; 16]>()) {
             prop_assert_eq!(ct_eq_16(&a, &b), a == b);
+        }
+
+        #[test]
+        fn prop_ct_eq_32_matches_slice_eq(a in any::<[u8; 32]>(), b in any::<[u8; 32]>()) {
+            prop_assert_eq!(ct_eq_32(&a, &b), a == b);
+        }
+
+        #[test]
+        fn prop_ratchet_nonce_bijection(step in any::<u32>(), salt in any::<[u8; 20]>()) {
+            let nonce = encode_ratchet_nonce(step, salt);
+            prop_assert_eq!(extract_ratchet_step_from_nonce(&nonce), step);
+            prop_assert_eq!(extract_ratchet_salt_from_nonce(&nonce), salt);
+        }
+
+        #[test]
+        fn prop_epoch_step_aad_injective(
+            e1 in any::<u64>(),
+            s1 in any::<u32>(),
+            e2 in any::<u64>(),
+            s2 in any::<u32>(),
+        ) {
+            prop_assert_eq!(
+                epoch_step_aad_bytes(e1, s1) == epoch_step_aad_bytes(e2, s2),
+                e1 == e2 && s1 == s2
+            );
         }
     }
 }

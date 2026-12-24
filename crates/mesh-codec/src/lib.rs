@@ -17,17 +17,20 @@ mod kani_proofs;
 
 pub use envelope::{
     BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
-    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
-    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, epoch_aad_bytes,
-    open_with_primitives, pad_plaintext, seal_padded_with_primitives, seal_with_primitives,
-    unpad_plaintext,
+    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_RATCHET_AAD_BYTES,
+    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES, BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, ct_eq_32,
+    encode_ratchet_nonce, epoch_aad_bytes, epoch_step_aad_bytes, extract_ratchet_salt_from_nonce,
+    extract_ratchet_step_from_nonce, open_with_primitives, pad_plaintext,
+    seal_padded_with_primitives, seal_with_primitives, unpad_plaintext,
 };
 pub use gossip_codec::{
-    CID_ANNOUNCE_KIND_FAULT, CID_ANNOUNCE_KIND_KEY_ROTATION, CID_ANNOUNCE_KIND_MAX,
-    CID_ANNOUNCE_KIND_MIN, CID_ANNOUNCE_KIND_RECOVERY_VETO, CID_ANNOUNCE_KIND_REVOCATION,
-    CID_ANNOUNCE_KIND_ROOT_FAULT, CID_ANNOUNCE_KIND_ROOT_MANIFEST, CompactGossipDelta,
-    CompactGossipDeltaBorrowed, DELTA_TAG_CID_ANNOUNCE, DELTA_TAG_FAULT, DELTA_TAG_RECOVERY_VETO,
-    DELTA_TAG_REVOCATION, DELTA_TAG_ROOT_FAULT, DELTA_TAG_ROTATION, GossipCodecError,
+    CID_ANNOUNCE_KIND_FAULT, CID_ANNOUNCE_KIND_GOSSIP_REKEY, CID_ANNOUNCE_KIND_KEY_ROTATION,
+    CID_ANNOUNCE_KIND_MAX, CID_ANNOUNCE_KIND_MIN, CID_ANNOUNCE_KIND_RECOVERY_VETO,
+    CID_ANNOUNCE_KIND_REVOCATION, CID_ANNOUNCE_KIND_ROOT_FAULT, CID_ANNOUNCE_KIND_ROOT_MANIFEST,
+    CompactGossipDelta, CompactGossipDeltaBorrowed, DELTA_TAG_CID_ANNOUNCE, DELTA_TAG_FAULT,
+    DELTA_TAG_RECOVERY_VETO, DELTA_TAG_REVOCATION, DELTA_TAG_ROOT_FAULT, DELTA_TAG_ROTATION,
+    GossipCodecError,
 };
 pub use leb128::{
     Leb128Error, MAX_LEB128_U64_BYTES, decode_u64_leb128, encode_u64_leb128,

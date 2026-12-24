@@ -383,6 +383,8 @@ mod tests {
         assert_eq!(r1.transit_and_correlation, r2.transit_and_correlation);
         assert_eq!(r1.root_recovery, r2.root_recovery);
         assert_eq!(r1.latency_and_bytes, r2.latency_and_bytes);
+        assert_eq!(r1.radio_link_budget, r2.radio_link_budget);
+        assert_eq!(r1.radio_link_budget.len(), 28);
         assert_eq!(r1.incidents, r2.incidents);
     }
 }

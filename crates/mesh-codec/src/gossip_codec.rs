@@ -38,10 +38,12 @@ pub const CID_ANNOUNCE_KIND_ROOT_FAULT: u8 = 4;
 pub const CID_ANNOUNCE_KIND_RECOVERY_VETO: u8 = 5;
 /// `CidAnnounce` kind discriminant for `RootManifest` (`6`).
 pub const CID_ANNOUNCE_KIND_ROOT_MANIFEST: u8 = 6;
+/// `CidAnnounce` kind discriminant for `GossipRekey` (`7`).
+pub const CID_ANNOUNCE_KIND_GOSSIP_REKEY: u8 = 7;
 /// Minimum valid `CidAnnounce` kind discriminant (`1`).
 pub const CID_ANNOUNCE_KIND_MIN: u8 = CID_ANNOUNCE_KIND_REVOCATION;
-/// Maximum valid `CidAnnounce` kind discriminant (`6`).
-pub const CID_ANNOUNCE_KIND_MAX: u8 = CID_ANNOUNCE_KIND_ROOT_MANIFEST;
+/// Maximum valid `CidAnnounce` kind discriminant (`7`).
+pub const CID_ANNOUNCE_KIND_MAX: u8 = CID_ANNOUNCE_KIND_GOSSIP_REKEY;
 
 /// Errors produced when compact-encoding or decoding gossip deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +58,7 @@ pub enum GossipCodecError {
     InvalidFlags { tag: u8, flags: u8 },
     /// Boolean flag byte in `RootFault` was outside `0..=1`.
     InvalidBoolFlag(u8),
-    /// `CidAnnounce` kind byte was outside the valid domain `1..=6`.
+    /// `CidAnnounce` kind byte was outside the valid domain `1..=7`.
     InvalidCidAnnounceKind(u8),
     /// `CidAnnounce` byte length was `0` or exceeded `u32::MAX`.
     InvalidCidAnnounceByteLen(u64),
@@ -94,7 +96,10 @@ impl fmt::Display for GossipCodecError {
             }
             Self::InvalidBoolFlag(v) => write!(f, "invalid root fault flag 0x{v:02x}"),
             Self::InvalidCidAnnounceKind(kind) => {
-                write!(f, "invalid cid announce kind {kind} (expected 1..=6)")
+                write!(
+                    f,
+                    "invalid cid announce kind {kind} (expected {CID_ANNOUNCE_KIND_MIN}..={CID_ANNOUNCE_KIND_MAX})"
+                )
             }
             Self::InvalidCidAnnounceByteLen(len) => {
                 write!(
@@ -1057,6 +1062,12 @@ mod tests {
                 cid: [0x8B; 32],
                 byte_len: 4_096,
             },
+            CompactGossipDelta::CidAnnounce {
+                kind: CID_ANNOUNCE_KIND_GOSSIP_REKEY,
+                root_epoch: Some(12),
+                cid: [0x9C; 32],
+                byte_len: 1_024,
+            },
         ]
     }
 
@@ -1078,6 +1089,7 @@ mod tests {
         assert_eq!(deltas[5].root_epoch_tag(), Some(6));
         assert_eq!(deltas[6].root_epoch_tag(), Some(11));
         assert_eq!(deltas[7].root_epoch_tag(), None);
+        assert_eq!(deltas[8].root_epoch_tag(), Some(12));
     }
 
     #[test]
@@ -1124,6 +1136,10 @@ mod tests {
 
     #[test]
     fn cid_announce_validation_and_worst_case_bounds() {
+        assert_eq!(CID_ANNOUNCE_KIND_MIN, 1);
+        assert_eq!(CID_ANNOUNCE_KIND_GOSSIP_REKEY, 7);
+        assert_eq!(CID_ANNOUNCE_KIND_MAX, 7);
+
         for kind in CID_ANNOUNCE_KIND_MIN..=CID_ANNOUNCE_KIND_MAX {
             let delta = CompactGossipDelta::CidAnnounce {
                 kind,
@@ -1137,8 +1153,8 @@ mod tests {
             assert_eq!(CompactGossipDelta::decode_compact(&enc), Ok(delta));
         }
 
-        // Invalid kind on encode and decode.
-        for bad_kind in [0u8, 7u8, 255u8] {
+        // Invalid kind on encode and decode (0 or > 7).
+        for bad_kind in [0u8, 8u8, 255u8] {
             let bad = CompactGossipDelta::CidAnnounce {
                 kind: bad_kind,
                 root_epoch: None,

@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod dolev_yao;
 pub mod kernel;
 pub mod sig_alg;
+pub mod signer;
 pub mod types;
 
 pub use a2a::{
@@ -25,8 +26,8 @@ pub use crypto::{
     RecoveryVetoBody, RevocationBody, RootManifestBody, SignedDelegation, SignedEpochHeader,
     SignedGuardianApproval, SignedRecoveryVeto, SignedRevocation, SignedRootManifest,
     SignedUserPresenceAttestation, SignedWitnessReceipt, UserPresenceBody, WitnessReceiptBody,
-    blake3_cid, compute_successor_commitment, decode_hex, decode_hex_32, encode_hex, verify_cid,
-    verify_ed25519, verify_successor_commitment, verifying_key_from_hex,
+    blake3_cid, compute_successor_commitment, ct_eq_bytes, decode_hex, decode_hex_32, encode_hex,
+    verify_cid, verify_ed25519, verify_successor_commitment, verifying_key_from_hex,
 };
 pub use dolev_yao::{
     ListOracle, SignedPayload, VerifyOracle, delegation_payload_hash, epoch_payload_hash,
@@ -52,6 +53,11 @@ pub use sig_alg::{
     ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES, PublicKeyMaterial, SigAlg, SignatureMaterial,
     compute_successor_commitment_agile, verify_agile, verify_agile_raw,
     verify_successor_commitment_agile,
+};
+pub use signer::{
+    DOMAIN_HARDWARE_KEY, DOMAIN_HARDWARE_QUOTE, EnclaveKind, HardwareAttestation,
+    MockHardwareEnclaveSigner, SignerBackend, SoftwareSigner, compute_hardware_key_cid,
+    verify_hardware_attestation,
 };
 pub use types::{
     Action, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, Decision, DecisionKind,
@@ -1386,18 +1392,540 @@ mod tests {
             .expect("verify hybrid rev");
     }
 
+    #[test]
+    fn ct_eq_bytes_and_zeroize_on_drop_traits_enforced() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_zeroize_on_drop::<DaemonKeypair>();
+        assert_zeroize_on_drop::<AgileKeypair>();
+        assert_zeroize_on_drop::<SoftwareSigner>();
+        assert_zeroize_on_drop::<MockHardwareEnclaveSigner>();
+
+        assert_send_sync::<SoftwareSigner>();
+        assert_send_sync::<MockHardwareEnclaveSigner>();
+
+        assert!(ct_eq_bytes(b"", b""));
+        assert!(ct_eq_bytes(b"daemon-mesh-v008", b"daemon-mesh-v008"));
+        assert!(!ct_eq_bytes(b"daemon-mesh-v008", b"daemon-mesh-v007"));
+        assert!(!ct_eq_bytes(b"Xaemon-mesh-v008", b"daemon-mesh-v008"));
+        assert!(!ct_eq_bytes(b"short", b"longer"));
+        assert!(!ct_eq_bytes(b"", b"\x00"));
+    }
+
+    #[test]
+    fn software_signer_and_all_sign_with_backend_envelopes_ed25519() {
+        let seed = [0x41u8; 32];
+        let sw = SoftwareSigner::from_seed(1, SigAlg::Ed25519, seed).expect("sw signer");
+        let agile = AgileKeypair::from_seed(1, SigAlg::Ed25519, seed).expect("agile kp");
+        assert_eq!(sw.did(), 1);
+        assert_eq!(sw.alg(), SigAlg::Ed25519);
+        assert_eq!(sw.public_key(), agile.public_key());
+        assert!(sw.hardware_attestation().is_none());
+
+        let mut reg = KeyRegistry::new();
+        reg.register_signer(&sw);
+
+        let epoch_cid = blake3_cid(DOMAIN_EPOCH, b"epoch-0");
+        let chal_cid = blake3_cid(DOMAIN_USER_PRESENCE, b"chal-0");
+        let succ_commit = compute_successor_commitment_agile(&sw.public_key());
+
+        // SignedDelegation parity with sign_agile
+        let del_body = DelegationBody {
+            issuer: 1,
+            audience: 2,
+            scope: vec![ScopeEntry {
+                action: 1,
+                resource_mask: 0x0F,
+            }],
+            not_before: 10,
+            expiry: 200,
+            parent_cid: None,
+        };
+        let del_backend = SignedDelegation::sign_with_backend(&sw, del_body.clone()).expect("del");
+        del_backend
+            .verify_agile_with_registry(&reg)
+            .expect("verify del");
+
+        // SignedRootManifest zero-commitment rejection (no curve op; runs under Miri too).
+        let zero_manifest = SignedRootManifest::sign_with_backend(
+            &sw,
+            RootManifestBody {
+                epoch: 0,
+                root_did: 1,
+                prev_manifest_cid: None,
+                successor_commitment: Cid([0u8; 32]),
+                guardians: vec![],
+                guardian_threshold: 0,
+                carried_devices: vec![2],
+                recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+            },
+        );
+        assert!(matches!(
+            zero_manifest,
+            Err(CryptoError::EmptySuccessorCommitment)
+        ));
+
+        // Full sweep across all 8 Signed* envelope types (skipped under Miri to avoid 16x
+        // redundant curve25519 scalar multiplies across 16 entropy seeds).
+        if !cfg!(miri) {
+            let del_agile = SignedDelegation::sign_agile(&agile, del_body).expect("del agile");
+            assert_eq!(del_backend, del_agile);
+
+            // SignedWitnessReceipt
+            let wit = SignedWitnessReceipt::sign_with_backend(
+                &sw,
+                WitnessReceiptBody {
+                    witness: 1,
+                    subject: 2,
+                    epoch_cid,
+                    distance_cm: 120,
+                    timestamp: 100,
+                },
+            )
+            .expect("wit");
+            wit.verify_agile_with_registry(&reg).expect("verify wit");
+
+            // SignedEpochHeader
+            let ep = SignedEpochHeader::sign_with_backend(
+                &sw,
+                EpochHeaderBody {
+                    author: 1,
+                    seq: 0,
+                    parents: vec![],
+                    timestamp: 95,
+                    root_cid: epoch_cid,
+                },
+                vec![wit],
+            )
+            .expect("ep");
+            ep.verify_agile_with_registry(&reg).expect("verify ep");
+
+            // SignedUserPresenceAttestation
+            let up = SignedUserPresenceAttestation::sign_with_backend(
+                &sw,
+                UserPresenceBody {
+                    authenticator: 1,
+                    subject: 2,
+                    challenge_cid: chal_cid,
+                    attested_at: 99,
+                    user_verified: true,
+                },
+            )
+            .expect("up");
+            up.verify_agile_with_registry(&reg).expect("verify up");
+
+            // SignedRevocation
+            let rev = SignedRevocation::sign_with_backend(
+                &sw,
+                RevocationBody {
+                    target_cid: Some(del_backend.cid),
+                    target_did: None,
+                    issuer: 1,
+                    timestamp: 101,
+                },
+            )
+            .expect("rev");
+            rev.verify_agile_with_registry(&reg).expect("verify rev");
+
+            let manifest = SignedRootManifest::sign_with_backend(
+                &sw,
+                RootManifestBody {
+                    epoch: 0,
+                    root_did: 1,
+                    prev_manifest_cid: None,
+                    successor_commitment: succ_commit,
+                    guardians: vec![GuardianEntry {
+                        did: 10,
+                        gclass: GuardianClass::Human,
+                    }],
+                    guardian_threshold: 1,
+                    carried_devices: vec![2],
+                    recovery_delay_epochs: DEFAULT_RECOVERY_DELAY_EPOCHS,
+                    veto_cooldown_epochs: DEFAULT_VETO_COOLDOWN_EPOCHS,
+                },
+            )
+            .expect("manifest");
+            manifest
+                .verify_agile_with_registry(&reg)
+                .expect("verify manifest");
+
+            // SignedGuardianApproval
+            let app = SignedGuardianApproval::sign_with_backend(
+                &sw,
+                GuardianApprovalBody {
+                    guardian: 1,
+                    target_epoch: 1,
+                    target_manifest_cid: manifest.cid,
+                },
+            )
+            .expect("approval");
+            app.verify_agile_with_registry(&reg)
+                .expect("verify approval");
+
+            // SignedRecoveryVeto
+            let veto = SignedRecoveryVeto::sign_with_backend(
+                &sw,
+                RecoveryVetoBody {
+                    root_did: 1,
+                    epoch: 0,
+                    target_manifest_cid: manifest.cid,
+                    veto_checkpoint_epoch: 12,
+                },
+            )
+            .expect("veto");
+            veto.verify_agile_with_registry(&reg).expect("verify veto");
+        }
+    }
+
+    #[test]
+    fn mock_hardware_enclave_monotonic_counter_presence_gate_and_attestation_ed25519() {
+        let seed = [0x55u8; 32];
+        let att_key = [0xA5u8; 32];
+
+        // EnclaveKind::Software must be rejected by MockHardwareEnclaveSigner.
+        assert!(matches!(
+            MockHardwareEnclaveSigner::from_seed(
+                7,
+                SigAlg::Ed25519,
+                seed,
+                EnclaveKind::Software,
+                att_key,
+                false,
+            ),
+            Err(CryptoError::SigningFailed(_))
+        ));
+
+        let hsm = MockHardwareEnclaveSigner::from_seed(
+            7,
+            SigAlg::Ed25519,
+            seed,
+            EnclaveKind::SecureEnclave,
+            att_key,
+            true,
+        )
+        .expect("hsm ed25519");
+        assert_eq!(hsm.backend(), EnclaveKind::SecureEnclave);
+        assert!(hsm.requires_user_presence());
+        assert!(!hsm.is_user_presence_authorized());
+        assert_eq!(hsm.sign_counter(), 0);
+
+        let att0 = hsm.hardware_attestation().expect("att0");
+        assert_eq!(att0.backend, EnclaveKind::SecureEnclave);
+        assert_eq!(att0.sign_counter, 0);
+        assert_eq!(att0.key_cid, hsm.key_cid());
+        assert!(verify_hardware_attestation(
+            &att0,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+
+        // Presence gate rejects signing and does NOT increment monotonic counter.
+        let body = DelegationBody {
+            issuer: 7,
+            audience: 8,
+            scope: vec![ScopeEntry {
+                action: 2,
+                resource_mask: 0x01,
+            }],
+            not_before: 1,
+            expiry: 100,
+            parent_cid: None,
+        };
+        assert!(matches!(
+            SignedDelegation::sign_with_backend(&hsm, body.clone()),
+            Err(CryptoError::UserPresenceRequired(7))
+        ));
+        assert!(matches!(
+            hsm.sign_raw(b"daemon-mesh/test", b"locked"),
+            Err(CryptoError::UserPresenceRequired(7))
+        ));
+        assert_eq!(hsm.sign_counter(), 0);
+
+        // Authorize presence -> signing succeeds and monotonically increments counter.
+        hsm.authorize_user_presence(true);
+        assert!(hsm.is_user_presence_authorized());
+
+        let del = SignedDelegation::sign_with_backend(&hsm, body.clone()).expect("hsm sign del");
+        assert_eq!(hsm.sign_counter(), 1);
+        let mut reg = KeyRegistry::new();
+        reg.register_signer(&hsm);
+        del.verify_agile_with_registry(&reg)
+            .expect("verify hsm del");
+
+        let expected_counter = if cfg!(miri) {
+            1
+        } else {
+            let raw_sig = hsm.sign_raw(b"daemon-mesh/test", b"unlocked").expect("raw");
+            verify_agile_raw(
+                &hsm.public_key(),
+                b"daemon-mesh/test",
+                b"unlocked",
+                &raw_sig,
+            )
+            .expect("verify hsm raw");
+            2
+        };
+        assert_eq!(hsm.sign_counter(), expected_counter);
+
+        let att2 = hsm.hardware_attestation().expect("att2");
+        assert_eq!(att2.sign_counter, expected_counter);
+        assert_ne!(att2.quote_mac, att0.quote_mac);
+        assert!(verify_hardware_attestation(
+            &att2,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+
+        // DAG-CBOR round-trip of HardwareAttestation preserves quote verification.
+        let cbor_att = to_dag_cbor(&att2).expect("cbor att");
+        let decoded_att: HardwareAttestation = from_dag_cbor(&cbor_att).expect("decode att");
+        assert_eq!(decoded_att, att2);
+        assert!(verify_hardware_attestation(
+            &decoded_att,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+
+        // Tamper checks on HardwareAttestation fail closed.
+        let mut bad_counter = att2;
+        bad_counter.sign_counter = expected_counter - 1;
+        assert!(!verify_hardware_attestation(
+            &bad_counter,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+        let mut bad_mac = att2;
+        bad_mac.quote_mac[0] ^= 0x01;
+        assert!(!verify_hardware_attestation(
+            &bad_mac,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+        let mut bad_backend = att2;
+        bad_backend.backend = EnclaveKind::Tpm2;
+        assert!(!verify_hardware_attestation(
+            &bad_backend,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+        let mut sw_backend = att2;
+        sw_backend.backend = EnclaveKind::Software;
+        assert!(!verify_hardware_attestation(
+            &sw_backend,
+            hsm.did(),
+            &hsm.public_key(),
+            &att_key
+        ));
+        let wrong_att_key = [0x5Au8; 32];
+        assert!(!verify_hardware_attestation(
+            &att2,
+            hsm.did(),
+            &hsm.public_key(),
+            &wrong_att_key
+        ));
+        assert!(!verify_hardware_attestation(
+            &att2,
+            hsm.did() + 1,
+            &hsm.public_key(),
+            &att_key
+        ));
+
+        // Locking presence gate again rejects further signatures without advancing counter.
+        hsm.authorize_user_presence(false);
+        assert!(!hsm.is_user_presence_authorized());
+        assert!(matches!(
+            SignedDelegation::sign_with_backend(&hsm, body),
+            Err(CryptoError::UserPresenceRequired(7))
+        ));
+        assert_eq!(hsm.sign_counter(), expected_counter);
+    }
+
+    #[cfg(feature = "pq-mldsa")]
+    #[test]
+    fn pq_mock_hardware_enclave_and_non_short_circuit_hybrid_verification() {
+        let seed = [0x77u8; 32];
+        let att_key = [0xB3u8; 32];
+
+        // Test both MlDsa44 and HybridEd25519MlDsa44 in MockHardwareEnclaveSigner.
+        let hsm_ml = MockHardwareEnclaveSigner::from_seed(
+            31,
+            SigAlg::MlDsa44,
+            seed,
+            EnclaveKind::Tpm2,
+            att_key,
+            false,
+        )
+        .expect("hsm mldsa");
+        let rev = SignedRevocation::sign_with_backend(
+            &hsm_ml,
+            RevocationBody {
+                target_cid: None,
+                target_did: Some(99),
+                issuer: 31,
+                timestamp: 500,
+            },
+        )
+        .expect("hsm ml rev");
+        assert_eq!(hsm_ml.sign_counter(), 1);
+        let mut reg = KeyRegistry::new();
+        reg.register_signer(&hsm_ml);
+        rev.verify_agile_with_registry(&reg)
+            .expect("verify hsm ml rev");
+        let ml_att = hsm_ml.hardware_attestation().expect("ml att");
+        assert!(verify_hardware_attestation(
+            &ml_att,
+            31,
+            &hsm_ml.public_key(),
+            &att_key
+        ));
+
+        // Hybrid hardware enclave with user-presence latch.
+        let hsm_hyb = MockHardwareEnclaveSigner::from_seed(
+            32,
+            SigAlg::HybridEd25519MlDsa44,
+            seed,
+            EnclaveKind::StrongBox,
+            att_key,
+            true,
+        )
+        .expect("hsm hybrid");
+        assert!(matches!(
+            hsm_hyb.sign_raw(b"daemon-mesh/hyb-ct", b"payload"),
+            Err(CryptoError::UserPresenceRequired(32))
+        ));
+        assert_eq!(hsm_hyb.sign_counter(), 0);
+
+        hsm_hyb.authorize_user_presence(true);
+        let sig = hsm_hyb
+            .sign_raw(b"daemon-mesh/hyb-ct", b"payload")
+            .expect("hsm hybrid sign");
+        assert_eq!(hsm_hyb.sign_counter(), 1);
+        let pk = hsm_hyb.public_key();
+        verify_agile_raw(&pk, b"daemon-mesh/hyb-ct", b"payload", &sig)
+            .expect("valid hybrid verifies");
+
+        // Verify all 4 truth-table combinations of non-short-circuiting hybrid verification:
+        // (ed_ok, ml_ok) must ALWAYS evaluate BOTH halves independently and combine via `&`.
+        let transcript = sig_alg::raw_signing_transcript(b"daemon-mesh/hyb-ct", b"payload");
+        let (
+            PublicKeyMaterial::HybridEd25519MlDsa44 {
+                ed25519: ed_pk,
+                ml_dsa_44: ml_pk,
+            },
+            SignatureMaterial::HybridEd25519MlDsa44 {
+                ed25519: ed_sig,
+                ml_dsa_44: ml_sig,
+            },
+        ) = (&pk, &sig)
+        else {
+            panic!("expected HybridEd25519MlDsa44 key and signature");
+        };
+
+        // Case 1: valid Ed25519 + valid ML-DSA-44 -> (true, true) -> Ok
+        let (c_ed, c_ml) =
+            sig_alg::verify_hybrid_pair_choices(ed_pk, ml_pk, &transcript, ed_sig, ml_sig)
+                .expect("pair choices 1");
+        assert!(bool::from(c_ed) && bool::from(c_ml));
+
+        // Case 2: tampered Ed25519 + valid ML-DSA-44 -> (false, true) -> Err(InvalidSignature)
+        // Proves ML-DSA-44 STILL executes and yields `true` even though Ed25519 failed!
+        let mut bad_ed = *ed_sig;
+        bad_ed[0] ^= 0x80;
+        let (c_ed, c_ml) =
+            sig_alg::verify_hybrid_pair_choices(ed_pk, ml_pk, &transcript, &bad_ed, ml_sig)
+                .expect("pair choices 2");
+        assert!(!bool::from(c_ed) && bool::from(c_ml));
+        let tampered_ed_sig = SignatureMaterial::HybridEd25519MlDsa44 {
+            ed25519: bad_ed,
+            ml_dsa_44: ml_sig.clone(),
+        };
+        assert!(matches!(
+            verify_agile_raw(&pk, b"daemon-mesh/hyb-ct", b"payload", &tampered_ed_sig),
+            Err(CryptoError::InvalidSignature(_))
+        ));
+
+        // Case 3: valid Ed25519 + tampered ML-DSA-44 -> (true, false) -> Err(InvalidSignature)
+        let mut bad_ml = ml_sig.clone();
+        bad_ml[0] ^= 0x80;
+        let (c_ed, c_ml) =
+            sig_alg::verify_hybrid_pair_choices(ed_pk, ml_pk, &transcript, ed_sig, &bad_ml)
+                .expect("pair choices 3");
+        assert!(bool::from(c_ed) && !bool::from(c_ml));
+        let tampered_ml_sig = SignatureMaterial::HybridEd25519MlDsa44 {
+            ed25519: *ed_sig,
+            ml_dsa_44: bad_ml.clone(),
+        };
+        assert!(matches!(
+            verify_agile_raw(&pk, b"daemon-mesh/hyb-ct", b"payload", &tampered_ml_sig),
+            Err(CryptoError::InvalidSignature(_))
+        ));
+
+        // Case 4: tampered Ed25519 + tampered ML-DSA-44 -> (false, false) -> Err(InvalidSignature)
+        let (c_ed, c_ml) =
+            sig_alg::verify_hybrid_pair_choices(ed_pk, ml_pk, &transcript, &bad_ed, &bad_ml)
+                .expect("pair choices 4");
+        assert!(!bool::from(c_ed) && !bool::from(c_ml));
+        let tampered_both_sig = SignatureMaterial::HybridEd25519MlDsa44 {
+            ed25519: bad_ed,
+            ml_dsa_44: bad_ml,
+        };
+        assert!(matches!(
+            verify_agile_raw(&pk, b"daemon-mesh/hyb-ct", b"payload", &tampered_both_sig),
+            Err(CryptoError::InvalidSignature(_))
+        ));
+    }
+
     #[cfg(feature = "pq-mldsa")]
     #[test]
     fn miri_fast_pq_mldsa_single_sign_verify() {
-        // Minimal 1-keygen / 1-sign / 1-verify HybridEd25519MlDsa44 Miri smoke test
-        // (zero OS RNG syscalls; exercises fips204 ML-DSA-44 + Ed25519 AND-combiner under Miri).
-        let kp = AgileKeypair::from_seed(20, SigAlg::HybridEd25519MlDsa44, [0x22u8; 32])
-            .expect("hybrid kp");
-        let pk = kp.public_key();
-        let sig = kp
+        // Minimal 1-keygen / 1-sign / 2-verify HybridEd25519MlDsa44 Miri smoke test
+        // (zero OS RNG syscalls; exercises MockHardwareEnclaveSigner, ZeroizeOnDrop,
+        // fips204 ML-DSA-44, and non-short-circuiting subtle::Choice combiner under Miri).
+        let att_key = [0x33u8; 32];
+        let hsm = MockHardwareEnclaveSigner::from_seed(
+            20,
+            SigAlg::HybridEd25519MlDsa44,
+            [0x22u8; 32],
+            EnclaveKind::SimulatedTee,
+            att_key,
+            true,
+        )
+        .expect("hybrid hsm");
+        assert!(matches!(
+            hsm.sign_raw(b"daemon-mesh/miri-pq", b"hybrid-msg"),
+            Err(CryptoError::UserPresenceRequired(20))
+        ));
+        hsm.authorize_user_presence(true);
+        let pk = hsm.public_key();
+        let sig = hsm
             .sign_raw(b"daemon-mesh/miri-pq", b"hybrid-msg")
             .expect("sign hybrid");
+        assert_eq!(hsm.sign_counter(), 1);
+        let att = hsm.hardware_attestation().expect("att");
+        assert!(verify_hardware_attestation(&att, 20, &pk, &att_key));
         verify_agile_raw(&pk, b"daemon-mesh/miri-pq", b"hybrid-msg", &sig)
             .expect("verify hybrid under Miri");
+
+        // Exercise non-short-circuiting failure path (tampered Ed25519 half still runs ML-DSA-44).
+        if let SignatureMaterial::HybridEd25519MlDsa44 {
+            mut ed25519,
+            ml_dsa_44,
+        } = sig
+        {
+            ed25519[0] ^= 0x01;
+            let tampered = SignatureMaterial::HybridEd25519MlDsa44 { ed25519, ml_dsa_44 };
+            assert!(matches!(
+                verify_agile_raw(&pk, b"daemon-mesh/miri-pq", b"hybrid-msg", &tampered),
+                Err(CryptoError::InvalidSignature(_))
+            ));
+        }
     }
 }

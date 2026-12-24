@@ -12,7 +12,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{CryptoRng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::cbor::{WireError, cbor_bytes32, cbor_bytes64, from_dag_cbor, to_dag_cbor};
 use crate::dolev_yao::{
@@ -21,6 +23,7 @@ use crate::dolev_yao::{
     witness_payload_hash,
 };
 use crate::sig_alg::{AgileKeypair, PublicKeyMaterial, SigAlg, SignatureMaterial, verify_agile};
+use crate::signer::SignerBackend;
 use crate::types::{
     Delegation, Did, DistanceCm, EpochHeader, GuardianApproval, GuardianEntry, Hash, OracleEntry,
     RecoveryVeto, RootManifest, Scope, SeqNo, Sig, Timestamp, UserPresenceAttestation,
@@ -68,6 +71,17 @@ pub enum CryptoError {
     InvalidSignatureMaterial(String),
     #[error("signing failed: {0}")]
     SigningFailed(String),
+    #[error("hardware signer requires user presence authorization for DID {0}")]
+    UserPresenceRequired(Did),
+}
+
+/// Constant-time byte-slice equality using `subtle::ConstantTimeEq`.
+///
+/// Returns `true` iff `a` and `b` have identical lengths and byte contents without
+/// short-circuiting on the first differing byte.
+#[must_use]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    bool::from(a.ct_eq(b))
 }
 
 /// Encode bytes as lowercase hexadecimal string.
@@ -143,7 +157,7 @@ impl Cid {
     #[must_use]
     pub fn verify_domain_bytes(&self, domain: &[u8], data: &[u8]) -> bool {
         let computed = Self::from_domain_bytes(domain, data);
-        computed == *self
+        ct_eq_bytes(computed.as_bytes(), self.as_bytes())
     }
 
     /// Return the raw 32-byte digest.
@@ -198,12 +212,21 @@ pub(crate) fn signing_transcript(domain: &[u8], cid: &Cid, body_cbor: &[u8]) -> 
     msg
 }
 
-/// Deterministic Ed25519 daemon signing identity bound to a numeric `Did`.
+/// Deterministic Ed25519 daemon signing identity bound to a numeric `Did`,
+/// automatically zeroizing its signing key bytes on drop.
 #[derive(Clone)]
 pub struct DaemonKeypair {
     did: Did,
     signing_key: SigningKey,
 }
+
+impl Drop for DaemonKeypair {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+impl ZeroizeOnDrop for DaemonKeypair {}
 
 impl fmt::Debug for DaemonKeypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -215,13 +238,19 @@ impl fmt::Debug for DaemonKeypair {
 }
 
 impl DaemonKeypair {
+    /// Explicitly scrub the Ed25519 signing key material (drops the active `SigningKey`,
+    /// invoking `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` destructor immediately).
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.signing_key = SigningKey::from_bytes(&[0u8; 32]);
+        self.did = 0;
+    }
+
     /// Construct a deterministic Ed25519 keypair from an explicit 32-byte seed.
     #[must_use]
-    pub fn from_seed(did: Did, seed: [u8; 32]) -> Self {
-        Self {
-            did,
-            signing_key: SigningKey::from_bytes(&seed),
-        }
+    pub fn from_seed(did: Did, mut seed: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&seed);
+        seed.zeroize();
+        Self { did, signing_key }
     }
 
     /// Construct a deterministic Ed25519 keypair from a `u64` simulation seed via `ChaCha8Rng`.
@@ -236,7 +265,9 @@ impl DaemonKeypair {
     pub fn from_rng<R: CryptoRng + RngCore>(did: Did, rng: &mut R) -> Self {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
-        Self::from_seed(did, seed)
+        let kp = Self::from_seed(did, seed);
+        seed.zeroize();
+        kp
     }
 
     #[must_use]
@@ -352,6 +383,11 @@ impl KeyRegistry {
         self.insert_agile(kp.did(), kp.public_key());
     }
 
+    /// Register any `SignerBackend` (software or hardware enclave).
+    pub fn register_signer(&mut self, signer: &dyn SignerBackend) {
+        self.insert_agile(signer.did(), signer.public_key());
+    }
+
     #[must_use]
     pub fn get(&self, did: Did) -> Option<&VerifyingKey> {
         self.keys.get(&did)
@@ -438,7 +474,7 @@ fn ensure_classic_ed25519_compatible(
 ) -> Result<(), CryptoError> {
     match pq {
         None => Ok(()),
-        Some(SignatureMaterial::Ed25519(s2)) if s2 == ed_sig => Ok(()),
+        Some(SignatureMaterial::Ed25519(s2)) if ct_eq_bytes(s2, ed_sig) => Ok(()),
         Some(SignatureMaterial::Ed25519(_)) => Err(CryptoError::InvalidSignatureMaterial(
             "pq_signature Ed25519 bytes do not match classic signature field".to_owned(),
         )),
@@ -480,6 +516,23 @@ impl SignedDelegation {
         let body_cbor = to_dag_cbor(&body)?;
         let cid = blake3_cid(DOMAIN_DELEGATION, &body_cbor);
         let sig_mat = keypair.sign_bytes(DOMAIN_DELEGATION, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: DelegationBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_DELEGATION, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_DELEGATION, &cid, &body_cbor)?;
         let (signature, pq_signature) = split_agile_signature(sig_mat);
         Ok(Self {
             cid,
@@ -643,6 +696,23 @@ impl SignedWitnessReceipt {
         })
     }
 
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: WitnessReceiptBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_WITNESS, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_WITNESS, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
     #[must_use]
     pub fn sig_alg(&self) -> SigAlg {
         self.pq_signature
@@ -786,6 +856,25 @@ impl SignedEpochHeader {
         let body_cbor = to_dag_cbor(&body)?;
         let cid = blake3_cid(DOMAIN_EPOCH, &body_cbor);
         let sig_mat = keypair.sign_bytes(DOMAIN_EPOCH, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            witness_countersigs,
+            signature,
+            pq_signature,
+        })
+    }
+
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: EpochHeaderBody,
+        witness_countersigs: Vec<SignedWitnessReceipt>,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_EPOCH, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_EPOCH, &cid, &body_cbor)?;
         let (signature, pq_signature) = split_agile_signature(sig_mat);
         Ok(Self {
             cid,
@@ -950,6 +1039,23 @@ impl SignedRevocation {
         })
     }
 
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: RevocationBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_REVOCATION, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_REVOCATION, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
     #[must_use]
     pub fn sig_alg(&self) -> SigAlg {
         self.pq_signature
@@ -1067,6 +1173,23 @@ impl SignedUserPresenceAttestation {
         let body_cbor = to_dag_cbor(&body)?;
         let cid = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
         let sig_mat = keypair.sign_bytes(DOMAIN_USER_PRESENCE, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: UserPresenceBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_USER_PRESENCE, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_USER_PRESENCE, &cid, &body_cbor)?;
         let (signature, pq_signature) = split_agile_signature(sig_mat);
         Ok(Self {
             cid,
@@ -2069,6 +2192,26 @@ impl SignedRootManifest {
         })
     }
 
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: RootManifestBody,
+    ) -> Result<Self, CryptoError> {
+        if ct_eq_bytes(body.successor_commitment.as_bytes(), &[0u8; 32]) {
+            return Err(CryptoError::EmptySuccessorCommitment);
+        }
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_ROOT_MANIFEST, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_ROOT_MANIFEST, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
     #[must_use]
     pub fn sig_alg(&self) -> SigAlg {
         self.pq_signature
@@ -2223,6 +2366,23 @@ impl SignedGuardianApproval {
         })
     }
 
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: GuardianApprovalBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_GUARDIAN_APPROVAL, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_GUARDIAN_APPROVAL, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
     #[must_use]
     pub fn sig_alg(&self) -> SigAlg {
         self.pq_signature
@@ -2353,6 +2513,23 @@ impl SignedRecoveryVeto {
         let body_cbor = to_dag_cbor(&body)?;
         let cid = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
         let sig_mat = keypair.sign_bytes(DOMAIN_RECOVERY_VETO, &cid, &body_cbor)?;
+        let (signature, pq_signature) = split_agile_signature(sig_mat);
+        Ok(Self {
+            cid,
+            body,
+            signature,
+            pq_signature,
+        })
+    }
+
+    /// Compute canonical DAG-CBOR body, BLAKE3 CID, and signature via a `SignerBackend`.
+    pub fn sign_with_backend(
+        signer: &dyn SignerBackend,
+        body: RecoveryVetoBody,
+    ) -> Result<Self, CryptoError> {
+        let body_cbor = to_dag_cbor(&body)?;
+        let cid = blake3_cid(DOMAIN_RECOVERY_VETO, &body_cbor);
+        let sig_mat = signer.sign_bytes(DOMAIN_RECOVERY_VETO, &cid, &body_cbor)?;
         let (signature, pq_signature) = split_agile_signature(sig_mat);
         Ok(Self {
             cid,

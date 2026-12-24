@@ -12,6 +12,10 @@ name = "sim-eval"
 path = "src/main.rs"
 bench = false
 
+[features]
+default = []
+pq-mldsa = ["sim-core/pq-mldsa", "mesh-iroh/pq-mldsa"]
+
 [dependencies]
 sim-core.workspace = true
 sim-policy.workspace = true
@@ -31,6 +35,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+mesh-iroh = { path = "../mesh-iroh" }
 
 [[bench]]
 name = "admission_latency"

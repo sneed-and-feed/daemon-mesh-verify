@@ -2600,6 +2600,7 @@ dependencies = [
  "iroh-gossip",
  "iroh-mdns-address-lookup",
  "mesh-codec",
+ "ml-kem",
  "n0-future",
  "noq",
  "rustls",
@@ -2607,9 +2608,11 @@ dependencies = [
  "serde_bytes",
  "sim-core",
  "sim-policy",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -4133,7 +4136,9 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -4147,6 +4152,7 @@ dependencies = [
  "csv",
  "ed25519-dalek 2.2.0",
  "mesh-codec",
+ "mesh-iroh",
  "plotters",
  "rand 0.8.8",
  "rand_chacha",

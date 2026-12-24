@@ -392,4 +392,168 @@ theorem keyring_overlap_strictly_pre_rotation (streamFn : StreamFn) (macFn : Mac
   | some _ => rw [hAct] at hOpen; cases hOpen
   | none => rw [hAct] at hOpen; exact openWithOverlapKeys_sound streamFn macFn ring.activeEpoch currentCheckpoint env plain matchedEpoch ring.overlapKeys hOpen
 
+/-! ### Option A Continuous PQ Gossip Ratchet & ML-KEM-768 Rekey Model (`v0.0.8`) -/
+
+abbrev Byte := Nat
+abbrev Key := Nat
+
+def ratchetSaltBytes : Nat := 20
+def ratchetAadBytes : Nat := 12
+
+/-- 12-byte authenticated associated data: 8-byte LE `epoch` ++ 4-byte LE `step`. -/
+def epochStepAad (epoch step : Nat) : List Byte :=
+  [0, 8, 16, 24, 32, 40, 48, 56].map (fun s => (epoch >>> s) % 256) ++
+  [0, 8, 16, 24].map (fun s => (step >>> s) % 256)
+
+/-- 24-byte Option A ratchet nonce: 4-byte BE `step` ++ 20-byte `salt`. -/
+def encodeRatchetNonce (step : Nat) (salt : List Byte) : List Byte :=
+  [24, 16, 8, 0].map (fun s => (step >>> s) % 256) ++ salt
+
+/-- Symmetric ratchet & PQ rekey generation state inside the fixed 256-byte envelope. -/
+structure RatchetState where
+  epoch : Nat
+  rekeyGen : Nat
+  chainKey : Key
+  floorStep : Nat
+  consumedSteps : List Nat
+  maxSkip : Nat
+  deriving Repr, DecidableEq
+
+/-- Iterated KDF ratchet derivation advancing `k` by `steps` chain steps. -/
+def stepKey (kdf : Key → Nat → Key) (k : Key) : Nat → Key
+  | 0 => k
+  | steps + 1 => kdf (stepKey kdf k steps) steps
+
+/-- Post-quantum rekey transition: mixes `mlkemSharedSecret` into `chainKey`, bumps `rekeyGen`,
+and resets the sliding replay window (`floorStep := 0`, `consumedSteps := []`). -/
+def rekeyMix (mix : Key → Key → Key) (st : RatchetState) (mlkemSharedSecret : Key) : RatchetState :=
+  { st with
+    rekeyGen := st.rekeyGen + 1
+    chainKey := mix st.chainKey mlkemSharedSecret
+    floorStep := 0
+    consumedSteps := [] }
+
+/-- Advance `floor` past any contiguously consumed steps using bounded structural fuel. -/
+def advanceFloor (consumed : List Nat) : Nat → Nat → Nat
+  | floor, 0 => floor
+  | floor, fuel + 1 =>
+      if consumed.contains floor then advanceFloor consumed (floor + 1) fuel
+      else floor
+
+/-- Sliding-window ratchet step acceptance rejecting stale (`< floorStep`), out-of-window
+(`> floorStep + maxSkip`), or already-consumed steps, then recording `step` and advancing `floorStep`. -/
+def acceptRatchetStep (st : RatchetState) (step : Nat) : Option RatchetState :=
+  if step < st.floorStep then none
+  else if st.floorStep + st.maxSkip < step then none
+  else if st.consumedSteps.contains step then none
+  else
+    let consumed' := step :: st.consumedSteps
+    let newFloor := advanceFloor consumed' st.floorStep consumed'.length
+    let pruned := consumed'.filter (fun x => decide (newFloor ≤ x))
+    some { st with floorStep := newFloor, consumedSteps := pruned }
+
+/-- Nonce-agnostic structural header projection for cross-step / cross-rekey 2-safety equivalence. -/
+structure StructuralEnvelopeHeader where
+  version : Nat
+  nonceLen : Nat
+  wireLen : Nat
+  ciphertextLen : Nat
+  deriving Repr, DecidableEq
+
+def BlindedEnvelope.structuralHeader (e : BlindedEnvelope) : StructuralEnvelopeHeader :=
+  { version := e.version, nonceLen := e.nonce.length, wireLen := e.wireLen, ciphertextLen := e.ciphertext.length }
+
+abbrev RatchetMacFn := Key → List Byte → Nat → List Byte → List Byte → List Byte
+
+/-- Seal a plaintext under Option A ratcheting (`encodeRatchetNonce` + 12-byte `epochStepAad` + `stepKey`)
+while preserving the exact 256-byte `BlindedEnvelope` framing and 214-byte max plaintext budget. -/
+def sealRatchetEnvelope (streamFn : StreamFn) (macFn : RatchetMacFn) (kdf : Key → Nat → Key)
+    (st : RatchetState) (step : Nat) (salt plain : List Byte) : Option BlindedEnvelope :=
+  let nonce := encodeRatchetNonce step salt
+  let aad := epochStepAad st.epoch step
+  let msgKey := stepKey kdf st.chainKey step
+  sealEnvelope streamFn (fun k _ v n ct => macFn k aad v n ct) msgKey st.epoch nonce plain
+
+theorem epochStepAad_length (epoch step : Nat) : (epochStepAad epoch step).length = ratchetAadBytes := rfl
+
+theorem encodeRatchetNonce_length (step : Nat) (salt : List Byte) (hSalt : salt.length = ratchetSaltBytes) :
+    (encodeRatchetNonce step salt).length = envelopeNonceBytes := by
+  unfold encodeRatchetNonce; rw [List.length_append, hSalt]; rfl
+
+private theorem decide_le_eq_true {a b : Nat} (h : a ≤ b) : decide (a ≤ b) = true :=
+  match Nat.decLe a b with | isTrue _ => rfl | isFalse hNe => absurd h hNe
+
+/-- **Theorem 6 (`ratchet_consumed_step_rejected`)** — Unconditional single-use replay rejection:
+once `acceptRatchetStep st s = some st'`, replaying `s` against `st'` always returns `none`. -/
+theorem ratchet_consumed_step_rejected (st st' : RatchetState) (s : Nat)
+    (hAcc : acceptRatchetStep st s = some st') :
+    acceptRatchetStep st' s = none := by
+  unfold acceptRatchetStep at hAcc
+  cases hLo : Nat.decLt s st.floorStep with
+  | isTrue h => rw [ite_true_eq h] at hAcc; cases hAcc
+  | isFalse h =>
+      rw [ite_false_eq h] at hAcc
+      cases hHi : Nat.decLt (st.floorStep + st.maxSkip) s with
+      | isTrue h2 => rw [ite_true_eq h2] at hAcc; cases hAcc
+      | isFalse h2 =>
+          rw [ite_false_eq h2] at hAcc
+          cases hDup : st.consumedSteps.contains s with
+          | true => rw [hDup, ite_true_eq rfl] at hAcc; cases hAcc
+          | false =>
+              rw [hDup, ite_false_eq (fun hF => nomatch hF)] at hAcc
+              injection hAcc with hEq; subst hEq
+              unfold acceptRatchetStep; dsimp only
+              generalize advanceFloor (s :: st.consumedSteps) st.floorStep (s :: st.consumedSteps).length = nf
+              cases Nat.decLt s nf with
+              | isTrue _ => rfl
+              | isFalse hNotLt =>
+                  cases Nat.decLt (nf + st.maxSkip) s with
+                  | isTrue _ => rfl
+                  | isFalse _ =>
+                      have hIn : ((s :: st.consumedSteps).filter (fun x => decide (nf ≤ x))).contains s = true := by
+                        change (match decide (nf ≤ s) with
+                          | true => s :: st.consumedSteps.filter _ | false => st.consumedSteps.filter _).contains s = true
+                        rw [decide_le_eq_true (Nat.le_of_not_lt hNotLt)]
+                        change (match s == s with | true => true | false => _) = true
+                        rw [nat_beq_refl s]
+                      rw [hIn]; rfl
+
+/-- **Theorem 7 (`ratchet_rekey_epoch_projection_invariant`)** — 2-safety observational equivalence across
+arbitrary ratchet steps, root epochs, chain keys, and `ML-KEM-768` rekey generations (e.g. `st2 = rekeyMix ...`). -/
+theorem ratchet_rekey_epoch_projection_invariant
+    (streamFn : StreamFn) (macFn : RatchetMacFn) (kdf : Key → Nat → Key)
+    (st1 st2 : RatchetState) (step1 step2 : Nat) (salt1 salt2 p1 p2 : List Byte)
+    (hSalt1 : salt1.length = ratchetSaltBytes) (hSalt2 : salt2.length = ratchetSaltBytes)
+    (hStream : ∀ k n, n.length = envelopeNonceBytes → (streamFn k envelopeVersion n).length = envelopeCiphertextBytes)
+    (hMac : ∀ k aad n ct, aad.length = ratchetAadBytes → n.length = envelopeNonceBytes →
+      ct.length = envelopeCiphertextBytes → (macFn k aad envelopeVersion n ct).length = envelopeTagBytes)
+    (hp1Lo : 1 ≤ p1.length) (hp1Hi : p1.length ≤ envelopeMaxPlaintextBytes)
+    (hp2Lo : 1 ≤ p2.length) (hp2Hi : p2.length ≤ envelopeMaxPlaintextBytes) :
+    ∃ e1 e2 : BlindedEnvelope,
+      sealRatchetEnvelope streamFn macFn kdf st1 step1 salt1 p1 = some e1 ∧
+      sealRatchetEnvelope streamFn macFn kdf st2 step2 salt2 p2 = some e2 ∧
+      e1.structuralHeader = e2.structuralHeader ∧
+      e1.publicHeader.version = e2.publicHeader.version ∧
+      e1.publicHeader.version = envelopeVersion ∧
+      e1.publicHeader.wireLen = e2.publicHeader.wireLen ∧
+      e1.publicHeader.wireLen = envelopeWireBytes ∧
+      e1.publicHeader.ciphertextLen = e2.publicHeader.ciphertextLen ∧
+      e1.publicHeader.ciphertextLen = envelopeCiphertextBytes ∧
+      e1.publicHeader.nonce.length = e2.publicHeader.nonce.length ∧
+      e1.publicHeader.nonce.length = envelopeNonceBytes ∧
+      (step1 = step2 → salt1 = salt2 → e1.publicHeader = e2.publicHeader) := by
+  have hN1 : (encodeRatchetNonce step1 salt1).length = envelopeNonceBytes := encodeRatchetNonce_length step1 salt1 hSalt1
+  have hN2 : (encodeRatchetNonce step2 salt2).length = envelopeNonceBytes := encodeRatchetNonce_length step2 salt2 hSalt2
+  let ⟨hS1, hC1, hW1⟩ := sealEnvelope_of_valid streamFn
+    (fun k _ v n ct => macFn k (epochStepAad st1.epoch step1) v n ct)
+    (stepKey kdf st1.chainKey step1) st1.epoch (encodeRatchetNonce step1 salt1) p1
+    hN1 (hStream _ _ hN1) (fun ct hCt => hMac _ _ _ ct (epochStepAad_length st1.epoch step1) hN1 hCt) hp1Lo hp1Hi
+  let ⟨hS2, hC2, hW2⟩ := sealEnvelope_of_valid streamFn
+    (fun k _ v n ct => macFn k (epochStepAad st2.epoch step2) v n ct)
+    (stepKey kdf st2.chainKey step2) st2.epoch (encodeRatchetNonce step2 salt2) p2
+    hN2 (hStream _ _ hN2) (fun ct hCt => hMac _ _ _ ct (epochStepAad_length st2.epoch step2) hN2 hCt) hp2Lo hp2Hi
+  refine ⟨_, _, hS1, hS2, ?_, rfl, rfl, hW1.trans hW2.symm, hW1, hC1.trans hC2.symm, hC1, hN1.trans hN2.symm, hN1, ?_⟩
+  · unfold BlindedEnvelope.structuralHeader; rw [hN1, hN2, hW1, hW2, hC1, hC2]
+  · intro hStep hSalt; subst hStep; subst hSalt; unfold BlindedEnvelope.publicHeader; rw [hW1, hW2, hC1, hC2]
+
 end DaemonSpec

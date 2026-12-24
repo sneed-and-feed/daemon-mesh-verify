@@ -31,6 +31,9 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "pq-mldsa")]
+use subtle::Choice;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[cfg(feature = "pq-mldsa")]
 use fips204::ml_dsa_44;
@@ -40,7 +43,7 @@ use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use crate::cbor::{cbor_bytes_vec, cbor_bytes32, cbor_bytes64};
 use crate::crypto::{
     Cid, CryptoError, DOMAIN_ROOT_SUCCESSOR, DaemonKeypair, blake3_cid,
-    compute_successor_commitment, signing_transcript, verify_ed25519,
+    compute_successor_commitment, ct_eq_bytes, signing_transcript, verify_ed25519,
 };
 use crate::types::Did;
 
@@ -494,14 +497,56 @@ enum AgileSecretKey {
     },
 }
 
+impl AgileSecretKey {
+    fn zeroize_secrets(&mut self) {
+        match self {
+            Self::Ed25519 { keypair } => {
+                keypair.zeroize_secrets();
+            }
+            #[cfg(feature = "pq-mldsa")]
+            Self::MlDsa44 { seed, sk, .. } => {
+                seed.zeroize();
+                sk.zeroize();
+            }
+            #[cfg(feature = "pq-mldsa")]
+            Self::HybridEd25519MlDsa44 {
+                seed,
+                ed_keypair,
+                ml_sk,
+                ..
+            } => {
+                seed.zeroize();
+                ed_keypair.zeroize_secrets();
+                ml_sk.zeroize();
+            }
+        }
+    }
+}
+
+impl Drop for AgileSecretKey {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+impl ZeroizeOnDrop for AgileSecretKey {}
+
 /// Deterministic crypto-agile signing identity supporting `Ed25519`, `MlDsa44`, and
-/// `HybridEd25519MlDsa44` with zero OS RNG syscalls.
+/// `HybridEd25519MlDsa44` with zero OS RNG syscalls and automatic `ZeroizeOnDrop`.
 #[derive(Clone)]
 pub struct AgileKeypair {
     did: Did,
     alg: SigAlg,
     inner: AgileSecretKey,
 }
+
+impl Drop for AgileKeypair {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+impl ZeroizeOnDrop for AgileKeypair {}
 
 impl fmt::Debug for AgileKeypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -513,25 +558,34 @@ impl fmt::Debug for AgileKeypair {
 }
 
 impl AgileKeypair {
+    /// Explicitly scrub all secret key material held by this keypair.
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.inner.zeroize_secrets();
+        self.did = 0;
+    }
+
     /// Construct a deterministic `AgileKeypair` from `(did, alg, seed)`.
     ///
     /// For `SigAlg::Ed25519`, produces the exact same key as `DaemonKeypair::from_seed(did, seed)`.
     /// Returns `Err(CryptoError::UnsupportedAlgorithm)` for `MlDsa44` / `HybridEd25519MlDsa44`
     /// when built without the `pq-mldsa` feature.
-    pub fn from_seed(did: Did, alg: SigAlg, seed: [u8; 32]) -> Result<Self, CryptoError> {
+    pub fn from_seed(did: Did, alg: SigAlg, mut seed: [u8; 32]) -> Result<Self, CryptoError> {
         match alg {
-            SigAlg::Ed25519 => Ok(Self {
-                did,
-                alg,
-                inner: AgileSecretKey::Ed25519 {
-                    keypair: DaemonKeypair::from_seed(did, seed),
-                },
-            }),
+            SigAlg::Ed25519 => {
+                let keypair = DaemonKeypair::from_seed(did, seed);
+                seed.zeroize();
+                Ok(Self {
+                    did,
+                    alg,
+                    inner: AgileSecretKey::Ed25519 { keypair },
+                })
+            }
             SigAlg::MlDsa44 => {
                 #[cfg(feature = "pq-mldsa")]
                 {
-                    let ml_seed = derive_subseed(DOMAIN_KEYGEN_MLDSA44, did, &seed);
+                    let mut ml_seed = derive_subseed(DOMAIN_KEYGEN_MLDSA44, did, &seed);
                     let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&ml_seed);
+                    ml_seed.zeroize();
                     let pk_bytes = pk.into_bytes().to_vec();
                     Ok(Self {
                         did,
@@ -545,17 +599,20 @@ impl AgileKeypair {
                 }
                 #[cfg(not(feature = "pq-mldsa"))]
                 {
-                    let _ = (did, seed);
+                    seed.zeroize();
+                    let _ = did;
                     Err(CryptoError::UnsupportedAlgorithm(SigAlg::MlDsa44))
                 }
             }
             SigAlg::HybridEd25519MlDsa44 => {
                 #[cfg(feature = "pq-mldsa")]
                 {
-                    let ed_seed = derive_subseed(DOMAIN_KEYGEN_HYBRID_ED25519, did, &seed);
-                    let ml_seed = derive_subseed(DOMAIN_KEYGEN_HYBRID_MLDSA44, did, &seed);
+                    let mut ed_seed = derive_subseed(DOMAIN_KEYGEN_HYBRID_ED25519, did, &seed);
+                    let mut ml_seed = derive_subseed(DOMAIN_KEYGEN_HYBRID_MLDSA44, did, &seed);
                     let ed_keypair = DaemonKeypair::from_seed(did, ed_seed);
+                    ed_seed.zeroize();
                     let (ml_pk, ml_sk) = ml_dsa_44::KG::keygen_from_seed(&ml_seed);
+                    ml_seed.zeroize();
                     let ml_pk_bytes = ml_pk.into_bytes().to_vec();
                     Ok(Self {
                         did,
@@ -570,7 +627,8 @@ impl AgileKeypair {
                 }
                 #[cfg(not(feature = "pq-mldsa"))]
                 {
-                    let _ = (did, seed);
+                    seed.zeroize();
+                    let _ = did;
                     Err(CryptoError::UnsupportedAlgorithm(
                         SigAlg::HybridEd25519MlDsa44,
                     ))
@@ -584,7 +642,9 @@ impl AgileKeypair {
         let mut rng = ChaCha8Rng::seed_from_u64(seed ^ did.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut raw_seed = [0u8; 32];
         rng.fill_bytes(&mut raw_seed);
-        Self::from_seed(did, alg, raw_seed)
+        let res = Self::from_seed(did, alg, raw_seed);
+        raw_seed.zeroize();
+        res
     }
 
     #[must_use]
@@ -646,11 +706,12 @@ impl AgileKeypair {
             #[cfg(feature = "pq-mldsa")]
             AgileSecretKey::MlDsa44 { seed, sk, .. } => {
                 let transcript = signing_transcript(domain, cid, body_cbor);
-                let hedge = derive_hedge_seed(seed, domain, cid.as_bytes(), body_cbor);
-                let sig = sk
+                let mut hedge = derive_hedge_seed(seed, domain, cid.as_bytes(), body_cbor);
+                let sig_res = sk
                     .try_sign_with_seed(&hedge, &transcript, CTX_ML_DSA_44)
-                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()))?;
-                Ok(SignatureMaterial::MlDsa44(sig.to_vec()))
+                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()));
+                hedge.zeroize();
+                Ok(SignatureMaterial::MlDsa44(sig_res?.to_vec()))
             }
             #[cfg(feature = "pq-mldsa")]
             AgileSecretKey::HybridEd25519MlDsa44 {
@@ -662,13 +723,14 @@ impl AgileKeypair {
                 let transcript = signing_transcript(domain, cid, body_cbor);
                 let ed_msg = hybrid_ed25519_message(&transcript);
                 let ed_sig = ed_keypair.sign_raw_transcript(&ed_msg);
-                let hedge = derive_hedge_seed(seed, domain, cid.as_bytes(), body_cbor);
-                let ml_sig = ml_sk
+                let mut hedge = derive_hedge_seed(seed, domain, cid.as_bytes(), body_cbor);
+                let ml_sig_res = ml_sk
                     .try_sign_with_seed(&hedge, &transcript, CTX_HYBRID_ML_DSA_44)
-                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()))?;
+                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()));
+                hedge.zeroize();
                 Ok(SignatureMaterial::HybridEd25519MlDsa44 {
                     ed25519: ed_sig,
-                    ml_dsa_44: ml_sig.to_vec(),
+                    ml_dsa_44: ml_sig_res?.to_vec(),
                 })
             }
         }
@@ -683,11 +745,12 @@ impl AgileKeypair {
             )),
             #[cfg(feature = "pq-mldsa")]
             AgileSecretKey::MlDsa44 { seed, sk, .. } => {
-                let hedge = derive_hedge_seed(seed, domain, b"raw", msg);
-                let sig = sk
+                let mut hedge = derive_hedge_seed(seed, domain, b"raw", msg);
+                let sig_res = sk
                     .try_sign_with_seed(&hedge, &transcript, CTX_ML_DSA_44)
-                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()))?;
-                Ok(SignatureMaterial::MlDsa44(sig.to_vec()))
+                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()));
+                hedge.zeroize();
+                Ok(SignatureMaterial::MlDsa44(sig_res?.to_vec()))
             }
             #[cfg(feature = "pq-mldsa")]
             AgileSecretKey::HybridEd25519MlDsa44 {
@@ -698,13 +761,14 @@ impl AgileKeypair {
             } => {
                 let ed_msg = hybrid_ed25519_message(&transcript);
                 let ed_sig = ed_keypair.sign_raw_transcript(&ed_msg);
-                let hedge = derive_hedge_seed(seed, domain, b"raw", msg);
-                let ml_sig = ml_sk
+                let mut hedge = derive_hedge_seed(seed, domain, b"raw", msg);
+                let ml_sig_res = ml_sk
                     .try_sign_with_seed(&hedge, &transcript, CTX_HYBRID_ML_DSA_44)
-                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()))?;
+                    .map_err(|e| CryptoError::SigningFailed(e.to_owned()));
+                hedge.zeroize();
                 Ok(SignatureMaterial::HybridEd25519MlDsa44 {
                     ed25519: ed_sig,
-                    ml_dsa_44: ml_sig.to_vec(),
+                    ml_dsa_44: ml_sig_res?.to_vec(),
                 })
             }
         }
@@ -854,6 +918,44 @@ fn verify_mldsa44_transcript(
     }
 }
 
+#[cfg(feature = "pq-mldsa")]
+pub(crate) fn verify_hybrid_pair_choices(
+    ed_pk: &[u8; ED25519_PK_BYTES],
+    ml_pk: &[u8],
+    transcript: &[u8],
+    ed_sig: &[u8; ED25519_SIG_BYTES],
+    ml_sig: &[u8],
+) -> Result<(Choice, Choice), CryptoError> {
+    let vk = VerifyingKey::from_bytes(ed_pk)
+        .map_err(|e| CryptoError::InvalidVerifyingKey(e.to_string()))?;
+    let pk_arr: [u8; ML_DSA_44_PK_BYTES] = ml_pk.try_into().map_err(|_| {
+        CryptoError::InvalidPublicKeyMaterial(format!(
+            "ML-DSA-44 public key must be {ML_DSA_44_PK_BYTES} bytes, got {}",
+            ml_pk.len()
+        ))
+    })?;
+    let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = ml_sig.try_into().map_err(|_| {
+        CryptoError::InvalidSignatureMaterial(format!(
+            "ML-DSA-44 signature must be {ML_DSA_44_SIG_BYTES} bytes, got {}",
+            ml_sig.len()
+        ))
+    })?;
+    let parsed_ml_pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|e| CryptoError::InvalidPublicKeyMaterial(e.to_owned()))?;
+
+    // Strictly non-short-circuiting AND-combiner: ALWAYS execute BOTH Ed25519 and ML-DSA-44
+    // verifications unconditionally and combine their `subtle::Choice` outcomes with `&`.
+    let ed_msg = hybrid_ed25519_message(transcript);
+    let parsed_ed_sig = Signature::from_bytes(ed_sig);
+    let ed_ok = Choice::from(u8::from(vk.verify(&ed_msg, &parsed_ed_sig).is_ok()));
+    let ml_ok = Choice::from(u8::from(parsed_ml_pk.verify(
+        transcript,
+        &sig_arr,
+        CTX_HYBRID_ML_DSA_44,
+    )));
+    Ok((ed_ok, ml_ok))
+}
+
 fn verify_hybrid_transcript(
     ed_pk: &[u8; ED25519_PK_BYTES],
     ml_pk: &[u8],
@@ -864,14 +966,13 @@ fn verify_hybrid_transcript(
 ) -> Result<(), CryptoError> {
     #[cfg(feature = "pq-mldsa")]
     {
-        let vk = VerifyingKey::from_bytes(ed_pk)
-            .map_err(|e| CryptoError::InvalidVerifyingKey(e.to_string()))?;
-        let ed_msg = hybrid_ed25519_message(transcript);
-        let parsed_ed_sig = Signature::from_bytes(ed_sig);
-        // Strict AND-combiner: both Ed25519 and ML-DSA-44 must succeed.
-        vk.verify(&ed_msg, &parsed_ed_sig)
-            .map_err(|_| CryptoError::InvalidSignature(did))?;
-        verify_mldsa44_transcript(ml_pk, did, transcript, ml_sig, true)
+        let (ed_ok, ml_ok) = verify_hybrid_pair_choices(ed_pk, ml_pk, transcript, ed_sig, ml_sig)?;
+        let both_ok = ed_ok & ml_ok;
+        if bool::from(both_ok) {
+            Ok(())
+        } else {
+            Err(CryptoError::InvalidSignature(did))
+        }
     }
     #[cfg(not(feature = "pq-mldsa"))]
     {
@@ -899,7 +1000,10 @@ pub fn compute_successor_commitment_agile(pk: &PublicKeyMaterial) -> Cid {
 /// Verify that a validated `pk` opens a non-zero pre-committed successor `commitment`.
 #[must_use]
 pub fn verify_successor_commitment_agile(commitment: &Cid, pk: &PublicKeyMaterial) -> bool {
-    commitment.0 != [0u8; 32]
+    !ct_eq_bytes(commitment.as_bytes(), &[0u8; 32])
         && pk.validate().is_ok()
-        && compute_successor_commitment_agile(pk) == *commitment
+        && ct_eq_bytes(
+            compute_successor_commitment_agile(pk).as_bytes(),
+            commitment.as_bytes(),
+        )
 }

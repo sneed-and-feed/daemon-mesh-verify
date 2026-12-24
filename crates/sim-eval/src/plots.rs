@@ -30,7 +30,7 @@ pub enum PlotError {
     Render(String),
 }
 
-/// Generate all five deterministic SVG charts into `<out_dir>/charts/`.
+/// Generate all six deterministic SVG charts into `<out_dir>/charts/`.
 pub fn generate_all_charts(out_dir: &Path, report: &FullEvalReport) -> Result<(), PlotError> {
     let charts_dir = out_dir.join("charts");
     fs::create_dir_all(&charts_dir)?;
@@ -55,6 +55,12 @@ pub fn generate_all_charts(out_dir: &Path, report: &FullEvalReport) -> Result<()
 
     let root_svg = render_root_recovery_svg(report)?;
     fs::write(charts_dir.join("root_recovery.svg"), root_svg.as_bytes())?;
+
+    let radio_svg = render_radio_link_budget_svg(report)?;
+    fs::write(
+        charts_dir.join("radio_link_budget.svg"),
+        radio_svg.as_bytes(),
+    )?;
 
     Ok(())
 }
@@ -706,6 +712,199 @@ fn render_root_recovery_svg(report: &FullEvalReport) -> Result<String, PlotError
             .background_style(WHITE.mix(0.85))
             .border_style(BLACK)
             .position(SeriesLabelPosition::LowerLeft)
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        root.present()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+    }
+    Ok(svg)
+}
+
+/// Render `radio_link_budget.svg`: side-by-side BLE 5.x vs. IEEE 802.15.4z HPRF UWB
+/// transfer latency (log10 us vs. 5 ms witness RTT budget) and PDU fragmentation across
+/// the 7 standard v0.0.8 ClassicBle / PostQuantum / witness workloads.
+fn render_radio_link_budget_svg(report: &FullEvalReport) -> Result<String, PlotError> {
+    let mut svg = String::new();
+    {
+        let root = SVGBackend::with_string(&mut svg, (1280, 560)).into_drawing_area();
+        root.fill(&WHITE)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        let (left, right) = root.split_horizontally(640);
+
+        let workloads = [
+            ("witness_echo_128b", "Wit 128B"),
+            ("classic_ble_gossip_256b", "Gossip 256B"),
+            ("classic_ble_warm_640b", "Warm 640B"),
+            ("classic_ble_cold_1280b", "Cold 1280B"),
+            ("pq_cid_announce_256b", "PQ-Ann 256B"),
+            ("pq_warm_8192b", "PQ-W 8KiB"),
+            ("pq_cold_16384b", "PQ-C 16KiB"),
+        ];
+
+        let profile_specs = [
+            (
+                "Ble5ExtAdv",
+                "BLE 5 ExtAdv (255B, 1M)",
+                RGBColor(214, 39, 40),
+            ),
+            (
+                "Ble5Gatt244",
+                "BLE 5 GATT-244 (15ms CI)",
+                RGBColor(255, 127, 14),
+            ),
+            (
+                "Ble5Gatt495",
+                "BLE 5 GATT-495 (7.5ms CI)",
+                RGBColor(31, 119, 180),
+            ),
+            (
+                "Uwb802154zHprf",
+                "802.15.4z HPRF UWB (1023B, 27.2M)",
+                RGBColor(44, 160, 44),
+            ),
+        ];
+
+        // Left panel: log10(Expected Latency in us) across the 7 workloads.
+        let mut left_chart = ChartBuilder::on(&left)
+            .caption(
+                "BLE 5.x vs. 802.15.4z UWB Expected Transfer Latency (log10 us)",
+                ("sans-serif", 16),
+            )
+            .margin(18)
+            .x_label_area_size(52)
+            .y_label_area_size(64)
+            .build_cartesian_2d(-0.3_f64..6.3_f64, 1.5_f64..6.2_f64)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        left_chart
+            .configure_mesh()
+            .x_labels(7)
+            .x_label_formatter(&|x| {
+                let idx = x.round() as isize;
+                if (0..workloads.len() as isize).contains(&idx) && (x - idx as f64).abs() < 0.25 {
+                    workloads[idx as usize].1.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+            .x_desc("Protocol Workload (ClassicBle vs. PostQuantum Fixed Cells)")
+            .y_desc("log10(Expected Latency us)")
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        // 5 ms (5,000 us) witness RTT ceiling reference line.
+        let rtt_log10 = 5_000.0_f64.log10();
+        left_chart
+            .draw_series(LineSeries::new(
+                vec![(-0.3, rtt_log10), (6.3, rtt_log10)],
+                BLACK.mix(0.6).stroke_width(2),
+            ))
+            .map_err(|e| PlotError::Render(e.to_string()))?
+            .label("5 ms Witness RTT Budget (3.70)")
+            .legend(|(x, y)| {
+                PathElement::new(vec![(x, y), (x + 20, y)], BLACK.mix(0.6).stroke_width(2))
+            });
+
+        for (profile, label, color) in profile_specs {
+            let pts: Vec<(f64, f64)> = workloads
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (wl, _))| {
+                    report
+                        .radio_link_budget
+                        .iter()
+                        .find(|r| r.profile_name == profile && r.workload_name == *wl)
+                        .map(|r| {
+                            let y = (r.expected_latency_us.max(1) as f64)
+                                .log10()
+                                .clamp(1.5, 6.2);
+                            (idx as f64, y)
+                        })
+                })
+                .collect();
+
+            left_chart
+                .draw_series(LineSeries::new(pts.clone(), color.stroke_width(3)))
+                .map_err(|e| PlotError::Render(e.to_string()))?
+                .label(label)
+                .legend(move |(x, y)| {
+                    PathElement::new(vec![(x, y), (x + 20, y)], color.stroke_width(3))
+                });
+
+            left_chart
+                .draw_series(pts.into_iter().map(|p| Circle::new(p, 4, color.filled())))
+                .map_err(|e| PlotError::Render(e.to_string()))?;
+        }
+
+        left_chart
+            .configure_series_labels()
+            .background_style(WHITE.mix(0.85))
+            .border_style(BLACK)
+            .position(SeriesLabelPosition::UpperLeft)
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        // Right panel: PDU Fragmentation Count across the 7 workloads.
+        let mut right_chart = ChartBuilder::on(&right)
+            .caption(
+                "Link-Layer PDU Fragmentation Count per Frame (ClassicBle vs. PQ)",
+                ("sans-serif", 16),
+            )
+            .margin(18)
+            .x_label_area_size(52)
+            .y_label_area_size(64)
+            .build_cartesian_2d(-0.3_f64..6.3_f64, 0.0_f64..72.0_f64)
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        right_chart
+            .configure_mesh()
+            .x_labels(7)
+            .x_label_formatter(&|x| {
+                let idx = x.round() as isize;
+                if (0..workloads.len() as isize).contains(&idx) && (x - idx as f64).abs() < 0.25 {
+                    workloads[idx as usize].1.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+            .x_desc("Protocol Workload (ClassicBle vs. PostQuantum Fixed Cells)")
+            .y_desc("Link-Layer PDU Count per Frame")
+            .draw()
+            .map_err(|e| PlotError::Render(e.to_string()))?;
+
+        for (profile, label, color) in profile_specs {
+            let pts: Vec<(f64, f64)> = workloads
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (wl, _))| {
+                    report
+                        .radio_link_budget
+                        .iter()
+                        .find(|r| r.profile_name == profile && r.workload_name == *wl)
+                        .map(|r| (idx as f64, (r.pdu_count as f64).clamp(0.0, 72.0)))
+                })
+                .collect();
+
+            right_chart
+                .draw_series(LineSeries::new(pts.clone(), color.stroke_width(3)))
+                .map_err(|e| PlotError::Render(e.to_string()))?
+                .label(label)
+                .legend(move |(x, y)| {
+                    PathElement::new(vec![(x, y), (x + 20, y)], color.stroke_width(3))
+                });
+
+            right_chart
+                .draw_series(pts.into_iter().map(|p| Circle::new(p, 4, color.filled())))
+                .map_err(|e| PlotError::Render(e.to_string()))?;
+        }
+
+        right_chart
+            .configure_series_labels()
+            .background_style(WHITE.mix(0.85))
+            .border_style(BLACK)
+            .position(SeriesLabelPosition::UpperLeft)
             .draw()
             .map_err(|e| PlotError::Render(e.to_string()))?;
 

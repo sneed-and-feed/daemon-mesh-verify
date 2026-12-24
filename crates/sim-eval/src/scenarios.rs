@@ -166,6 +166,7 @@ pub struct FullEvalReport {
     pub root_recovery: Vec<RootRecoveryRow>,
     pub latency_and_bytes: Vec<LatencyAndBytesRow>,
     pub latency_cdfs: Vec<LatencyDistribution>,
+    pub radio_link_budget: Vec<sim_channel::FrameTransferMetrics>,
     pub incidents: Vec<IncidentTraceRecord>,
 }
 
@@ -3098,6 +3099,8 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
             .then_with(|| a.incident_kind.cmp(&b.incident_kind))
     });
 
+    let radio_link_budget = sim_channel::default_v008_radio_budget_suite();
+
     FullEvalReport {
         fault_matrix,
         revocation_pareto,
@@ -3106,6 +3109,7 @@ pub fn run_full_evaluation(base_seed: u64, seed_count: usize) -> FullEvalReport 
         root_recovery,
         latency_and_bytes,
         latency_cdfs,
+        radio_link_budget,
         incidents,
     }
 }

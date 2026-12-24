@@ -28,23 +28,32 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::{Gossip, TopicId};
 use mesh_codec::envelope::{
-    BlindedEnvelopeFrame, EnvelopeCodecError, epoch_aad_bytes, open_with_primitives,
-    seal_with_primitives,
+    BlindedEnvelopeFrame, EnvelopeCodecError, ct_eq_16, epoch_aad_bytes, pad_plaintext,
+    seal_with_primitives, unpad_plaintext,
 };
 use mesh_codec::gossip_codec::{CompactGossipDelta, GossipCodecError};
+#[cfg(feature = "pq-mldsa")]
+use ml_kem::{
+    B32, Ciphertext, Decapsulate, DecapsulationKey, EncapsulationKey, Key, KeyExport, MlKem768,
+    Seed,
+};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "pq-mldsa")]
+use sim_core::{AgileKeypair, SignatureMaterial, SignerBackend, verify_agile_raw};
 use sim_core::{
     Cid, CryptoError, DaemonKeypair, Did, FaultEvidence, Hash, KeyRegistry, NodeState,
     RecoveryVetoBody, RevocationBody, RootFaultEvidence, SignedRecoveryVeto, SignedRevocation,
     Timestamp, WireError, blake3_cid, from_dag_cbor, merge_equivocators, merge_revocations,
     to_dag_cbor, verify_ed25519,
 };
+use subtle::{Choice, ConditionallySelectable};
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, warn};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::cache::CidCache;
 use crate::enrollment::RootTrustManifest;
@@ -55,13 +64,15 @@ use crate::wire::MAX_FRAME_BYTES;
 
 pub use mesh_codec::envelope::{
     BLINDED_GOSSIP_CIPHERTEXT_BYTES, BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
-    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
-    BLINDED_GOSSIP_WIRE_BYTES,
+    BLINDED_GOSSIP_NONCE_BYTES, BLINDED_GOSSIP_RATCHET_AAD_BYTES,
+    BLINDED_GOSSIP_RATCHET_SALT_BYTES, BLINDED_GOSSIP_TAG_BYTES, BLINDED_GOSSIP_VERSION,
+    BLINDED_GOSSIP_WIRE_BYTES, encode_ratchet_nonce, epoch_step_aad_bytes,
+    extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
 };
 pub use mesh_codec::gossip_codec::{
-    CID_ANNOUNCE_KIND_FAULT, CID_ANNOUNCE_KIND_KEY_ROTATION, CID_ANNOUNCE_KIND_RECOVERY_VETO,
-    CID_ANNOUNCE_KIND_REVOCATION, CID_ANNOUNCE_KIND_ROOT_FAULT, CID_ANNOUNCE_KIND_ROOT_MANIFEST,
-    DELTA_TAG_CID_ANNOUNCE,
+    CID_ANNOUNCE_KIND_FAULT, CID_ANNOUNCE_KIND_GOSSIP_REKEY, CID_ANNOUNCE_KIND_KEY_ROTATION,
+    CID_ANNOUNCE_KIND_RECOVERY_VETO, CID_ANNOUNCE_KIND_REVOCATION, CID_ANNOUNCE_KIND_ROOT_FAULT,
+    CID_ANNOUNCE_KIND_ROOT_MANIFEST, DELTA_TAG_CID_ANNOUNCE,
 };
 
 /// ALPN identifier for bounded on-demand QUIC fetch of `0x06 CidAnnounce` PQ artifacts.
@@ -98,6 +109,39 @@ const DOMAIN_GOSSIP_MAC: &str = "daemon-mesh/gossip-mac/v1";
 
 /// Domain separation context for per-node unique 24-byte gossip nonces.
 const DOMAIN_GOSSIP_NONCE: &str = "daemon-mesh/gossip-nonce/v1";
+
+/// Maximum bounded out-of-order skipped ratchet steps cached in `GossipKeyRing`.
+pub const MAX_RATCHET_SKIP: u32 = 32;
+
+/// Domain separation context for advancing the forward-secret symmetric gossip ratchet chain key.
+pub const DOMAIN_GOSSIP_RATCHET: &str = "daemon-mesh/gossip-ratchet/v1";
+
+/// Domain separation context for mixing FIPS 203 ML-KEM-768 shared secrets into `GossipKeyRing`
+/// and signing `GossipRekeyBundle` payloads.
+pub const DOMAIN_GOSSIP_PQ_REKEY: &str = "daemon-mesh/gossip-pq-rekey/v1";
+
+const DOMAIN_GOSSIP_RATCHET_ENC: &str = "daemon-mesh/gossip-ratchet-enc/v1";
+const DOMAIN_GOSSIP_RATCHET_MAC: &str = "daemon-mesh/gossip-ratchet-mac/v1";
+
+#[cfg(feature = "pq-mldsa")]
+const DOMAIN_GOSSIP_PQ_REKEY_SEED: &str = "daemon-mesh/gossip-pq-rekey-seed/v1";
+#[cfg(feature = "pq-mldsa")]
+const DOMAIN_GOSSIP_PQ_REKEY_WRAP_ENC: &str = "daemon-mesh/gossip-pq-rekey-wrap-enc/v1";
+#[cfg(feature = "pq-mldsa")]
+const DOMAIN_GOSSIP_PQ_REKEY_WRAP_MAC: &str = "daemon-mesh/gossip-pq-rekey-wrap-mac/v1";
+
+/// FIPS 203 ML-KEM-768 decapsulation seed size in bytes.
+#[cfg(feature = "pq-mldsa")]
+pub const MLKEM768_SEED_BYTES: usize = 64;
+/// FIPS 203 ML-KEM-768 encapsulation (public) key size in bytes.
+#[cfg(feature = "pq-mldsa")]
+pub const MLKEM768_ENCAP_KEY_BYTES: usize = 1_184;
+/// FIPS 203 ML-KEM-768 ciphertext size in bytes.
+#[cfg(feature = "pq-mldsa")]
+pub const MLKEM768_CIPHERTEXT_BYTES: usize = 1_088;
+/// FIPS 203 ML-KEM-768 shared secret size in bytes.
+#[cfg(feature = "pq-mldsa")]
+pub const MLKEM768_SHARED_SECRET_BYTES: usize = 32;
 
 /// Strict upper bound on retained previous `mesh_gossip_key`s in `GossipKeyRing`
 /// (active key + at most 1 previous overlap key).
@@ -143,6 +187,23 @@ pub enum GossipError {
         "previous overlap key may only decrypt pre-rotation envelopes (delta epoch {delta_epoch} >= active epoch {active_epoch})"
     )]
     PreRotationOverlapViolation { delta_epoch: u64, active_epoch: u64 },
+    #[error(
+        "ratchet envelope replay or out-of-window step {step} (valid window [{recv_floor}..={max_step}])"
+    )]
+    RatchetReplayOrOutOfWindow {
+        step: u32,
+        recv_floor: u32,
+        max_step: u32,
+    },
+    #[error(
+        "gossip PQ rekey generation {candidate_gen} must strictly exceed current generation {current_gen}"
+    )]
+    NonMonotonicRekeyGen {
+        candidate_gen: u64,
+        current_gen: u64,
+    },
+    #[error("gossip ML-KEM-768 rekey error: {0}")]
+    PqRekey(String),
     #[error("malformed blinded gossip plaintext: {0}")]
     MalformedPlaintext(String),
     #[error("bounded QUIC artifact fetch failed: {0}")]
@@ -391,7 +452,10 @@ pub async fn fetch_artifact_over_quic(
 }
 
 /// Entry retained in the bounded gossip key overlap ring after an owner-root rotation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Implements `Zeroize` + `ZeroizeOnDrop` so retired symmetric keys are wiped from memory
+/// immediately on eviction, pruning, or drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlapKeyEntry {
     pub root_epoch: u64,
     pub key: [u8; 32],
@@ -400,13 +464,29 @@ pub struct OverlapKeyEntry {
     pub valid_until_checkpoint_epoch: u64,
 }
 
-/// Bounded ring of symmetric `mesh_gossip_key`s supporting seamless owner-root rotation.
+impl Zeroize for OverlapKeyEntry {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for OverlapKeyEntry {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OverlapKeyEntry {}
+
+/// Bounded ring of symmetric `mesh_gossip_key`s supporting seamless owner-root rotation,
+/// Option A forward-secret symmetric hash-chain ratcheting (exact 256 B wire envelopes),
+/// and FIPS 203 `ML-KEM-768` post-compromise security (PCS) re-keying.
 ///
-/// Outgoing envelopes are ALWAYS sealed under `(active_epoch, active_key)` with `active_epoch`
-/// bound as Associated Data inside the keyed BLAKE3-MAC. Incoming envelopes try
-/// `(active_epoch, active_key)` first, then any non-expired previous `(root_epoch, key)` entry
-/// in `overlap_keys` (bounded to `MAX_GOSSIP_OVERLAP_KEYS`) strictly for pre-rotation deltas.
-/// Once expired or evicted by a subsequent rotation, retired keys fail authentication fail-closed.
+/// Outgoing non-ratcheted envelopes are sealed under `(active_epoch, active_key)` with
+/// 8-byte `active_epoch` AAD. Outgoing ratcheted envelopes are sealed via
+/// [`Self::seal_ratcheted_envelope`] using 12-byte `(active_epoch, step)` AAD and
+/// `encode_ratchet_nonce(step, salt)`, advancing `send_chain_key` and zeroizing previous
+/// chain/step keys immediately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GossipKeyRing {
     active_epoch: u64,
@@ -414,6 +494,62 @@ pub struct GossipKeyRing {
     overlap_keys: Vec<OverlapKeyEntry>,
     max_overlap_keys: usize,
     overlap_window_epochs: u64,
+    send_chain_key: [u8; 32],
+    send_step: u32,
+    recv_chain_key: [u8; 32],
+    recv_chain_step: u32,
+    recv_floor: u32,
+    consumed_steps: BTreeSet<u32>,
+    skipped_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
+    rekey_gen: u64,
+}
+
+impl Zeroize for GossipKeyRing {
+    fn zeroize(&mut self) {
+        self.active_key.zeroize();
+        self.send_chain_key.zeroize();
+        self.recv_chain_key.zeroize();
+        for entry in &mut self.overlap_keys {
+            entry.zeroize();
+        }
+        self.overlap_keys.clear();
+        for key in self.skipped_keys.values_mut() {
+            key.zeroize();
+        }
+        self.skipped_keys.clear();
+        self.consumed_steps.clear();
+    }
+}
+
+impl Drop for GossipKeyRing {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for GossipKeyRing {}
+
+fn kdf_ratchet(chain_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_RATCHET, chain_key))
+}
+
+fn derive_ratchet_step_subkeys(
+    step_chain_key: &[u8; 32],
+    step: u32,
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let mut material = Zeroizing::new([0u8; 36]);
+    material[..32].copy_from_slice(step_chain_key);
+    material[32..].copy_from_slice(&step.to_le_bytes());
+    let enc = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_RATCHET_ENC, &*material));
+    let mac = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_RATCHET_MAC, &*material));
+    (enc, mac)
+}
+
+fn kdf_pq_rekey(old_key: &[u8; 32], mlkem_shared_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(old_key);
+    ikm[32..].copy_from_slice(mlkem_shared_secret);
+    Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_PQ_REKEY, &*ikm))
 }
 
 impl GossipKeyRing {
@@ -427,6 +563,14 @@ impl GossipKeyRing {
             overlap_keys: Vec::new(),
             max_overlap_keys: MAX_GOSSIP_OVERLAP_KEYS,
             overlap_window_epochs: DEFAULT_GOSSIP_KEY_OVERLAP_EPOCHS,
+            send_chain_key: initial_key,
+            send_step: 0,
+            recv_chain_key: initial_key,
+            recv_chain_step: 0,
+            recv_floor: 0,
+            consumed_steps: BTreeSet::new(),
+            skipped_keys: BTreeMap::new(),
+            rekey_gen: 0,
         }
     }
 
@@ -443,6 +587,14 @@ impl GossipKeyRing {
             overlap_keys: Vec::new(),
             max_overlap_keys: MAX_GOSSIP_OVERLAP_KEYS,
             overlap_window_epochs,
+            send_chain_key: initial_key,
+            send_step: 0,
+            recv_chain_key: initial_key,
+            recv_chain_step: 0,
+            recv_floor: 0,
+            consumed_steps: BTreeSet::new(),
+            skipped_keys: BTreeMap::new(),
+            rekey_gen: 0,
         }
     }
 
@@ -466,9 +618,45 @@ impl GossipKeyRing {
         self.overlap_window_epochs
     }
 
+    /// Current forward-secret send ratchet chain key.
+    #[must_use]
+    pub const fn send_chain_key(&self) -> &[u8; 32] {
+        &self.send_chain_key
+    }
+
+    /// Current forward-secret receive ratchet chain key.
+    #[must_use]
+    pub const fn recv_chain_key(&self) -> &[u8; 32] {
+        &self.recv_chain_key
+    }
+
+    /// Next outgoing ratchet step counter.
+    #[must_use]
+    pub const fn send_step(&self) -> u32 {
+        self.send_step
+    }
+
+    /// Lowest unconsumed receive ratchet step (`step < recv_floor` is rejected).
+    #[must_use]
+    pub const fn recv_floor(&self) -> u32 {
+        self.recv_floor
+    }
+
+    /// Number of currently cached out-of-order skipped step keys (`<= MAX_RATCHET_SKIP`).
+    #[must_use]
+    pub fn skipped_keys_len(&self) -> usize {
+        self.skipped_keys.len()
+    }
+
+    /// Current strictly monotonic ML-KEM-768 PCS rekey generation.
+    #[must_use]
+    pub const fn rekey_gen(&self) -> u64 {
+        self.rekey_gen
+    }
+
     /// Rotate to `(new_epoch, new_key)`, moving the previous `(active_epoch, active_key)` into
     /// the bounded overlap ring valid through `current_checkpoint_epoch + overlap_window_epochs`
-    /// whenever either the key or the epoch advances.
+    /// whenever either the key or the epoch advances, and resetting ratchet chains for the new epoch.
     pub fn rotate(&mut self, new_epoch: u64, new_key: [u8; 32], current_checkpoint_epoch: u64) {
         if new_key != self.active_key || new_epoch != self.active_epoch {
             let entry = OverlapKeyEntry {
@@ -480,14 +668,218 @@ impl GossipKeyRing {
             self.overlap_keys.insert(0, entry);
             self.overlap_keys.truncate(self.max_overlap_keys);
         }
+        self.active_key.zeroize();
+        self.send_chain_key.zeroize();
+        self.recv_chain_key.zeroize();
+        for key in self.skipped_keys.values_mut() {
+            key.zeroize();
+        }
+        self.skipped_keys.clear();
+        self.consumed_steps.clear();
+
         self.active_epoch = new_epoch;
         self.active_key = new_key;
+        self.send_chain_key = new_key;
+        self.send_step = 0;
+        self.recv_chain_key = new_key;
+        self.recv_chain_step = 0;
+        self.recv_floor = 0;
     }
 
-    /// Evict any overlap key whose checkpoint-epoch window has elapsed.
+    /// Evict any overlap key whose checkpoint-epoch window has elapsed (zeroizing evicted keys on drop).
     pub fn prune_expired(&mut self, current_checkpoint_epoch: u64) {
         self.overlap_keys
             .retain(|entry| current_checkpoint_epoch <= entry.valid_until_checkpoint_epoch);
+    }
+
+    /// Seal `delta` into an exact 256-byte forward-secret Option A ratcheted envelope
+    /// (`version = 0x01`, `nonce = encode_ratchet_nonce(step, salt)`, 12-byte AAD
+    /// `epoch_step_aad_bytes(active_epoch, step)`).
+    ///
+    /// Immediately advances `send_chain_key = kdf_ratchet(send_chain_key)` and zeroizes
+    /// the previous chain key and per-step encryption/MAC subkeys.
+    pub fn seal_ratcheted_envelope(
+        &mut self,
+        delta: &GossipDelta,
+        salt: [u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES],
+    ) -> Result<BlindedGossipEnvelope, GossipError> {
+        let plain = delta.encode_compact()?;
+        let padded = Zeroizing::new(pad_plaintext(&plain)?);
+        let step = self.send_step;
+        let next_step = step
+            .checked_add(1)
+            .ok_or(GossipError::RatchetReplayOrOutOfWindow {
+                step,
+                recv_floor: self.recv_floor,
+                max_step: u32::MAX,
+            })?;
+
+        let nonce = encode_ratchet_nonce(step, salt);
+        let aad = epoch_step_aad_bytes(self.active_epoch, step);
+        let (enc_key, mac_key) = derive_ratchet_step_subkeys(&self.send_chain_key, step);
+        let stream = Zeroizing::new(BlindedGossipEnvelope::keystream(
+            &enc_key,
+            BLINDED_GOSSIP_VERSION,
+            &nonce,
+        ));
+
+        let mut ciphertext = [0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES];
+        for i in 0..BLINDED_GOSSIP_CIPHERTEXT_BYTES {
+            ciphertext[i] = padded[i] ^ stream[i];
+        }
+        let tag = BlindedGossipEnvelope::compute_mac_with_aad(
+            &mac_key,
+            BLINDED_GOSSIP_VERSION,
+            &nonce,
+            &aad,
+            &ciphertext,
+        );
+
+        let next_chain = kdf_ratchet(&self.send_chain_key);
+        self.send_chain_key.zeroize();
+        self.send_chain_key = *next_chain;
+        self.send_step = next_step;
+
+        Ok(BlindedGossipEnvelope {
+            version: BLINDED_GOSSIP_VERSION,
+            nonce,
+            ciphertext,
+            tag,
+        })
+    }
+
+    /// Authenticate and open a 256-byte Option A forward-secret ratcheted envelope.
+    ///
+    /// - Extracts `step = extract_ratchet_step_from_nonce(&nonce)`.
+    /// - Rejects `step < recv_floor`, `step > recv_floor + MAX_RATCHET_SKIP`, or already-consumed
+    ///   `step` with [`GossipError::RatchetReplayOrOutOfWindow`].
+    /// - Verifies the 12-byte `(active_epoch, step)` AAD MAC in constant time and unpads
+    ///   branchlessly BEFORE committing any ratchet state advancement or skipped-key caching.
+    /// - Immediately removes and zeroizes the consumed step key and advances `recv_floor`.
+    pub fn open_ratcheted_envelope(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<(GossipDelta, u64, u32), GossipError> {
+        let frame = BlindedEnvelopeFrame::from_bytes(raw)?;
+        let step = extract_ratchet_step_from_nonce(&frame.nonce);
+        let max_step = self.recv_floor.saturating_add(MAX_RATCHET_SKIP);
+        if step < self.recv_floor || step > max_step || self.consumed_steps.contains(&step) {
+            return Err(GossipError::RatchetReplayOrOutOfWindow {
+                step,
+                recv_floor: self.recv_floor,
+                max_step,
+            });
+        }
+
+        // Resolve candidate step key without mutating self until authentication succeeds.
+        let mut derived_skipped: Vec<(u32, Zeroizing<[u8; 32]>)> = Vec::new();
+        let (candidate_step_key, next_chain_state) = if step < self.recv_chain_step {
+            let Some(cached) = self.skipped_keys.get(&step) else {
+                return Err(GossipError::RatchetReplayOrOutOfWindow {
+                    step,
+                    recv_floor: self.recv_floor,
+                    max_step,
+                });
+            };
+            (Zeroizing::new(**cached), None)
+        } else {
+            let mut cur_chain = Zeroizing::new(self.recv_chain_key);
+            for s in self.recv_chain_step..step {
+                derived_skipped.push((s, Zeroizing::new(*cur_chain)));
+                let next = kdf_ratchet(&cur_chain);
+                *cur_chain = *next;
+            }
+            let step_key = Zeroizing::new(*cur_chain);
+            let next_after_step = kdf_ratchet(&cur_chain);
+            let next_step = step
+                .checked_add(1)
+                .ok_or(GossipError::RatchetReplayOrOutOfWindow {
+                    step,
+                    recv_floor: self.recv_floor,
+                    max_step,
+                })?;
+            (step_key, Some((next_after_step, next_step)))
+        };
+
+        let aad = epoch_step_aad_bytes(self.active_epoch, step);
+        let (enc_key, mac_key) = derive_ratchet_step_subkeys(&candidate_step_key, step);
+        let delta = BlindedGossipEnvelope::open_frame_ct(&enc_key, &mac_key, &aad, raw)?;
+
+        // Authentication, unpadding, and compact decode succeeded: commit state & wipe consumed key.
+        if let Some((new_chain, new_chain_step)) = next_chain_state {
+            for (skipped_step, skipped_key) in derived_skipped {
+                self.skipped_keys.insert(skipped_step, skipped_key);
+            }
+            self.recv_chain_key.zeroize();
+            self.recv_chain_key = *new_chain;
+            self.recv_chain_step = new_chain_step;
+        } else if let Some(mut consumed_key) = self.skipped_keys.remove(&step) {
+            consumed_key.zeroize();
+        }
+
+        self.consumed_steps.insert(step);
+        while self.consumed_steps.remove(&self.recv_floor) {
+            self.recv_floor = self.recv_floor.saturating_add(1);
+        }
+        // Defensively wipe any skipped key strictly below recv_floor.
+        let stale_steps: Vec<u32> = self
+            .skipped_keys
+            .keys()
+            .copied()
+            .take_while(|&k| k < self.recv_floor)
+            .collect();
+        for stale in stale_steps {
+            if let Some(mut k) = self.skipped_keys.remove(&stale) {
+                k.zeroize();
+            }
+        }
+
+        Ok((delta, self.active_epoch, step))
+    }
+
+    /// Apply a FIPS 203 `ML-KEM-768` post-compromise security (PCS) re-key to this key ring.
+    ///
+    /// Enforces strictly increasing `rekey_gen`, derives
+    /// `new_chain_key = BLAKE3-KDF(old_key, mlkem_shared_secret, DOMAIN_GOSSIP_PQ_REKEY)`,
+    /// zeroizes `old_key`, `mlkem_shared_secret`, overlap keys, and skipped ratchet keys,
+    /// and resets `send_step`, `recv_chain_step`, `recv_floor`, `consumed_steps`, and `skipped_keys`.
+    pub fn apply_mlkem_rekey(
+        &mut self,
+        rekey_gen: u64,
+        mut mlkem_shared_secret: [u8; 32],
+    ) -> Result<(), GossipError> {
+        if rekey_gen <= self.rekey_gen {
+            mlkem_shared_secret.zeroize();
+            return Err(GossipError::NonMonotonicRekeyGen {
+                candidate_gen: rekey_gen,
+                current_gen: self.rekey_gen,
+            });
+        }
+
+        let new_chain_key = kdf_pq_rekey(&self.active_key, &mlkem_shared_secret);
+        mlkem_shared_secret.zeroize();
+
+        self.active_key.zeroize();
+        self.send_chain_key.zeroize();
+        self.recv_chain_key.zeroize();
+        for entry in &mut self.overlap_keys {
+            entry.zeroize();
+        }
+        self.overlap_keys.clear();
+        for key in self.skipped_keys.values_mut() {
+            key.zeroize();
+        }
+        self.skipped_keys.clear();
+        self.consumed_steps.clear();
+
+        self.active_key = *new_chain_key;
+        self.send_chain_key = *new_chain_key;
+        self.recv_chain_key = *new_chain_key;
+        self.send_step = 0;
+        self.recv_chain_step = 0;
+        self.recv_floor = 0;
+        self.rekey_gen = rekey_gen;
+        Ok(())
     }
 
     /// Authenticate and decrypt `raw` using `(active_epoch, active_key)` or a non-expired
@@ -549,7 +941,8 @@ impl GossipKeyRing {
 }
 
 /// Returns `true` iff `kind` identifies a root-scoped `0x06 CidAnnounce` artifact
-/// (`RootFault`, `RecoveryVeto`, or `RootManifest`) subject to strict pre-rotation overlap bounds.
+/// (`RootFault`, `RecoveryVeto`, `RootManifest`, or `GossipRekey`) subject to strict
+/// pre-rotation overlap bounds.
 #[must_use]
 const fn is_root_scoped_cid_announce_kind(kind: u8) -> bool {
     matches!(
@@ -557,7 +950,481 @@ const fn is_root_scoped_cid_announce_kind(kind: u8) -> bool {
         CID_ANNOUNCE_KIND_ROOT_FAULT
             | CID_ANNOUNCE_KIND_RECOVERY_VETO
             | CID_ANNOUNCE_KIND_ROOT_MANIFEST
+            | CID_ANNOUNCE_KIND_GOSSIP_REKEY
     )
+}
+
+#[cfg(feature = "pq-mldsa")]
+mod serde_bytes_32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let buf: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
+        buf.as_slice()
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(buf.len(), &"exactly 32 bytes"))
+    }
+}
+
+#[cfg(feature = "pq-mldsa")]
+mod serde_bytes_16 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 16], D::Error> {
+        let buf: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
+        buf.as_slice()
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(buf.len(), &"exactly 16 bytes"))
+    }
+}
+
+/// FIPS 203 `ML-KEM-768` keypair for post-compromise security (PCS) gossip re-keying.
+///
+/// Stores the canonical 64-byte FIPS 203 decapsulation seed and cached 1184-byte encapsulation
+/// (public) key, zeroizing the seed on drop via `ZeroizeOnDrop`.
+#[cfg(feature = "pq-mldsa")]
+pub struct GossipKemKeypair {
+    did: Did,
+    seed: [u8; MLKEM768_SEED_BYTES],
+    encap_key_bytes: Vec<u8>,
+}
+
+#[cfg(feature = "pq-mldsa")]
+impl std::fmt::Debug for GossipKemKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GossipKemKeypair")
+            .field("did", &self.did)
+            .field("encap_key_len", &self.encap_key_bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "pq-mldsa")]
+impl Zeroize for GossipKemKeypair {
+    fn zeroize(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+#[cfg(feature = "pq-mldsa")]
+impl Drop for GossipKemKeypair {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(feature = "pq-mldsa")]
+impl ZeroizeOnDrop for GossipKemKeypair {}
+
+#[cfg(feature = "pq-mldsa")]
+impl GossipKemKeypair {
+    /// Construct a deterministic `ML-KEM-768` keypair from a 64-byte FIPS 203 seed.
+    #[must_use]
+    pub fn from_seed(did: Did, seed: [u8; MLKEM768_SEED_BYTES]) -> Self {
+        let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from(seed));
+        let ek_bytes = dk.encapsulation_key().to_bytes().as_slice().to_vec();
+        debug_assert_eq!(ek_bytes.len(), MLKEM768_ENCAP_KEY_BYTES);
+        Self {
+            did,
+            seed,
+            encap_key_bytes: ek_bytes,
+        }
+    }
+
+    /// Derive a deterministic `ML-KEM-768` keypair from `(did, seed)` via BLAKE3 XOF.
+    #[must_use]
+    pub fn from_u64_seed(did: Did, seed: u64) -> Self {
+        let mut xof = blake3::Hasher::new_derive_key(DOMAIN_GOSSIP_PQ_REKEY_SEED);
+        xof.update(&did.to_le_bytes());
+        xof.update(&seed.to_le_bytes());
+        let mut raw_seed = Zeroizing::new([0u8; MLKEM768_SEED_BYTES]);
+        xof.finalize_xof().fill(&mut *raw_seed);
+        Self::from_seed(did, *raw_seed)
+    }
+
+    #[must_use]
+    pub const fn did(&self) -> Did {
+        self.did
+    }
+
+    /// Return the 1,184-byte FIPS 203 `ML-KEM-768` encapsulation (public) key.
+    #[must_use]
+    pub fn encapsulation_key_bytes(&self) -> &[u8] {
+        &self.encap_key_bytes
+    }
+
+    /// Encapsulate a fresh 32-byte shared secret to a recipient's 1,184-byte `ML-KEM-768`
+    /// encapsulation key using caller-supplied 32-byte randomness `entropy`.
+    pub fn encapsulate_to(
+        encap_key_bytes: &[u8],
+        entropy: [u8; 32],
+    ) -> Result<(Vec<u8>, Zeroizing<[u8; MLKEM768_SHARED_SECRET_BYTES]>), GossipError> {
+        let entropy = Zeroizing::new(entropy);
+        let ek_arr = Key::<EncapsulationKey<MlKem768>>::try_from(encap_key_bytes).map_err(|_| {
+            GossipError::PqRekey(format!(
+                "invalid ML-KEM-768 encapsulation key length {} (expected {MLKEM768_ENCAP_KEY_BYTES})",
+                encap_key_bytes.len()
+            ))
+        })?;
+        let ek = EncapsulationKey::<MlKem768>::new(&ek_arr).map_err(|_| {
+            GossipError::PqRekey("ML-KEM-768 encapsulation key validation failed".to_owned())
+        })?;
+        let m = B32::from(*entropy);
+        let (ct, ss) = ek.encapsulate_deterministic(&m);
+        let mut shared = Zeroizing::new([0u8; MLKEM768_SHARED_SECRET_BYTES]);
+        shared.copy_from_slice(ss.as_slice());
+        Ok((ct.as_slice().to_vec(), shared))
+    }
+
+    /// Decapsulate a 1,088-byte FIPS 203 `ML-KEM-768` ciphertext to recover the 32-byte shared secret.
+    pub fn decapsulate(
+        &self,
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<[u8; MLKEM768_SHARED_SECRET_BYTES]>, GossipError> {
+        let ct = Ciphertext::<MlKem768>::try_from(ciphertext).map_err(|_| {
+            GossipError::PqRekey(format!(
+                "invalid ML-KEM-768 ciphertext length {} (expected {MLKEM768_CIPHERTEXT_BYTES})",
+                ciphertext.len()
+            ))
+        })?;
+        let seed_copy = Zeroizing::new(self.seed);
+        let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from(*seed_copy));
+        let ss = dk.decapsulate(&ct);
+        let mut out = Zeroizing::new([0u8; MLKEM768_SHARED_SECRET_BYTES]);
+        out.copy_from_slice(ss.as_slice());
+        Ok(out)
+    }
+}
+
+/// Per-recipient FIPS 203 `ML-KEM-768` key encapsulation entry inside a [`GossipRekeyBundle`].
+#[cfg(feature = "pq-mldsa")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GossipRekeyRecipient {
+    pub did: Did,
+    #[serde(with = "serde_bytes")]
+    pub kem_ciphertext: Vec<u8>,
+    #[serde(with = "serde_bytes_32")]
+    pub wrapped_secret: [u8; 32],
+    #[serde(with = "serde_bytes_16")]
+    pub wrap_tag: [u8; 16],
+}
+
+/// Signed post-compromise security (PCS) gossip re-key bundle carrying per-recipient
+/// FIPS 203 `ML-KEM-768` ciphertexts (`1,088 B` each) distributed out-of-band via
+/// `0x06 CidAnnounce` (`kind = CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`) + `DAEMON_ARTIFACT_ALPN`.
+#[cfg(feature = "pq-mldsa")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GossipRekeyBundle {
+    pub rekey_gen: u64,
+    pub root_epoch: u64,
+    pub issuer: Did,
+    pub recipients: Vec<GossipRekeyRecipient>,
+    pub signature: SignatureMaterial,
+}
+
+#[cfg(feature = "pq-mldsa")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GossipRekeySignable<'a> {
+    rekey_gen: u64,
+    root_epoch: u64,
+    issuer: Did,
+    recipients: &'a [GossipRekeyRecipient],
+}
+
+#[cfg(feature = "pq-mldsa")]
+fn wrap_rekey_secret(
+    kem_ss: &[u8; 32],
+    group_secret: &[u8; 32],
+    rekey_gen: u64,
+    root_epoch: u64,
+    did: Did,
+    kem_ciphertext: &[u8],
+) -> ([u8; 32], [u8; 16]) {
+    let enc_key = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_PQ_REKEY_WRAP_ENC, kem_ss));
+    let mac_key = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_PQ_REKEY_WRAP_MAC, kem_ss));
+    let mut xof = blake3::Hasher::new_keyed(&enc_key);
+    xof.update(&rekey_gen.to_le_bytes());
+    xof.update(&root_epoch.to_le_bytes());
+    xof.update(&did.to_le_bytes());
+    let mut mask = Zeroizing::new([0u8; 32]);
+    xof.finalize_xof().fill(&mut *mask);
+    let mut wrapped = [0u8; 32];
+    for i in 0..32 {
+        wrapped[i] = group_secret[i] ^ mask[i];
+    }
+
+    let mut mac = blake3::Hasher::new_keyed(&mac_key);
+    mac.update(&rekey_gen.to_le_bytes());
+    mac.update(&root_epoch.to_le_bytes());
+    mac.update(&did.to_le_bytes());
+    mac.update(kem_ciphertext);
+    mac.update(&wrapped);
+    let digest = mac.finalize();
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest.as_bytes()[..16]);
+    (wrapped, tag)
+}
+
+#[cfg(feature = "pq-mldsa")]
+fn unwrap_rekey_secret(
+    kem_ss: &[u8; 32],
+    wrapped: &[u8; 32],
+    tag: &[u8; 16],
+    rekey_gen: u64,
+    root_epoch: u64,
+    did: Did,
+    kem_ciphertext: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, GossipError> {
+    let enc_key = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_PQ_REKEY_WRAP_ENC, kem_ss));
+    let mac_key = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_PQ_REKEY_WRAP_MAC, kem_ss));
+
+    let mut mac = blake3::Hasher::new_keyed(&mac_key);
+    mac.update(&rekey_gen.to_le_bytes());
+    mac.update(&root_epoch.to_le_bytes());
+    mac.update(&did.to_le_bytes());
+    mac.update(kem_ciphertext);
+    mac.update(wrapped);
+    let digest = mac.finalize();
+    let mut expected_tag = [0u8; 16];
+    expected_tag.copy_from_slice(&digest.as_bytes()[..16]);
+    if !ct_eq_16(&expected_tag, tag) {
+        return Err(GossipError::AuthenticationFailed);
+    }
+
+    let mut xof = blake3::Hasher::new_keyed(&enc_key);
+    xof.update(&rekey_gen.to_le_bytes());
+    xof.update(&root_epoch.to_le_bytes());
+    xof.update(&did.to_le_bytes());
+    let mut mask = Zeroizing::new([0u8; 32]);
+    xof.finalize_xof().fill(&mut *mask);
+    let mut group_secret = Zeroizing::new([0u8; 32]);
+    for i in 0..32 {
+        group_secret[i] = wrapped[i] ^ mask[i];
+    }
+    Ok(group_secret)
+}
+
+#[cfg(feature = "pq-mldsa")]
+impl GossipRekeyBundle {
+    fn build_recipients(
+        issuer_did: Did,
+        rekey_gen: u64,
+        root_epoch: u64,
+        recipient_keys: &[(Did, &[u8])],
+        seed_entropy: [u8; 32],
+    ) -> Result<(Vec<GossipRekeyRecipient>, Zeroizing<[u8; 32]>), GossipError> {
+        let seed_entropy = Zeroizing::new(seed_entropy);
+        if rekey_gen == 0 {
+            return Err(GossipError::NonMonotonicRekeyGen {
+                candidate_gen: 0,
+                current_gen: 0,
+            });
+        }
+        if recipient_keys.is_empty() {
+            return Err(GossipError::PqRekey(
+                "GossipRekeyBundle requires at least one recipient".to_owned(),
+            ));
+        }
+
+        let mut group_hasher = blake3::Hasher::new_derive_key(DOMAIN_GOSSIP_PQ_REKEY);
+        group_hasher.update(&*seed_entropy);
+        group_hasher.update(&rekey_gen.to_le_bytes());
+        group_hasher.update(&root_epoch.to_le_bytes());
+        group_hasher.update(&issuer_did.to_le_bytes());
+        let group_secret = Zeroizing::new(*group_hasher.finalize().as_bytes());
+
+        let mut seen = BTreeSet::new();
+        let mut recipients = Vec::with_capacity(recipient_keys.len());
+        for (idx, &(did, ek_bytes)) in recipient_keys.iter().enumerate() {
+            if !seen.insert(did) {
+                return Err(GossipError::PqRekey(format!(
+                    "duplicate recipient DID {did} in GossipRekeyBundle"
+                )));
+            }
+            let mut m_hasher = blake3::Hasher::new_derive_key(DOMAIN_GOSSIP_PQ_REKEY_SEED);
+            m_hasher.update(&*seed_entropy);
+            m_hasher.update(&rekey_gen.to_le_bytes());
+            m_hasher.update(&did.to_le_bytes());
+            m_hasher.update(&(idx as u64).to_le_bytes());
+            let mut m = Zeroizing::new([0u8; 32]);
+            m.copy_from_slice(m_hasher.finalize().as_bytes());
+
+            let (kem_ciphertext, kem_ss) = GossipKemKeypair::encapsulate_to(ek_bytes, *m)?;
+            let (wrapped_secret, wrap_tag) = wrap_rekey_secret(
+                &kem_ss,
+                &group_secret,
+                rekey_gen,
+                root_epoch,
+                did,
+                &kem_ciphertext,
+            );
+            recipients.push(GossipRekeyRecipient {
+                did,
+                kem_ciphertext,
+                wrapped_secret,
+                wrap_tag,
+            });
+        }
+        Ok((recipients, group_secret))
+    }
+
+    /// Create and sign a [`GossipRekeyBundle`] using `issuer`'s `AgileKeypair`, encapsulating
+    /// a fresh 32-byte group rekey secret to every `(did, mlkem768_encap_key)` in `recipient_keys`.
+    pub fn seal_and_sign(
+        issuer: &AgileKeypair,
+        rekey_gen: u64,
+        root_epoch: u64,
+        recipient_keys: &[(Did, &[u8])],
+        seed_entropy: [u8; 32],
+    ) -> Result<(Self, Zeroizing<[u8; 32]>), GossipError> {
+        let (recipients, group_secret) = Self::build_recipients(
+            issuer.did(),
+            rekey_gen,
+            root_epoch,
+            recipient_keys,
+            seed_entropy,
+        )?;
+        let signable = GossipRekeySignable {
+            rekey_gen,
+            root_epoch,
+            issuer: issuer.did(),
+            recipients: &recipients,
+        };
+        let body_cbor = to_dag_cbor(&signable)?;
+        let signature = issuer.sign_raw(DOMAIN_GOSSIP_PQ_REKEY.as_bytes(), &body_cbor)?;
+        Ok((
+            Self {
+                rekey_gen,
+                root_epoch,
+                issuer: issuer.did(),
+                recipients,
+                signature,
+            },
+            group_secret,
+        ))
+    }
+
+    /// Create and sign a [`GossipRekeyBundle`] via any [`SignerBackend`] (including hardware enclaves).
+    pub fn seal_and_sign_with_backend(
+        signer: &dyn SignerBackend,
+        rekey_gen: u64,
+        root_epoch: u64,
+        recipient_keys: &[(Did, &[u8])],
+        seed_entropy: [u8; 32],
+    ) -> Result<(Self, Zeroizing<[u8; 32]>), GossipError> {
+        let (recipients, group_secret) = Self::build_recipients(
+            signer.did(),
+            rekey_gen,
+            root_epoch,
+            recipient_keys,
+            seed_entropy,
+        )?;
+        let signable = GossipRekeySignable {
+            rekey_gen,
+            root_epoch,
+            issuer: signer.did(),
+            recipients: &recipients,
+        };
+        let body_cbor = to_dag_cbor(&signable)?;
+        let signature = signer.sign_raw(DOMAIN_GOSSIP_PQ_REKEY.as_bytes(), &body_cbor)?;
+        Ok((
+            Self {
+                rekey_gen,
+                root_epoch,
+                issuer: signer.did(),
+                recipients,
+                signature,
+            },
+            group_secret,
+        ))
+    }
+
+    /// Verify structural invariants (`rekey_gen > 0`, non-empty unique recipients, exact `1,088 B`
+    /// ML-KEM-768 ciphertexts) and agile signature against `registry`.
+    pub fn verify_with_registry(&self, registry: &KeyRegistry) -> Result<(), GossipError> {
+        if self.rekey_gen == 0 {
+            return Err(GossipError::NonMonotonicRekeyGen {
+                candidate_gen: 0,
+                current_gen: 0,
+            });
+        }
+        if self.recipients.is_empty() {
+            return Err(GossipError::PqRekey(
+                "GossipRekeyBundle contains zero recipients".to_owned(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for r in &self.recipients {
+            if !seen.insert(r.did) {
+                return Err(GossipError::PqRekey(format!(
+                    "duplicate recipient DID {} in GossipRekeyBundle",
+                    r.did
+                )));
+            }
+            if r.kem_ciphertext.len() != MLKEM768_CIPHERTEXT_BYTES {
+                return Err(GossipError::PqRekey(format!(
+                    "recipient {} has invalid ML-KEM-768 ciphertext length {} (expected {MLKEM768_CIPHERTEXT_BYTES})",
+                    r.did,
+                    r.kem_ciphertext.len()
+                )));
+            }
+        }
+        let pk = registry
+            .get_agile(self.issuer)
+            .ok_or(CryptoError::UnknownSigner(self.issuer))?;
+        let signable = GossipRekeySignable {
+            rekey_gen: self.rekey_gen,
+            root_epoch: self.root_epoch,
+            issuer: self.issuer,
+            recipients: &self.recipients,
+        };
+        let body_cbor = to_dag_cbor(&signable)?;
+        verify_agile_raw(
+            pk,
+            DOMAIN_GOSSIP_PQ_REKEY.as_bytes(),
+            &body_cbor,
+            &self.signature,
+        )?;
+        Ok(())
+    }
+
+    /// Decapsulate the shared 32-byte group rekey secret addressed to `kem_keypair.did()`.
+    pub fn decapsulate_for(
+        &self,
+        kem_keypair: &GossipKemKeypair,
+    ) -> Result<Zeroizing<[u8; 32]>, GossipError> {
+        let recipient = self
+            .recipients
+            .iter()
+            .find(|r| r.did == kem_keypair.did())
+            .ok_or_else(|| {
+                GossipError::PqRekey(format!(
+                    "GossipRekeyBundle has no recipient entry for DID {}",
+                    kem_keypair.did()
+                ))
+            })?;
+        let kem_ss = kem_keypair.decapsulate(&recipient.kem_ciphertext)?;
+        unwrap_rekey_secret(
+            &kem_ss,
+            &recipient.wrapped_secret,
+            &recipient.wrap_tag,
+            self.rekey_gen,
+            self.root_epoch,
+            recipient.did,
+            &recipient.kem_ciphertext,
+        )
+    }
 }
 
 /// Enforce announced-vs-inner root epoch consistency and pre-rotation overlap bounds
@@ -1033,9 +1900,9 @@ pub struct BlindedGossipEnvelope {
 }
 
 impl BlindedGossipEnvelope {
-    fn derive_subkeys(mesh_gossip_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-        let enc_key = blake3::derive_key(DOMAIN_GOSSIP_ENC, mesh_gossip_key);
-        let mac_key = blake3::derive_key(DOMAIN_GOSSIP_MAC, mesh_gossip_key);
+    fn derive_subkeys(mesh_gossip_key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        let enc_key = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_ENC, mesh_gossip_key));
+        let mac_key = Zeroizing::new(blake3::derive_key(DOMAIN_GOSSIP_MAC, mesh_gossip_key));
         (enc_key, mac_key)
     }
 
@@ -1052,6 +1919,24 @@ impl BlindedGossipEnvelope {
         stream
     }
 
+    fn compute_mac_with_aad(
+        mac_key: &[u8; 32],
+        version: u8,
+        nonce: &[u8; BLINDED_GOSSIP_NONCE_BYTES],
+        aad: &[u8],
+        ciphertext: &[u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES],
+    ) -> [u8; BLINDED_GOSSIP_TAG_BYTES] {
+        let mut hasher = blake3::Hasher::new_keyed(mac_key);
+        hasher.update(&[version]);
+        hasher.update(nonce);
+        hasher.update(aad);
+        hasher.update(ciphertext);
+        let digest = hasher.finalize();
+        let mut tag = [0u8; BLINDED_GOSSIP_TAG_BYTES];
+        tag.copy_from_slice(&digest.as_bytes()[..BLINDED_GOSSIP_TAG_BYTES]);
+        tag
+    }
+
     fn compute_mac(
         mac_key: &[u8; 32],
         version: u8,
@@ -1059,15 +1944,61 @@ impl BlindedGossipEnvelope {
         sealed_root_epoch: u64,
         ciphertext: &[u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES],
     ) -> [u8; BLINDED_GOSSIP_TAG_BYTES] {
-        let mut hasher = blake3::Hasher::new_keyed(mac_key);
-        hasher.update(&[version]);
-        hasher.update(nonce);
-        hasher.update(&epoch_aad_bytes(sealed_root_epoch));
-        hasher.update(ciphertext);
-        let digest = hasher.finalize();
-        let mut tag = [0u8; BLINDED_GOSSIP_TAG_BYTES];
-        tag.copy_from_slice(&digest.as_bytes()[..BLINDED_GOSSIP_TAG_BYTES]);
-        tag
+        let aad = epoch_aad_bytes(sealed_root_epoch);
+        Self::compute_mac_with_aad(mac_key, version, nonce, &aad, ciphertext)
+    }
+
+    /// Constant-time authenticated open over an arbitrary AAD (`8 B` epoch AAD or `12 B`
+    /// `(epoch, step)` ratchet AAD).
+    ///
+    /// Executes MAC verification, stream decryption, and the full 214-byte branchless
+    /// `unpad_plaintext` scan unconditionally before branching on `mac_ok`, ensuring
+    /// invalid-MAC and valid-MAC/invalid-pad rejection paths execute identical work and
+    /// zeroizing all temporary keystream/plaintext buffers on every path.
+    fn open_frame_ct(
+        enc_key: &[u8; 32],
+        mac_key: &[u8; 32],
+        aad: &[u8],
+        raw: &[u8],
+    ) -> Result<GossipDelta, GossipError> {
+        let frame = BlindedEnvelopeFrame::from_bytes(raw)?;
+        let expected_tag = Self::compute_mac_with_aad(
+            mac_key,
+            frame.version,
+            &frame.nonce,
+            aad,
+            &frame.ciphertext,
+        );
+        let mac_ok = ct_eq_16(&expected_tag, &frame.tag);
+
+        let stream = Zeroizing::new(Self::keystream(enc_key, frame.version, &frame.nonce));
+        let mut padded = Zeroizing::new([0u8; BLINDED_GOSSIP_CIPHERTEXT_BYTES]);
+        for i in 0..BLINDED_GOSSIP_CIPHERTEXT_BYTES {
+            padded[i] = frame.ciphertext[i] ^ stream[i];
+        }
+
+        // Branchlessly ensure `unpad_plaintext` always scans all 214 positions even if
+        // a tampered frame decrypts to `len == 0` or `len > 214`.
+        let raw_len = padded[0];
+        let len_invalid = Choice::from(u8::from(
+            raw_len == 0 || usize::from(raw_len) > BLINDED_GOSSIP_MAX_PLAINTEXT_BYTES,
+        ));
+        padded[0] = u8::conditional_select(&raw_len, &1u8, len_invalid);
+        let unpad_res = unpad_plaintext(&padded);
+
+        // Combine MAC, length, and padding validity into a single constant-time choice and
+        // return a unified zero-allocation `AuthenticationFailed` error to prevent both
+        // padding-oracle error distinction and heap-allocation timing side channels.
+        let valid = Choice::from(u8::from(mac_ok))
+            & !len_invalid
+            & Choice::from(u8::from(unpad_res.is_ok()));
+        if !bool::from(valid) {
+            return Err(GossipError::AuthenticationFailed);
+        }
+        let Ok(plain) = unpad_res else {
+            return Err(GossipError::AuthenticationFailed);
+        };
+        GossipDelta::decode_compact(plain)
     }
 
     /// Seal `delta` into a fixed-size 256-byte authenticated encrypted envelope under
@@ -1122,24 +2053,16 @@ impl BlindedGossipEnvelope {
     }
 
     /// Verify the 16-byte keyed BLAKE3-MAC (binding `expected_root_epoch` as AAD) in constant
-    /// time, decrypt the 215-byte padded block, validate canonical zero padding, and decode
-    /// the inner `GossipDelta`.
+    /// time, decrypt the 215-byte padded block, validate canonical zero padding branchlessly,
+    /// and decode the inner `GossipDelta`.
     pub fn open(
         mesh_gossip_key: &[u8; 32],
         expected_root_epoch: u64,
         raw: &[u8],
     ) -> Result<GossipDelta, GossipError> {
         let (enc_key, mac_key) = Self::derive_subkeys(mesh_gossip_key);
-        let plain = open_with_primitives(
-            raw,
-            expected_root_epoch,
-            |version, nonce| Self::keystream(&enc_key, version, nonce),
-            |version, nonce, aad, ciphertext| {
-                debug_assert_eq!(aad, &epoch_aad_bytes(expected_root_epoch));
-                Self::compute_mac(&mac_key, version, nonce, expected_root_epoch, ciphertext)
-            },
-        )?;
-        GossipDelta::decode_compact(&plain)
+        let aad = epoch_aad_bytes(expected_root_epoch);
+        Self::open_frame_ct(&enc_key, &mac_key, &aad, raw)
     }
 }
 
@@ -1154,6 +2077,8 @@ pub struct GossipMetrics {
     pub applied_root_faults: u64,
     pub applied_recovery_vetoes: u64,
     pub applied_cid_announces: u64,
+    pub applied_gossip_rekeys: u64,
+    pub ratcheted_decryptions: u64,
     pub overlap_key_decryptions: u64,
     pub rejected_invalid_messages: u64,
     pub neighbor_up_events: u64,
@@ -1168,6 +2093,8 @@ pub struct GossipHandle {
     topic_id: TopicId,
     sender: GossipSender,
     key_ring: Arc<RwLock<GossipKeyRing>>,
+    #[cfg(feature = "pq-mldsa")]
+    kem_keypair: Arc<RwLock<Option<GossipKemKeypair>>>,
     nonce_seed: [u8; 32],
     nonce_counter: AtomicU64,
     metrics: Arc<RwLock<GossipMetrics>>,
@@ -1202,13 +2129,17 @@ impl GossipHandle {
         let (sender, mut receiver) = topic.split();
         let metrics = Arc::new(RwLock::new(GossipMetrics::default()));
         let (version_tx, version_rx) = watch::channel(0u64);
+        #[cfg(feature = "pq-mldsa")]
+        let kem_keypair: Arc<RwLock<Option<GossipKemKeypair>>> = Arc::new(RwLock::new(None));
 
-        let initial_key = key_ring
-            .read()
-            .map(|kr| *kr.active_key())
-            .unwrap_or([0u8; 32]);
-        let mut nonce_material = Vec::with_capacity(80);
-        nonce_material.extend_from_slice(&initial_key);
+        let initial_key = Zeroizing::new(
+            key_ring
+                .read()
+                .map(|kr| *kr.active_key())
+                .unwrap_or([0u8; 32]),
+        );
+        let mut nonce_material = Zeroizing::new(Vec::with_capacity(80));
+        nonce_material.extend_from_slice(&*initial_key);
         nonce_material.extend_from_slice(local_endpoint_id.as_bytes());
         let boot_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1218,6 +2149,8 @@ impl GossipHandle {
 
         let metrics_bg = Arc::clone(&metrics);
         let key_ring_bg = Arc::clone(&key_ring);
+        #[cfg(feature = "pq-mldsa")]
+        let kem_keypair_bg = Arc::clone(&kem_keypair);
         let worker = tokio::spawn(async move {
             let mut version: u64 = 0;
             while let Some(item) = receiver.next().await {
@@ -1243,7 +2176,7 @@ impl GossipHandle {
 
                         // Step 1: Snapshot GossipKeyRing + current_checkpoint_epoch, then verify
                         // fixed 256 B envelope MAC & decrypt BEFORE acquiring ANY write lock!
-                        let key_ring_snap = match key_ring_bg.read() {
+                        let mut key_ring_snap = match key_ring_bg.read() {
                             Ok(kr) => kr.clone(),
                             Err(_) => continue,
                         };
@@ -1253,10 +2186,49 @@ impl GossipHandle {
                         };
 
                         let active_epoch = key_ring_snap.active_epoch();
-                        let (delta, matched_epoch, used_overlap) = match key_ring_snap
+                        let (delta, matched_epoch, used_overlap, used_ratchet) = match key_ring_snap
                             .open_envelope(&msg.content, current_cp)
                         {
-                            Ok((d, matched_epoch, overlap)) => (d, matched_epoch, overlap),
+                            Ok((d, matched_epoch, overlap)) => (d, matched_epoch, overlap, false),
+                            Err(GossipError::AuthenticationFailed) => {
+                                // Try forward-secret Option A ratcheted envelope on snapshot first
+                                // (zero write lock acquired on forged frames!).
+                                match key_ring_snap.open_ratcheted_envelope(&msg.content) {
+                                    Ok(_) => {
+                                        // Commit step consumption atomically under key_ring write lock.
+                                        let committed = key_ring_bg
+                                            .write()
+                                            .map_err(|_| GossipError::AuthenticationFailed)
+                                            .and_then(|mut kr| {
+                                                kr.open_ratcheted_envelope(&msg.content)
+                                            });
+                                        match committed {
+                                            Ok((d, ep, _step)) => (d, ep, false, true),
+                                            Err(err) => {
+                                                warn!(error = %err, "rejected ratcheted blinded gossip envelope");
+                                                if let Ok(mut m) = metrics_bg.write() {
+                                                    m.rejected_invalid_messages = m
+                                                        .rejected_invalid_messages
+                                                        .saturating_add(1);
+                                                }
+                                                version = version.saturating_add(1);
+                                                let _ = version_tx.send(version);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
+                                        if let Ok(mut m) = metrics_bg.write() {
+                                            m.rejected_invalid_messages =
+                                                m.rejected_invalid_messages.saturating_add(1);
+                                        }
+                                        version = version.saturating_add(1);
+                                        let _ = version_tx.send(version);
+                                        continue;
+                                    }
+                                }
+                            }
                             Err(err) => {
                                 warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
                                 if let Ok(mut m) = metrics_bg.write() {
@@ -1272,6 +2244,9 @@ impl GossipHandle {
                         if used_overlap && let Ok(mut m) = metrics_bg.write() {
                             m.overlap_key_decryptions = m.overlap_key_decryptions.saturating_add(1);
                         }
+                        if used_ratchet && let Ok(mut m) = metrics_bg.write() {
+                            m.ratcheted_decryptions = m.ratcheted_decryptions.saturating_add(1);
+                        }
 
                         // Step 2 & 3: Verify signature (Ed25519 or agile PQ) and apply CRDT / rotation / root update.
                         enum AppliedKind {
@@ -1282,6 +2257,8 @@ impl GossipHandle {
                             RootFault,
                             RecoveryVeto,
                             CidAnnounceRevocation,
+                            #[cfg(feature = "pq-mldsa")]
+                            CidAnnounceGossipRekey,
                             CidAnnounceOther,
                             Duplicate,
                         }
@@ -1619,6 +2596,104 @@ impl GossipHandle {
                                                         Err(err) => Err(err.to_string()),
                                                     }
                                                 }
+                                                #[cfg(feature = "pq-mldsa")]
+                                                CID_ANNOUNCE_KIND_GOSSIP_REKEY => {
+                                                    match from_dag_cbor::<GossipRekeyBundle>(&raw) {
+                                                        Ok(bundle) => {
+                                                            if let Err(err) =
+                                                                validate_cid_announce_root_epoch(
+                                                                    announced_root_epoch,
+                                                                    bundle.root_epoch,
+                                                                    used_overlap,
+                                                                    matched_epoch,
+                                                                    active_epoch,
+                                                                )
+                                                            {
+                                                                Err(err.to_string())
+                                                            } else if used_overlap
+                                                                || bundle.root_epoch != active_epoch
+                                                            {
+                                                                Err(format!(
+                                                                    "gossip rekey bundle root_epoch {} does not match active epoch {active_epoch}",
+                                                                    bundle.root_epoch
+                                                                ))
+                                                            } else {
+                                                                let issuer_blocked = state
+                                                                    .read()
+                                                                    .map(|st| {
+                                                                        st.revoked_dids.contains(
+                                                                            &bundle.issuer,
+                                                                        ) || st
+                                                                            .equivocators
+                                                                            .contains(
+                                                                                &bundle.issuer,
+                                                                            )
+                                                                    })
+                                                                    .unwrap_or(true);
+                                                                if issuer_blocked {
+                                                                    Err(format!(
+                                                                        "gossip rekey issuer {} is revoked or quarantined",
+                                                                        bundle.issuer
+                                                                    ))
+                                                                } else {
+                                                                    match bundle
+                                                                        .verify_with_registry(
+                                                                            &reg_snapshot,
+                                                                        ) {
+                                                                        Ok(()) => {
+                                                                            let decap_res =
+                                                                                kem_keypair_bg
+                                                                                    .read()
+                                                                                    .map_err(|_| {
+                                                                                        GossipError::PqRekey(
+                                                                                            "kem_keypair lock poisoned"
+                                                                                                .to_owned(),
+                                                                                        )
+                                                                                    })
+                                                                                    .and_then(|guard| {
+                                                                                        let kp = guard
+                                                                                            .as_ref()
+                                                                                            .ok_or_else(|| {
+                                                                                                GossipError::PqRekey(
+                                                                                                    "no local GossipKemKeypair configured"
+                                                                                                        .to_owned(),
+                                                                                                )
+                                                                                            })?;
+                                                                                        bundle.decapsulate_for(kp)
+                                                                                    });
+                                                                            match decap_res {
+                                                                                Ok(shared_secret) => {
+                                                                                    match key_ring_bg.write() {
+                                                                                        Ok(mut kr) => {
+                                                                                            match kr.apply_mlkem_rekey(
+                                                                                                bundle.rekey_gen,
+                                                                                                *shared_secret,
+                                                                                            ) {
+                                                                                                Ok(()) => Ok(AppliedKind::CidAnnounceGossipRekey),
+                                                                                                Err(err) => Err(err.to_string()),
+                                                                                            }
+                                                                                        }
+                                                                                        Err(_) => Err("key_ring lock poisoned".to_owned()),
+                                                                                    }
+                                                                                }
+                                                                                Err(err) => Err(err.to_string()),
+                                                                            }
+                                                                        }
+                                                                        Err(err) => {
+                                                                            Err(err.to_string())
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(err) => Err(err.to_string()),
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "pq-mldsa"))]
+                                                CID_ANNOUNCE_KIND_GOSSIP_REKEY => Err(
+                                                    "gossip ML-KEM-768 rekey requires pq-mldsa feature"
+                                                        .to_owned(),
+                                                ),
                                                 other => Err(format!(
                                                     "unsupported CidAnnounce kind {other}"
                                                 )),
@@ -1674,6 +2749,13 @@ impl GossipHandle {
                                             m.applied_revocations =
                                                 m.applied_revocations.saturating_add(1);
                                         }
+                                        #[cfg(feature = "pq-mldsa")]
+                                        AppliedKind::CidAnnounceGossipRekey => {
+                                            m.applied_cid_announces =
+                                                m.applied_cid_announces.saturating_add(1);
+                                            m.applied_gossip_rekeys =
+                                                m.applied_gossip_rekeys.saturating_add(1);
+                                        }
                                         AppliedKind::CidAnnounceOther => {
                                             m.applied_cid_announces =
                                                 m.applied_cid_announces.saturating_add(1);
@@ -1709,6 +2791,8 @@ impl GossipHandle {
             topic_id,
             sender,
             key_ring,
+            #[cfg(feature = "pq-mldsa")]
+            kem_keypair,
             nonce_seed,
             nonce_counter: AtomicU64::new(1),
             metrics,
@@ -1727,6 +2811,15 @@ impl GossipHandle {
         nonce
     }
 
+    /// Install or rotate this node's local FIPS 203 `ML-KEM-768` keypair for incoming
+    /// `CID_ANNOUNCE_KIND_GOSSIP_REKEY` post-compromise security re-key bundles.
+    #[cfg(feature = "pq-mldsa")]
+    pub fn set_gossip_kem_keypair(&self, keypair: GossipKemKeypair) {
+        if let Ok(mut guard) = self.kem_keypair.write() {
+            *guard = Some(keypair);
+        }
+    }
+
     /// Return a cloned snapshot of this handle's bounded `GossipKeyRing`.
     #[must_use]
     pub fn key_ring_snapshot(&self) -> GossipKeyRing {
@@ -1738,10 +2831,23 @@ impl GossipHandle {
     pub fn seal_delta(&self, delta: &GossipDelta) -> Result<BlindedGossipEnvelope, GossipError> {
         let (active_epoch, active_key) = {
             let kr = self.key_ring.read().expect("key_ring lock");
-            (kr.active_epoch(), *kr.active_key())
+            (kr.active_epoch(), Zeroizing::new(*kr.active_key()))
         };
         let nonce = self.next_nonce();
         BlindedGossipEnvelope::seal(&active_key, active_epoch, nonce, delta)
+    }
+
+    /// Seal `delta` into an exact 256-byte forward-secret Option A ratcheted envelope,
+    /// immediately advancing `GossipKeyRing`'s send ratchet chain and zeroizing previous step keys.
+    pub fn seal_ratcheted_delta(
+        &self,
+        delta: &GossipDelta,
+    ) -> Result<BlindedGossipEnvelope, GossipError> {
+        let nonce = self.next_nonce();
+        let mut salt = [0u8; BLINDED_GOSSIP_RATCHET_SALT_BYTES];
+        salt.copy_from_slice(&nonce[4..]);
+        let mut kr = self.key_ring.write().expect("key_ring lock");
+        kr.seal_ratcheted_envelope(delta, salt)
     }
 
     /// Seal `delta` into an exact 256-byte `BlindedGossipEnvelope` using an explicit 32-byte key
@@ -1798,6 +2904,27 @@ impl GossipHandle {
             .broadcast(raw)
             .await
             .map_err(|e| GossipError::Api(format!("{e:#}")))
+    }
+
+    /// Seal and broadcast `delta` inside an exact 256-byte Option A forward-secret ratcheted envelope.
+    pub async fn broadcast_ratcheted_delta(
+        &self,
+        delta: &GossipDelta,
+    ) -> Result<BlindedGossipEnvelope, GossipError> {
+        let env = self.seal_ratcheted_delta(delta)?;
+        self.broadcast_raw_envelope(Bytes::copy_from_slice(&env.to_bytes()))
+            .await?;
+        Ok(env)
+    }
+
+    /// Seal and broadcast a signed `sim_core::SignedRevocation` inside an exact 256-byte Option A
+    /// forward-secret ratcheted envelope.
+    pub async fn broadcast_ratcheted_revocation(
+        &self,
+        revocation: SignedRevocation,
+    ) -> Result<BlindedGossipEnvelope, GossipError> {
+        self.broadcast_ratcheted_delta(&GossipDelta::RevocationNotice(revocation))
+            .await
     }
 
     /// Broadcast a signed `sim_core::SignedRevocation` inside an exact 256-byte `BlindedGossipEnvelope`.
@@ -2122,11 +3249,12 @@ mod tests {
         ));
 
         // Pre-rotation overlap key MUST reject root-scoped CidAnnounce omitting `root_epoch` (`None`)
-        // across RootManifest, RootFault, and RecoveryVeto, while still allowing non-root Revocation.
+        // across RootManifest, RootFault, RecoveryVeto, and GossipRekey, while still allowing non-root Revocation.
         for (idx, kind) in [
             CID_ANNOUNCE_KIND_ROOT_MANIFEST,
             CID_ANNOUNCE_KIND_ROOT_FAULT,
             CID_ANNOUNCE_KIND_RECOVERY_VETO,
+            CID_ANNOUNCE_KIND_GOSSIP_REKEY,
         ]
         .into_iter()
         .enumerate()
@@ -2276,6 +3404,208 @@ mod tests {
         assert!(matches!(
             GossipDelta::decode_compact(&raw),
             Err(GossipError::MalformedPlaintext(_))
+        ));
+    }
+
+    #[test]
+    fn ratcheted_gossip_enforces_forward_secrecy_out_of_order_replay_and_window() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<OverlapKeyEntry>();
+        assert_zeroize_on_drop::<GossipKeyRing>();
+
+        let initial_key = blake3::derive_key("test/ratchet-key", b"mesh-ratchet-v008");
+        let kp_root = DaemonKeypair::from_seed(1, test_seed(1, 21));
+
+        let mut sender = GossipKeyRing::new(5, initial_key);
+        let mut receiver = GossipKeyRing::new(5, initial_key);
+
+        let make_rev = |target_did: u64, ts: u64| {
+            GossipDelta::RevocationNotice(
+                SignedRevocation::sign(
+                    &kp_root,
+                    RevocationBody {
+                        target_cid: None,
+                        target_did: Some(target_did),
+                        issuer: 1,
+                        timestamp: ts,
+                    },
+                )
+                .expect("sign rev"),
+            )
+        };
+
+        let d0 = make_rev(100, 1_700_000_010);
+        let d1 = make_rev(101, 1_700_000_011);
+        let d2 = make_rev(102, 1_700_000_012);
+
+        let e0 = sender
+            .seal_ratcheted_envelope(&d0, [0x10; BLINDED_GOSSIP_RATCHET_SALT_BYTES])
+            .expect("seal step 0");
+        let e1 = sender
+            .seal_ratcheted_envelope(&d1, [0x11; BLINDED_GOSSIP_RATCHET_SALT_BYTES])
+            .expect("seal step 1");
+        let e2 = sender
+            .seal_ratcheted_envelope(&d2, [0x12; BLINDED_GOSSIP_RATCHET_SALT_BYTES])
+            .expect("seal step 2");
+
+        let w0 = e0.to_bytes();
+        let w1 = e1.to_bytes();
+        let w2 = e2.to_bytes();
+        assert_eq!(w0.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(w1.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(w2.len(), BLINDED_GOSSIP_WIRE_BYTES);
+        assert_eq!(extract_ratchet_step_from_nonce(&e0.nonce), 0);
+        assert_eq!(extract_ratchet_step_from_nonce(&e1.nonce), 1);
+        assert_eq!(extract_ratchet_step_from_nonce(&e2.nonce), 2);
+        assert_eq!(sender.send_step(), 3);
+
+        // Forward secrecy: stealing sender's post-step-2 chain key CANNOT open steps 0, 1, or 2.
+        let mut stolen_ring = GossipKeyRing::new(5, *sender.send_chain_key());
+        for wire in [&w0, &w1, &w2] {
+            assert!(matches!(
+                stolen_ring.open_ratcheted_envelope(wire),
+                Err(GossipError::AuthenticationFailed)
+            ));
+        }
+
+        // Forged packet claiming step 20 MUST fail MAC with zero mutation to receiver ratchet state.
+        let mut forged = w2;
+        forged[1..5].copy_from_slice(&20u32.to_be_bytes());
+        assert!(matches!(
+            receiver.open_ratcheted_envelope(&forged),
+            Err(GossipError::AuthenticationFailed)
+        ));
+        assert_eq!(receiver.recv_floor(), 0);
+        assert_eq!(receiver.skipped_keys_len(), 0);
+
+        // Out-of-order open: open step 2 first -> caches steps 0 and 1, recv_floor remains 0.
+        let (opened2, ep2, step2) = receiver.open_ratcheted_envelope(&w2).expect("open step 2");
+        assert_eq!(opened2, d2);
+        assert_eq!(ep2, 5);
+        assert_eq!(step2, 2);
+        assert_eq!(receiver.recv_floor(), 0);
+        assert_eq!(receiver.skipped_keys_len(), 2);
+
+        // Replay of step 2 is rejected immediately.
+        assert!(matches!(
+            receiver.open_ratcheted_envelope(&w2),
+            Err(GossipError::RatchetReplayOrOutOfWindow { step: 2, .. })
+        ));
+
+        // Open step 0 -> consumes & zeroizes skipped key 0, advances recv_floor to 1.
+        let (opened0, ep0, step0) = receiver.open_ratcheted_envelope(&w0).expect("open step 0");
+        assert_eq!(opened0, d0);
+        assert_eq!(ep0, 5);
+        assert_eq!(step0, 0);
+        assert_eq!(receiver.recv_floor(), 1);
+        assert_eq!(receiver.skipped_keys_len(), 1);
+
+        // Open step 1 -> consumes & zeroizes skipped key 1, advances recv_floor past consumed 2 -> 3!
+        let (opened1, ep1, step1) = receiver.open_ratcheted_envelope(&w1).expect("open step 1");
+        assert_eq!(opened1, d1);
+        assert_eq!(ep1, 5);
+        assert_eq!(step1, 1);
+        assert_eq!(receiver.recv_floor(), 3);
+        assert_eq!(receiver.skipped_keys_len(), 0);
+
+        // Replay of step 0 (< recv_floor) and step > recv_floor + MAX_RATCHET_SKIP rejected.
+        assert!(matches!(
+            receiver.open_ratcheted_envelope(&w0),
+            Err(GossipError::RatchetReplayOrOutOfWindow { step: 0, .. })
+        ));
+        let mut far_future = w2;
+        far_future[1..5].copy_from_slice(&(3 + MAX_RATCHET_SKIP + 1).to_be_bytes());
+        assert!(matches!(
+            receiver.open_ratcheted_envelope(&far_future),
+            Err(GossipError::RatchetReplayOrOutOfWindow { .. })
+        ));
+    }
+
+    #[cfg(feature = "pq-mldsa")]
+    #[test]
+    fn mlkem768_rekey_bundle_verifies_decapsulates_and_heals_key_ring() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<GossipKemKeypair>();
+
+        let root_pq = AgileKeypair::from_u64_seed(1, sim_core::SigAlg::HybridEd25519MlDsa44, 9001)
+            .expect("hybrid root keypair");
+        let mut reg = KeyRegistry::new();
+        reg.register_agile_keypair(&root_pq);
+
+        let kem_peer_a = GossipKemKeypair::from_u64_seed(10, 1001);
+        let kem_peer_b = GossipKemKeypair::from_u64_seed(20, 2002);
+        let kem_outsider = GossipKemKeypair::from_u64_seed(30, 3003);
+        assert_eq!(
+            kem_peer_a.encapsulation_key_bytes().len(),
+            MLKEM768_ENCAP_KEY_BYTES
+        );
+
+        let (bundle, issuer_secret) = GossipRekeyBundle::seal_and_sign(
+            &root_pq,
+            1,
+            2,
+            &[
+                (10, kem_peer_a.encapsulation_key_bytes()),
+                (20, kem_peer_b.encapsulation_key_bytes()),
+            ],
+            [0x77u8; 32],
+        )
+        .expect("seal & sign rekey bundle");
+        assert_eq!(bundle.recipients.len(), 2);
+        assert_eq!(
+            bundle.recipients[0].kem_ciphertext.len(),
+            MLKEM768_CIPHERTEXT_BYTES
+        );
+        assert_eq!(
+            bundle.recipients[1].kem_ciphertext.len(),
+            MLKEM768_CIPHERTEXT_BYTES
+        );
+
+        // CBOR roundtrip & agile signature verification.
+        let raw_cbor = to_dag_cbor(&bundle).expect("cbor encode");
+        let decoded: GossipRekeyBundle = from_dag_cbor(&raw_cbor).expect("cbor decode");
+        decoded.verify_with_registry(&reg).expect("verify bundle");
+
+        let sec_a = decoded
+            .decapsulate_for(&kem_peer_a)
+            .expect("decapsulate peer A");
+        let sec_b = decoded
+            .decapsulate_for(&kem_peer_b)
+            .expect("decapsulate peer B");
+        assert_eq!(*sec_a, *issuer_secret);
+        assert_eq!(*sec_b, *issuer_secret);
+        assert!(decoded.decapsulate_for(&kem_outsider).is_err());
+
+        // Tampered wrap_tag fails closed.
+        let mut bad_bundle = decoded.clone();
+        bad_bundle.recipients[0].wrap_tag[0] ^= 0xFF;
+        assert!(bad_bundle.verify_with_registry(&reg).is_err());
+        assert!(matches!(
+            bad_bundle.decapsulate_for(&kem_peer_a),
+            Err(GossipError::AuthenticationFailed)
+        ));
+
+        // Applying ML-KEM rekey heals both rings to identical post-rekey state and enforces monotonic rekey_gen.
+        let compromised_key = blake3::derive_key("test/compromised", b"pre-rekey");
+        let mut ring_a = GossipKeyRing::new(2, compromised_key);
+        let mut ring_b = GossipKeyRing::new(2, compromised_key);
+        ring_a
+            .apply_mlkem_rekey(1, *sec_a)
+            .expect("apply rekey gen 1 on A");
+        ring_b
+            .apply_mlkem_rekey(1, *sec_b)
+            .expect("apply rekey gen 1 on B");
+        assert_eq!(ring_a.rekey_gen(), 1);
+        assert_eq!(ring_a.active_key(), ring_b.active_key());
+        assert_ne!(ring_a.active_key(), &compromised_key);
+
+        // Replay of same or older rekey_gen fails closed.
+        assert!(matches!(
+            ring_a.apply_mlkem_rekey(1, [0xAA; 32]),
+            Err(GossipError::NonMonotonicRekeyGen {
+                candidate_gen: 1,
+                current_gen: 1
+            })
         ));
     }
 }

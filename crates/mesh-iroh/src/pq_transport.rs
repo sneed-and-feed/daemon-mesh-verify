@@ -15,9 +15,10 @@ use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 use sim_core::{
     AgileKeypair, CryptoError, Did, KeyRegistry, PublicKeyMaterial, SigAlg, SignatureMaterial,
-    Tier, verify_agile_raw,
+    SignerBackend, Tier, verify_agile_raw,
 };
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::handler::{SessionBinding, SessionBindingVerifier};
 
@@ -71,10 +72,13 @@ pub fn classical_only_crypto_provider() -> Arc<CryptoProvider> {
 }
 
 /// Export a 32-byte connection-unique session-binding token bound to `TLS_EXPORTER_LABEL`
-/// and the connection's negotiated ALPN.
-pub fn export_session_binding_token(conn: &Connection) -> Result<[u8; 32], PqTransportError> {
-    let mut ekm = [0u8; 32];
-    conn.export_keying_material(&mut ekm, TLS_EXPORTER_LABEL, conn.alpn())
+/// and the connection's negotiated ALPN, wrapped in [`Zeroizing`] so stack/heap copies are
+/// cleared on drop.
+pub fn export_session_binding_token(
+    conn: &Connection,
+) -> Result<Zeroizing<[u8; 32]>, PqTransportError> {
+    let mut ekm = Zeroizing::new([0u8; 32]);
+    conn.export_keying_material(&mut *ekm, TLS_EXPORTER_LABEL, conn.alpn())
         .map_err(|err| PqTransportError::ExporterFailed(format!("{err:?}")))?;
     Ok(ekm)
 }
@@ -96,6 +100,18 @@ pub fn sign_tls_exporter_binding(
 ) -> Result<SignatureMaterial, CryptoError> {
     let msg = exporter_binding_message(alpn, kp.did(), exporter_token);
     kp.sign_raw(DOMAIN_TLS_EXPORTER_BINDING, &msg)
+}
+
+/// Sign a TLS-exporter channel-binding proof over `alpn || signer.did().to_be_bytes() || exporter_token`
+/// under `DOMAIN_TLS_EXPORTER_BINDING` using any [`SignerBackend`] (including non-exportable
+/// hardware enclaves such as [`sim_core::MockHardwareEnclaveSigner`]).
+pub fn sign_tls_exporter_binding_with_backend(
+    signer: &dyn SignerBackend,
+    alpn: &[u8],
+    exporter_token: &[u8; 32],
+) -> Result<SignatureMaterial, CryptoError> {
+    let msg = exporter_binding_message(alpn, signer.did(), exporter_token);
+    signer.sign_raw(DOMAIN_TLS_EXPORTER_BINDING, &msg)
 }
 
 /// Verify a TLS-exporter channel-binding proof over `alpn || presenter_did.to_be_bytes() || exporter_token`
@@ -295,5 +311,49 @@ mod tests {
 
         // Non-TlsExporter binding fails closed.
         assert!(!verifier.verify_binding(42, &SessionBinding::Ed25519EndpointId([0u8; 32]), &reg));
+    }
+
+    #[test]
+    fn signer_backend_exporter_binding_enforces_user_presence_and_verifies() {
+        use sim_core::{EnclaveKind, MockHardwareEnclaveSigner};
+
+        let att_key = [0x44u8; 32];
+        let enclave = MockHardwareEnclaveSigner::from_u64_seed(
+            77,
+            SigAlg::Ed25519,
+            7701,
+            EnclaveKind::SecureEnclave,
+            att_key,
+            true,
+        )
+        .expect("create mock enclave");
+        let mut reg = KeyRegistry::new();
+        reg.register_signer(&enclave);
+
+        let alpn = b"/sneed-daemon/auth-cbor/1";
+        let token = [0xCDu8; 32];
+
+        // Fails closed before user presence is authorized.
+        assert!(matches!(
+            sign_tls_exporter_binding_with_backend(&enclave, alpn, &token),
+            Err(CryptoError::UserPresenceRequired(77))
+        ));
+        assert_eq!(enclave.sign_counter(), 0);
+
+        enclave.authorize_user_presence(true);
+        let proof = sign_tls_exporter_binding_with_backend(&enclave, alpn, &token)
+            .expect("sign exporter binding with mock enclave");
+        assert_eq!(enclave.sign_counter(), 1);
+
+        let verifier = TlsExporterSessionBindingVerifier;
+        assert!(verifier.verify_binding(
+            77,
+            &SessionBinding::TlsExporter {
+                exporter_token: token,
+                alpn: alpn.to_vec(),
+                l7_binding_proof: Some(proof),
+            },
+            &reg
+        ));
     }
 }

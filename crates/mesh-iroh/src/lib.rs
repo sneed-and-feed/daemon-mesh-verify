@@ -30,11 +30,14 @@ use iroh_mdns_address_lookup::MdnsAddressLookup;
 use sim_core::{
     AgileKeypair, CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, Did,
     NodeState, PublicKeyMaterial, RootFaultEvidence, SigAlg, SignatureMaterial, SignedRecoveryVeto,
-    SignedRevocation, SignedUserPresenceAttestation, Timestamp, UserPresenceBody, to_dag_cbor,
+    SignedRevocation, SignedUserPresenceAttestation, SignerBackend, Timestamp, UserPresenceBody,
+    to_dag_cbor,
 };
 use sim_policy::PolicyEngine;
 use thiserror::Error;
 use tokio::time::timeout;
+#[cfg(feature = "pq-mldsa")]
+use zeroize::Zeroizing;
 
 pub use mesh_codec::session::{
     AuthSessionEvent, AuthSessionMachine, AuthSessionOutput, AuthSessionState, ByteCidAuthSession,
@@ -48,9 +51,20 @@ pub use mesh_codec::wire_cell::{
 use crate::cache::CidCache;
 use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
 use crate::gossip::{
-    ArtifactFetchHandler, ArtifactStore, CID_ANNOUNCE_KIND_REVOCATION, DAEMON_ARTIFACT_ALPN,
-    GossipError, GossipHandle, GossipKeyRing, MAX_ARTIFACT_BYTES, SignedFaultEvidence,
-    SignedRootFaultEvidence, revocation_topic_id,
+    ArtifactFetchHandler, ArtifactStore, BlindedGossipEnvelope, CID_ANNOUNCE_KIND_REVOCATION,
+    DAEMON_ARTIFACT_ALPN, GossipDelta, GossipError, GossipHandle, GossipKeyRing,
+    MAX_ARTIFACT_BYTES, SignedFaultEvidence, SignedRootFaultEvidence, revocation_topic_id,
+};
+pub use crate::gossip::{
+    BLINDED_GOSSIP_RATCHET_AAD_BYTES, BLINDED_GOSSIP_RATCHET_SALT_BYTES,
+    CID_ANNOUNCE_KIND_GOSSIP_REKEY, DOMAIN_GOSSIP_PQ_REKEY, DOMAIN_GOSSIP_RATCHET,
+    MAX_RATCHET_SKIP, encode_ratchet_nonce, epoch_step_aad_bytes, extract_ratchet_salt_from_nonce,
+    extract_ratchet_step_from_nonce,
+};
+#[cfg(feature = "pq-mldsa")]
+pub use crate::gossip::{
+    GossipKemKeypair, GossipRekeyBundle, GossipRekeyRecipient, MLKEM768_CIPHERTEXT_BYTES,
+    MLKEM768_ENCAP_KEY_BYTES, MLKEM768_SEED_BYTES, MLKEM768_SHARED_SECRET_BYTES,
 };
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
 pub use crate::handler::{Ed25519SessionBindingVerifier, SessionBinding, SessionBindingVerifier};
@@ -58,7 +72,8 @@ pub use crate::pq_transport::{
     DOMAIN_TLS_EXPORTER_BINDING, PqEnforcementPolicy, PqTransportError, TLS_EXPORTER_LABEL,
     TlsExporterSessionBindingVerifier, classical_only_crypto_provider,
     export_session_binding_token, is_pq_kem_negotiated, negotiated_kx_group,
-    pq_only_crypto_provider, sign_tls_exporter_binding, verify_tls_exporter_binding,
+    pq_only_crypto_provider, sign_tls_exporter_binding, sign_tls_exporter_binding_with_backend,
+    verify_tls_exporter_binding,
 };
 use crate::root_recovery::{
     GuardianRecoveryProposal, RootRecoveryError, RootSuccessorRotation, RootTransitionBundle,
@@ -603,6 +618,60 @@ impl DaemonNode {
         Ok(())
     }
 
+    /// Seal and broadcast a `GossipDelta` inside an exact 256-byte forward-secret Option A
+    /// ratcheted envelope (`version = 0x01`, 12-byte `(epoch, step)` AAD).
+    pub async fn broadcast_ratcheted_delta(
+        &self,
+        delta: &GossipDelta,
+    ) -> Result<BlindedGossipEnvelope, NodeError> {
+        Ok(self.gossip.broadcast_ratcheted_delta(delta).await?)
+    }
+
+    /// Seal and broadcast a signed revocation inside an exact 256-byte forward-secret Option A
+    /// ratcheted envelope.
+    pub async fn broadcast_ratcheted_revocation(
+        &self,
+        revocation: SignedRevocation,
+    ) -> Result<BlindedGossipEnvelope, NodeError> {
+        Ok(self
+            .gossip
+            .broadcast_ratcheted_revocation(revocation)
+            .await?)
+    }
+
+    /// Install or rotate this node's local FIPS 203 `ML-KEM-768` keypair used to decapsulate
+    /// incoming `CID_ANNOUNCE_KIND_GOSSIP_REKEY` post-compromise security re-key bundles.
+    #[cfg(feature = "pq-mldsa")]
+    pub fn set_gossip_kem_keypair(&self, keypair: GossipKemKeypair) {
+        self.gossip.set_gossip_kem_keypair(keypair);
+    }
+
+    /// Publish a signed FIPS 203 `ML-KEM-768` [`GossipRekeyBundle`] into the local bounded
+    /// `ArtifactStore`, announce it via `0x06 CidAnnounce` (`kind = CID_ANNOUNCE_KIND_GOSSIP_REKEY = 7`)
+    /// under the current gossip key so peers can fetch and decapsulate it, and immediately advance
+    /// this node's own `GossipKeyRing` via `apply_mlkem_rekey`.
+    #[cfg(feature = "pq-mldsa")]
+    pub async fn broadcast_gossip_rekey(
+        &self,
+        bundle: GossipRekeyBundle,
+        local_shared_secret: [u8; 32],
+    ) -> Result<Cid, NodeError> {
+        let local_shared_secret = Zeroizing::new(local_shared_secret);
+        let raw = to_dag_cbor(&bundle)?;
+        let cid = self
+            .broadcast_cid_announce(CID_ANNOUNCE_KIND_GOSSIP_REKEY, Some(bundle.root_epoch), raw)
+            .await?;
+        self.ctx
+            .gossip_key_ring
+            .write()
+            .map_err(|_| {
+                NodeError::Gossip(GossipError::PqRekey("key_ring lock poisoned".to_owned()))
+            })?
+            .apply_mlkem_rekey(bundle.rekey_gen, *local_shared_secret)
+            .map_err(NodeError::Gossip)?;
+        Ok(cid)
+    }
+
     /// Verify and instantly activate a pre-committed `RootSuccessorRotation` (`0` delay),
     /// rotating `mesh_gossip_key` with bounded overlap and immediately dropping omitted devices.
     pub fn apply_successor_rotation(
@@ -826,6 +895,68 @@ impl DaemonNode {
             .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
         let exporter_token = export_session_binding_token(&conn)?;
         let proof = sign_tls_exporter_binding(agile_keypair, conn.alpn(), &exporter_token)?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+
+        let _binding_wire_bytes =
+            write_frame_with_profile(&mut send, &WireFrame::ExporterBindingProof(proof), profile)
+                .await?;
+        let initial_wire_bytes = write_frame_with_profile(&mut send, &cold_frame, profile).await?;
+        let _ = send.finish();
+
+        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+        let receipt = match reply {
+            WireFrame::PolicyReceipt(r) => r,
+            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+        };
+
+        let connection_close = if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            conn.close(0u32.into(), b"done");
+            None
+        };
+
+        Ok(InvokeOutcome {
+            receipt,
+            initial_wire_bytes,
+            hydration_wire_bytes: None,
+            hydrated_cids: Vec::new(),
+            connection_close,
+        })
+    }
+
+    /// Send a `0x02` Cold `CapabilityBundle` preceded by a live QUIC `0x06 ExporterBindingProof`
+    /// signed via any [`SignerBackend`] (e.g., [`sim_core::MockHardwareEnclaveSigner`]) over
+    /// the connection's exported TLS keying material and negotiated ALPN.
+    pub async fn invoke_cold_with_exporter_backend(
+        &self,
+        target: impl Into<EndpointAddr>,
+        meta: InvokeMeta,
+        bundle: &CapabilityBundle,
+        signer: &dyn SignerBackend,
+    ) -> Result<InvokeOutcome, NodeError> {
+        let profile = self.ctx.pq_policy.wire_profile;
+        let bundle_bytes = bundle.encode_dag_cbor()?;
+        let cold_frame = WireFrame::ColdBundle { meta, bundle_bytes };
+
+        let conn = self
+            .endpoint()
+            .connect(target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
+        let exporter_token = export_session_binding_token(&conn)?;
+        let proof = sign_tls_exporter_binding_with_backend(signer, conn.alpn(), &exporter_token)?;
 
         let (mut send, mut recv) = conn
             .open_bi()

@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "sim-eval complete: {} | git_sha={} | lean_toolchain={} | matrix_rows={} | pareto_rows={} | roc_rows={} | transit_rows={} | root_recovery_rows={} | incidents={} | plots={} | out={}",
+        "sim-eval complete: {} | git_sha={} | lean_toolchain={} | matrix_rows={} | pareto_rows={} | roc_rows={} | transit_rows={} | root_recovery_rows={} | radio_budget_rows={} | incidents={} | plots={} | out={}",
         meta.seed_spec,
         meta.git_sha,
         meta.lean_toolchain,
@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         report.ranging_roc.len(),
         report.transit_and_correlation.len(),
         report.root_recovery.len(),
+        report.radio_link_budget.len(),
         report.incidents.len(),
         cli.plots,
         cli.out.display()

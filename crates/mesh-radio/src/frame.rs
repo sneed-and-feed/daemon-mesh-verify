@@ -126,16 +126,26 @@ pub fn crc16_ccitt(data: &[u8]) -> u16 {
     crc16_ccitt_update(0xFFFF, data)
 }
 
+#[inline]
+const fn crc16_ccitt_step_bit(crc: u16) -> u16 {
+    if (crc & 0x8000) != 0 {
+        (crc << 1) ^ 0x1021
+    } else {
+        crc << 1
+    }
+}
+
 fn crc16_ccitt_update(mut crc: u16, data: &[u8]) -> u16 {
     for &byte in data {
         crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            if (crc & 0x8000) != 0 {
-                crc = (crc << 1) ^ 0x1021;
-            } else {
-                crc <<= 1;
-            }
-        }
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
+        crc = crc16_ccitt_step_bit(crc);
     }
     crc
 }
@@ -143,6 +153,116 @@ fn crc16_ccitt_update(mut crc: u16, data: &[u8]) -> u16 {
 fn crc16_ccitt_header_and_payload(header_prefix: &[u8; 7], payload: &[u8]) -> u16 {
     let crc = crc16_ccitt_update(0xFFFF, header_prefix);
     crc16_ccitt_update(crc, payload)
+}
+
+/// Zero-allocation parsed view of a verified packet-radio fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BorrowedRadioFragment<'a> {
+    pub kind: RadioPayloadKind,
+    pub msg_id: u16,
+    pub frag_idx: u8,
+    pub frag_total: u8,
+    pub payload: &'a [u8],
+    pub crc16: u16,
+}
+
+/// Zero-allocation `Copy` error enum returned by [`parse_fragment_borrowed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameParseErr {
+    FrameTooShort {
+        len: usize,
+        min: usize,
+    },
+    MtuExceeded {
+        profile: RadioMtuProfile,
+        len: usize,
+        mtu: usize,
+    },
+    InvalidMagic(u8),
+    UnknownPayloadKind(u8),
+    InvalidFragmentHeader {
+        frag_idx: u8,
+        frag_total: u8,
+    },
+    PayloadLengthMismatch {
+        declared: usize,
+        actual: usize,
+    },
+    CrcMismatch {
+        expected: u16,
+        computed: u16,
+    },
+}
+
+impl From<FrameParseErr> for RadioError {
+    fn from(err: FrameParseErr) -> Self {
+        match err {
+            FrameParseErr::FrameTooShort { len, min } => Self::FrameTooShort { len, min },
+            FrameParseErr::MtuExceeded { profile, len, mtu } => {
+                Self::MtuExceeded { profile, len, mtu }
+            }
+            FrameParseErr::InvalidMagic(b) => Self::InvalidMagic(b),
+            FrameParseErr::UnknownPayloadKind(b) => Self::UnknownPayloadKind(b),
+            FrameParseErr::InvalidFragmentHeader {
+                frag_idx,
+                frag_total,
+            } => Self::InvalidFragmentHeader {
+                frag_idx,
+                frag_total,
+            },
+            FrameParseErr::PayloadLengthMismatch { declared, actual } => {
+                Self::PayloadLengthMismatch { declared, actual }
+            }
+            FrameParseErr::CrcMismatch { expected, computed } => {
+                Self::CrcMismatch { expected, computed }
+            }
+        }
+    }
+}
+
+/// Encode a single packet-radio fragment directly into caller-owned buffer `out` with zero heap
+/// allocations, returning total bytes written (`RADIO_HEADER_BYTES + chunk.len()`).
+pub(crate) fn encode_fragment_into_slice(
+    profile: RadioMtuProfile,
+    kind: RadioPayloadKind,
+    msg_id: u16,
+    frag_idx: u8,
+    frag_total: u8,
+    chunk: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if chunk.is_empty()
+        || chunk.len() > profile.max_fragment_payload_bytes()
+        || frag_total == 0
+        || usize::from(frag_total) > MAX_RADIO_FRAGMENTS
+        || frag_idx >= frag_total
+    {
+        return None;
+    }
+    let total_len = RADIO_HEADER_BYTES.checked_add(chunk.len())?;
+    if total_len > profile.max_packet_bytes() || out.len() < total_len {
+        return None;
+    }
+
+    let packed_frag = (frag_idx << 4) | (frag_total & 0x0F);
+    let msg_id_be = msg_id.to_be_bytes();
+    let len_be = (chunk.len() as u16).to_be_bytes();
+    let header_prefix = [
+        RADIO_FRAME_MAGIC,
+        kind as u8,
+        msg_id_be[0],
+        msg_id_be[1],
+        packed_frag,
+        len_be[0],
+        len_be[1],
+    ];
+    let crc = crc16_ccitt_header_and_payload(&header_prefix, chunk);
+    let crc_be = crc.to_be_bytes();
+
+    out[..7].copy_from_slice(&header_prefix);
+    out[7..9].copy_from_slice(&crc_be);
+    out[RADIO_HEADER_BYTES..total_len].copy_from_slice(chunk);
+    Some(total_len)
 }
 
 /// Fragment `payload` into bounded CRC-protected packet-radio frames fitting strictly within
@@ -185,26 +305,18 @@ pub fn fragment_payload(
     let mut frames = Vec::with_capacity(frag_total);
 
     for (idx, chunk) in payload.chunks(max_chunk).enumerate() {
-        let frag_idx_u8 = idx as u8;
-        let packed_frag = (frag_idx_u8 << 4) | (frag_total_u8 & 0x0F);
-        let msg_id_be = msg_id.to_be_bytes();
-        let len_be = (chunk.len() as u16).to_be_bytes();
-
-        let header_prefix = [
-            RADIO_FRAME_MAGIC,
-            kind as u8,
-            msg_id_be[0],
-            msg_id_be[1],
-            packed_frag,
-            len_be[0],
-            len_be[1],
-        ];
-        let crc = crc16_ccitt_header_and_payload(&header_prefix, chunk);
-
-        let mut frame = Vec::with_capacity(RADIO_HEADER_BYTES + chunk.len());
-        frame.extend_from_slice(&header_prefix);
-        frame.extend_from_slice(&crc.to_be_bytes());
-        frame.extend_from_slice(chunk);
+        let mut frame = vec![0u8; RADIO_HEADER_BYTES + chunk.len()];
+        let written = encode_fragment_into_slice(
+            profile,
+            kind,
+            msg_id,
+            idx as u8,
+            frag_total_u8,
+            chunk,
+            &mut frame,
+        )
+        .expect("validated radio fragment fits within profile MTU");
+        debug_assert_eq!(written, frame.len());
         debug_assert!(frame.len() <= profile.max_packet_bytes());
         frames.push(frame);
     }
@@ -212,32 +324,41 @@ pub fn fragment_payload(
     Ok(frames)
 }
 
-/// Validate MTU bounds, magic, payload kind, fragment indices, payload length, and CRC-16/CCITT
-/// over `raw` before returning a parsed [`RadioFragment`].
-pub fn parse_fragment(raw: &[u8], profile: RadioMtuProfile) -> Result<RadioFragment, RadioError> {
+/// Zero-allocation validation of MTU bounds, magic, payload kind, fragment indices,
+/// payload length, and CRC-16/CCITT over `raw`.
+pub(crate) fn parse_fragment_borrowed(
+    raw: &[u8],
+    profile: RadioMtuProfile,
+) -> Result<BorrowedRadioFragment<'_>, FrameParseErr> {
     if raw.len() < RADIO_HEADER_BYTES {
-        return Err(RadioError::FrameTooShort {
+        return Err(FrameParseErr::FrameTooShort {
             len: raw.len(),
             min: RADIO_HEADER_BYTES,
         });
     }
     if raw.len() > profile.max_packet_bytes() {
-        return Err(RadioError::MtuExceeded {
+        return Err(FrameParseErr::MtuExceeded {
             profile,
             len: raw.len(),
             mtu: profile.max_packet_bytes(),
         });
     }
     if raw[0] != RADIO_FRAME_MAGIC {
-        return Err(RadioError::InvalidMagic(raw[0]));
+        return Err(FrameParseErr::InvalidMagic(raw[0]));
     }
 
-    let kind = RadioPayloadKind::from_u8(raw[1])?;
+    let kind = match raw[1] {
+        1 => RadioPayloadKind::Gossip256,
+        2 => RadioPayloadKind::AuthCell640,
+        3 => RadioPayloadKind::AuthReceipt640,
+        4 => RadioPayloadKind::OracleReport,
+        other => return Err(FrameParseErr::UnknownPayloadKind(other)),
+    };
     let msg_id = u16::from_be_bytes([raw[2], raw[3]]);
     let frag_idx = (raw[4] >> 4) & 0x0F;
     let frag_total = raw[4] & 0x0F;
     if frag_total == 0 || usize::from(frag_total) > MAX_RADIO_FRAGMENTS || frag_idx >= frag_total {
-        return Err(RadioError::InvalidFragmentHeader {
+        return Err(FrameParseErr::InvalidFragmentHeader {
             frag_idx,
             frag_total,
         });
@@ -246,13 +367,13 @@ pub fn parse_fragment(raw: &[u8], profile: RadioMtuProfile) -> Result<RadioFragm
     let declared_len = usize::from(u16::from_be_bytes([raw[5], raw[6]]));
     let payload_slice = &raw[RADIO_HEADER_BYTES..];
     if declared_len == 0 || declared_len != payload_slice.len() {
-        return Err(RadioError::PayloadLengthMismatch {
+        return Err(FrameParseErr::PayloadLengthMismatch {
             declared: declared_len,
             actual: payload_slice.len(),
         });
     }
     if declared_len > profile.max_fragment_payload_bytes() {
-        return Err(RadioError::MtuExceeded {
+        return Err(FrameParseErr::MtuExceeded {
             profile,
             len: raw.len(),
             mtu: profile.max_packet_bytes(),
@@ -263,19 +384,33 @@ pub fn parse_fragment(raw: &[u8], profile: RadioMtuProfile) -> Result<RadioFragm
     let header_prefix: [u8; 7] = [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]];
     let computed_crc = crc16_ccitt_header_and_payload(&header_prefix, payload_slice);
     if computed_crc != expected_crc {
-        return Err(RadioError::CrcMismatch {
+        return Err(FrameParseErr::CrcMismatch {
             expected: expected_crc,
             computed: computed_crc,
         });
     }
 
-    Ok(RadioFragment {
+    Ok(BorrowedRadioFragment {
         kind,
         msg_id,
         frag_idx,
         frag_total,
-        payload: payload_slice.to_vec(),
+        payload: payload_slice,
         crc16: expected_crc,
+    })
+}
+
+/// Validate MTU bounds, magic, payload kind, fragment indices, payload length, and CRC-16/CCITT
+/// over `raw` before returning a parsed [`RadioFragment`].
+pub fn parse_fragment(raw: &[u8], profile: RadioMtuProfile) -> Result<RadioFragment, RadioError> {
+    let borrowed = parse_fragment_borrowed(raw, profile)?;
+    Ok(RadioFragment {
+        kind: borrowed.kind,
+        msg_id: borrowed.msg_id,
+        frag_idx: borrowed.frag_idx,
+        frag_total: borrowed.frag_total,
+        payload: borrowed.payload.to_vec(),
+        crc16: borrowed.crc16,
     })
 }
 

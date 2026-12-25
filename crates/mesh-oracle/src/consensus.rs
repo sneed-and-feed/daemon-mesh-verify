@@ -388,7 +388,7 @@ pub struct AggregationOutcome {
     pub rejected_count: usize,
 }
 
-fn exact_median_i64(sorted: &[i64]) -> i64 {
+pub(crate) fn exact_median_i64(sorted: &[i64]) -> i64 {
     debug_assert!(!sorted.is_empty());
     let n = sorted.len();
     if n.is_multiple_of(2) {
@@ -400,7 +400,7 @@ fn exact_median_i64(sorted: &[i64]) -> i64 {
     }
 }
 
-fn exact_median_u64(sorted: &[u64]) -> u64 {
+pub(crate) fn exact_median_u64(sorted: &[u64]) -> u64 {
     debug_assert!(!sorted.is_empty());
     let n = sorted.len();
     if n.is_multiple_of(2) {

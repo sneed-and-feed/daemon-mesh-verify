@@ -87,3 +87,6 @@ pub enum RadioError {
     #[error("missing presenter SessionBinding for radio AuthCell640 evaluation")]
     MissingSessionBinding,
 }
+
+#[cfg(kani)]
+mod kani_proofs;

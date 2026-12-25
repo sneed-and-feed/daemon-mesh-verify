@@ -1138,3 +1138,6 @@ when {
             .expect("shutdown");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

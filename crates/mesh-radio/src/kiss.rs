@@ -21,6 +21,155 @@ pub const KISS_CMD_DATA: u8 = 0x00;
 /// Strict upper bound on a single unescaped KISS frame payload to bound memory on noisy links.
 pub const MAX_KISS_FRAME_BYTES: usize = 2048;
 
+/// Zero-allocation KISS port-0 data frame encoder writing
+/// `[FEND][0x00][escaped(payload)...][FEND]` into `out`, returning written length.
+#[cfg(kani)]
+pub(crate) fn kiss_encode_into_slice(payload: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    if out.len() < 3 {
+        return None;
+    }
+    out[pos] = KISS_FEND;
+    pos += 1;
+    out[pos] = KISS_CMD_DATA;
+    pos += 1;
+    for &byte in payload {
+        match byte {
+            KISS_FEND => {
+                if pos + 2 >= out.len() {
+                    return None;
+                }
+                out[pos] = KISS_FESC;
+                out[pos + 1] = KISS_TFEND;
+                pos += 2;
+            }
+            KISS_FESC => {
+                if pos + 2 >= out.len() {
+                    return None;
+                }
+                out[pos] = KISS_FESC;
+                out[pos + 1] = KISS_TFESC;
+                pos += 2;
+            }
+            other => {
+                if pos + 1 >= out.len() {
+                    return None;
+                }
+                out[pos] = other;
+                pos += 1;
+            }
+        }
+    }
+    out[pos] = KISS_FEND;
+    pos += 1;
+    Some(pos)
+}
+
+/// Zero-allocation `Copy` error enum for stack-based KISS decoding under Kani CBMC.
+#[cfg(kani)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KissSliceError {
+    TruncatedEscapeBeforeFend,
+    InvalidEscapeOctet(u8),
+    FrameTooLarge,
+}
+
+/// Zero-allocation stack-backed KISS byte-stream decoder mirroring [`KissStreamDecoder`]
+/// state transitions 1-to-1 for exhaustive Kani CBMC bit-vector verification.
+#[cfg(kani)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KissSliceDecoder<const N: usize> {
+    in_frame: bool,
+    escaped: bool,
+    len: usize,
+    buf: [u8; N],
+    max_frame_bytes: usize,
+}
+
+#[cfg(kani)]
+impl<const N: usize> KissSliceDecoder<N> {
+    pub(crate) fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
+        let cap = max_frame_bytes.max(1);
+        assert!(cap + 1 <= N);
+        Self {
+            in_frame: false,
+            escaped: false,
+            len: 0,
+            buf: [0u8; N],
+            max_frame_bytes: cap,
+        }
+    }
+
+    pub(crate) const fn has_pending_partial(&self) -> bool {
+        self.len > 0 || self.escaped
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.in_frame = false;
+        self.escaped = false;
+        self.len = 0;
+    }
+
+    fn push_unescaped(&mut self, byte: u8) -> Result<(), KissSliceError> {
+        if self.len >= self.max_frame_bytes.saturating_add(1) {
+            self.reset();
+            return Err(KissSliceError::FrameTooLarge);
+        }
+        self.buf[self.len] = byte;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Feed a single byte; returns `Ok(Some(len))` and copies the emitted port-0 data frame into
+    /// `out_frame[..len]` when a complete frame terminates on `KISS_FEND`.
+    pub(crate) fn push_byte(
+        &mut self,
+        byte: u8,
+        out_frame: &mut [u8],
+    ) -> Result<Option<usize>, KissSliceError> {
+        if byte == KISS_FEND {
+            if self.escaped {
+                self.reset();
+                return Err(KissSliceError::TruncatedEscapeBeforeFend);
+            }
+            let mut emitted: Option<usize> = None;
+            if self.in_frame && self.len > 0 {
+                let cmd = self.buf[0];
+                if (cmd & 0x0F) == KISS_CMD_DATA && self.len > 1 {
+                    let payload_len = self.len - 1;
+                    out_frame[..payload_len].copy_from_slice(&self.buf[1..self.len]);
+                    emitted = Some(payload_len);
+                }
+                self.len = 0;
+            }
+            self.in_frame = true;
+            return Ok(emitted);
+        }
+
+        if !self.in_frame {
+            return Ok(None);
+        }
+
+        if self.escaped {
+            self.escaped = false;
+            let unescaped = match byte {
+                KISS_TFEND => KISS_FEND,
+                KISS_TFESC => KISS_FESC,
+                other => {
+                    self.reset();
+                    return Err(KissSliceError::InvalidEscapeOctet(other));
+                }
+            };
+            self.push_unescaped(unescaped)?;
+        } else if byte == KISS_FESC {
+            self.escaped = true;
+        } else {
+            self.push_unescaped(byte)?;
+        }
+        Ok(None)
+    }
+}
+
 /// Encode `payload` as a standard KISS port-0 data frame:
 /// `[FEND][0x00][escaped(payload)...][FEND]`.
 #[must_use]

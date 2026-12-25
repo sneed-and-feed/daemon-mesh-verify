@@ -1,0 +1,435 @@
+#![forbid(unsafe_code)]
+//! Zero-dependency compiled Verus v2 golden-vector parity harness.
+//!
+//! Links directly against the `verus --compile` artifact (`libmesh_verus_v2.rlib`) and
+//! executes the exact verified Rust functions across `guard_proofs`, `oracle_proofs`,
+//! and `radio_proofs` against comprehensive deterministic golden test vectors.
+
+extern crate mesh_verus_v2;
+
+use mesh_verus_v2::guard_proofs::{
+    AnnotationOverrides, CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector,
+    DMR1_MAGIC_0, DMR1_MAGIC_1, DMR1_MAGIC_2, DMR1_MAGIC_3, Dmr1Error, EffectiveAnnotations,
+    InvocationFingerprint, LeaseDenial, LeaseLedgerModel, SensitivityLabel, ToolAnnotations,
+    compute_dmr1_chain_tag, encode_dmr1_frame, parse_dmr1_journal,
+    verify_continuity_cyclic_thrash_soundness, verify_effective_annotations_conservative_top,
+    verify_lease_checked_spend_and_nonce_fifo,
+};
+use mesh_verus_v2::oracle_proofs::{
+    abs_diff_i64, median_floor_sorted_i64, midpoint_floor_i64, select_inlier_quorum,
+    verify_integer_median_no_overflow_and_bounded,
+};
+use mesh_verus_v2::radio_proofs::{
+    DedupeKey, DedupeRing, KISS_CMD_DATA, KISS_FEND, KISS_FESC, KISS_TFEND, KISS_TFESC, KissError,
+    KissStreamDecoder, RadioFragment, RadioReassemblyError, ReassemblyTable,
+    exec_kiss_chunked_roundtrip, kiss_encode_frame, verify_reassembly_and_dedupe_bounds,
+};
+
+fn check_guard_vectors() -> usize {
+    let mut count = 0usize;
+
+    // 1. Sensitivity lattice (I4)
+    let labels = [SensitivityLabel::Public, SensitivityLabel::Sensitive];
+    for &a in &labels {
+        for &b in &labels {
+            let j = a.join(b);
+            let expected = match (a, b) {
+                (SensitivityLabel::Public, SensitivityLabel::Public) => SensitivityLabel::Public,
+                _ => SensitivityLabel::Sensitive,
+            };
+            assert_eq!(j, expected);
+            count += 1;
+        }
+    }
+    assert_eq!(
+        SensitivityLabel::Sensitive.join(SensitivityLabel::Public),
+        SensitivityLabel::Sensitive
+    );
+    assert!(SensitivityLabel::Sensitive.is_sensitive());
+    assert!(!SensitivityLabel::Public.is_sensitive());
+    count += 1;
+
+    // 2. Conservative top annotations (I2)
+    let omitted = ToolAnnotations::omitted();
+    let top = omitted.resolve_conservative();
+    assert_eq!(
+        top,
+        EffectiveAnnotations {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        }
+    );
+    let hints = ToolAnnotations {
+        read_only_hint: Some(true),
+        destructive_hint: Some(false),
+        idempotent_hint: Some(true),
+        open_world_hint: Some(false),
+    };
+    let ov = AnnotationOverrides {
+        read_only: Some(false),
+        destructive: None,
+        idempotent: None,
+        open_world: Some(true),
+    };
+    let eff = verify_effective_annotations_conservative_top(hints, ov);
+    assert_eq!(
+        eff,
+        EffectiveAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        }
+    );
+    count += 2;
+
+    // 3. Lease checked spend + FIFO nonce ring (I4)
+    let mut ledger = LeaseLedgerModel::new(1_000, true, 3);
+    let (r1, replay1) = verify_lease_checked_spend_and_nonce_fifo(&mut ledger, 400, false, false, 101);
+    assert_eq!(r1, Ok(400));
+    assert_eq!(replay1, Err(LeaseDenial::ReplayNonce));
+    assert_eq!(ledger.cumulative_spend_cents, 400);
+
+    // Negative spend & overflow rejected atomically
+    assert_eq!(
+        ledger.reserve(-1, false, true, Some(102)),
+        Err(LeaseDenial::MaxSpendExceeded)
+    );
+    assert_eq!(
+        ledger.reserve(i64::MAX, false, true, Some(102)),
+        Err(LeaseDenial::MaxSpendExceeded)
+    );
+    assert_eq!(
+        ledger.reserve(601, false, true, Some(102)),
+        Err(LeaseDenial::MaxSpendExceeded)
+    );
+    assert_eq!(ledger.cumulative_spend_cents, 400);
+    assert!(!ledger.has_consumed_nonce(102));
+
+    // Fill FIFO ring to capacity 3 and confirm FIFO eviction of 101 on 4th distinct nonce
+    assert_eq!(ledger.reserve(200, false, false, Some(102)), Ok(600));
+    assert_eq!(ledger.reserve(200, false, false, Some(103)), Ok(800));
+    assert_eq!(ledger.nonce_ring.len(), 3);
+    assert_eq!(ledger.reserve(0, false, false, Some(101)), Err(LeaseDenial::ReplayNonce));
+    assert_eq!(ledger.reserve(100, false, false, Some(104)), Ok(900));
+    assert_eq!(ledger.nonce_ring.len(), 3);
+    assert!(!ledger.has_consumed_nonce(101));
+    assert!(ledger.has_consumed_nonce(102));
+    assert!(ledger.has_consumed_nonce(103));
+    assert!(ledger.has_consumed_nonce(104));
+
+    // Sensitivity elevation confinement (never downgrades)
+    assert_eq!(
+        ledger.elevate_sensitivity(SensitivityLabel::Sensitive),
+        SensitivityLabel::Sensitive
+    );
+    assert_eq!(
+        ledger.elevate_sensitivity(SensitivityLabel::Public),
+        SensitivityLabel::Sensitive
+    );
+    assert_eq!(
+        ledger.reserve(50, true, false, Some(105)),
+        Err(LeaseDenial::SensitiveEgressBlocked)
+    );
+    assert_eq!(ledger.reserve(50, true, true, Some(105)), Ok(950));
+    count += 10;
+
+    // 4. DMR1 causal receipt journal torn-tail idempotence (I6)
+    let mut clean: Vec<u8> = vec![DMR1_MAGIC_0, DMR1_MAGIC_1, DMR1_MAGIC_2, DMR1_MAGIC_3];
+    let p1 = b"receipt-seq-1";
+    let t1 = compute_dmr1_chain_tag(0, 1, p1);
+    clean.extend_from_slice(&encode_dmr1_frame(p1, t1));
+    let p2 = b"receipt-seq-2-longer-payload";
+    let t2 = compute_dmr1_chain_tag(t1, 2, p2);
+    clean.extend_from_slice(&encode_dmr1_frame(p2, t2));
+
+    let clean_parsed = parse_dmr1_journal(&clean).expect("clean DMR1 parses");
+    assert_eq!(clean_parsed.records.len(), 2);
+    assert_eq!(clean_parsed.tip_seq, 2);
+    assert_eq!(clean_parsed.tip_chain_tag, t2);
+    assert_eq!(clean_parsed.valid_end_offset, clean.len());
+    assert_eq!(clean_parsed.torn_tail_bytes, 0);
+
+    let torn_tails: [Vec<u8>; 4] = [
+        vec![0x00, 0x00],                              // 2-byte truncated header
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00],      // all-zero torn tail
+        vec![0x00, 0x00, 0x00, 0x20, 0xAA, 0xBB],      // truncated 32-byte payload frame
+        encode_dmr1_frame(b"incomplete-3rd-frame", 7)[..15].to_vec(),
+    ];
+    for tail in &torn_tails {
+        let mut combined = clean.clone();
+        combined.extend_from_slice(tail);
+        let parsed = parse_dmr1_journal(&combined).expect("torn tail recovers cleanly");
+        assert_eq!(parsed.records, clean_parsed.records);
+        assert_eq!(parsed.tip_seq, clean_parsed.tip_seq);
+        assert_eq!(parsed.tip_chain_tag, clean_parsed.tip_chain_tag);
+        assert_eq!(parsed.valid_end_offset, clean.len());
+        assert_eq!(parsed.torn_tail_bytes, tail.len());
+
+        // Truncating to valid_end_offset yields identical clean replay (idempotent)
+        let truncated = &combined[..parsed.valid_end_offset];
+        let replayed = parse_dmr1_journal(truncated).expect("truncated replay");
+        assert_eq!(replayed, clean_parsed);
+        count += 1;
+    }
+
+    // Tampered committed frame & corrupt magic fail closed
+    let mut bad_magic = clean.clone();
+    bad_magic[0] ^= 0x01;
+    assert_eq!(parse_dmr1_journal(&bad_magic), Err(Dmr1Error::InvalidMagic));
+    let mut tampered = clean.clone();
+    tampered[10] ^= 0x80;
+    assert_eq!(parse_dmr1_journal(&tampered), Err(Dmr1Error::ChainHashMismatch));
+    count += 2;
+
+    // 5. Behavioral Continuity Cyclic Thrash Detector (I7, aligned with w1-guard-i7)
+    let fp = |tool: u64, args: u64, mutates: bool| InvocationFingerprint {
+        tool_cid: tool,
+        args_cid: args,
+        state_progress_digest: None,
+        mutates_world: mutates,
+    };
+
+    // Period k=2 thrash with min_repeats=2: A, B, A, B, A, B -> triggers on 6th call (cycle_count=3)
+    let mut det = CyclicThrashDetector::new(2);
+    let a = fp(1, 10, false);
+    let b = fp(2, 20, false);
+    assert_eq!(verify_continuity_cyclic_thrash_soundness(&mut det, a), ContinuityVerdict::CausalProgress);
+    assert_eq!(verify_continuity_cyclic_thrash_soundness(&mut det, b), ContinuityVerdict::CausalProgress);
+    assert_eq!(verify_continuity_cyclic_thrash_soundness(&mut det, a), ContinuityVerdict::CausalProgress);
+    assert_eq!(verify_continuity_cyclic_thrash_soundness(&mut det, b), ContinuityVerdict::CausalProgress);
+    assert_eq!(verify_continuity_cyclic_thrash_soundness(&mut det, a), ContinuityVerdict::CausalProgress);
+    let ring_len_before = det.ring.len();
+    assert_eq!(
+        verify_continuity_cyclic_thrash_soundness(&mut det, b),
+        ContinuityVerdict::CyclicThrash {
+            period_k: 2,
+            cycle_count: 3,
+        }
+    );
+    // observe() does not commit quarantined thrash call
+    assert_eq!(det.ring.len(), ring_len_before);
+
+    // Mutating call breaks zero-sink cycle
+    let mut_b = fp(2, 20, true);
+    assert_eq!(
+        verify_continuity_cyclic_thrash_soundness(&mut det, mut_b),
+        ContinuityVerdict::CausalProgress
+    );
+
+    // Ring wraparound past CONTINUITY_RING_CAPACITY (16) stays bounded and detects k=1 thrash
+    let mut det_wrap = CyclicThrashDetector::new(2);
+    for i in 0..20u64 {
+        let v = det_wrap.observe(fp(100 + i, i, false));
+        assert_eq!(v, ContinuityVerdict::CausalProgress);
+        assert!(det_wrap.ring.len() <= CONTINUITY_RING_CAPACITY);
+    }
+    let rep = fp(999, 1, false);
+    assert_eq!(det_wrap.observe(rep), ContinuityVerdict::CausalProgress);
+    assert_eq!(det_wrap.observe(rep), ContinuityVerdict::CausalProgress);
+    assert_eq!(
+        det_wrap.observe(rep),
+        ContinuityVerdict::CyclicThrash {
+            period_k: 1,
+            cycle_count: 3,
+        }
+    );
+    count += 6;
+
+    count
+}
+
+fn check_oracle_vectors() -> usize {
+    let mut count = 0usize;
+
+    // Boundary pairs covering full [i64::MIN, i64::MAX]
+    let pairs: [(i64, i64); 12] = [
+        (i64::MIN, i64::MIN),
+        (i64::MAX, i64::MAX),
+        (i64::MIN, i64::MAX),
+        (i64::MAX, i64::MIN),
+        (i64::MIN, i64::MIN + 1),
+        (i64::MAX - 1, i64::MAX),
+        (-1, 0),
+        (-1, -2),
+        (0, 1),
+        (-100, 100),
+        (-99, 100),
+        (42, 42),
+    ];
+    for &(a, b) in &pairs {
+        let m = midpoint_floor_i64(a, b);
+        let expected = (i128::from(a) + i128::from(b)).div_euclid(2) as i64;
+        assert_eq!(m, expected);
+        assert!(a.min(b) <= m && m <= a.max(b));
+        let d = abs_diff_i64(a, b);
+        assert_eq!(d, a.abs_diff(b));
+        count += 1;
+    }
+
+    // Quorum selection with Byzantine extreme outliers at i64::MIN and i64::MAX
+    let sorted = [i64::MIN, 99_990, 100_000, 100_005, 100_010, i64::MAX];
+    let (mid, rep_opt) =
+        verify_integer_median_no_overflow_and_bounded(i64::MIN, i64::MAX, &sorted, 3, 25);
+    assert_eq!(mid, -1);
+    let rep = rep_opt.expect("4-of-6 inlier cluster must succeed");
+    assert_eq!(rep.inlier_count, 4);
+    assert_eq!(rep.min_inlier, 99_990);
+    assert_eq!(rep.max_inlier, 100_010);
+    assert_eq!(rep.dispersion, 20);
+    assert_eq!(rep.consensus_value, 100_002);
+    assert_eq!(median_floor_sorted_i64(&[99_990, 100_000, 100_005, 100_010]), 100_002);
+
+    // Dispersion violation returns None
+    assert!(select_inlier_quorum(&[10, 100, 500], 2, 50).is_none());
+    // Quorum 0 returns None
+    assert!(select_inlier_quorum(&[10, 10, 10], 0, 100).is_none());
+    count += 3;
+
+    count
+}
+
+fn check_radio_vectors() -> usize {
+    let mut count = 0usize;
+
+    // 1. KISS escape/unescape bijection across tricky payloads and chunk sizes 1..=16
+    let tricky = [
+        0x00u8, KISS_FEND, 0x11, KISS_FESC, KISS_TFEND, KISS_TFESC, KISS_FEND, KISS_FESC, 0xFF,
+    ];
+    let encoded = kiss_encode_frame(&tricky);
+    assert_eq!(encoded[0], KISS_FEND);
+    assert_eq!(encoded[1], KISS_CMD_DATA);
+    assert_eq!(encoded[encoded.len() - 1], KISS_FEND);
+    assert!(!encoded[1..encoded.len() - 1].contains(&KISS_FEND));
+    for chunk_size in 1..=16usize {
+        let recovered = exec_kiss_chunked_roundtrip(&tricky, chunk_size);
+        assert_eq!(recovered.as_slice(), tricky.as_slice());
+        count += 1;
+    }
+
+    // Bad escape sequence & oversized frame fail closed
+    let mut dec = KissStreamDecoder::with_max_frame_bytes(4);
+    assert_eq!(
+        dec.push_bytes(&[KISS_FEND, KISS_CMD_DATA, KISS_FESC, 0x99, KISS_FEND]),
+        Err(KissError::InvalidEscapeOctet(0x99))
+    );
+    assert!(!dec.has_pending_partial());
+    assert_eq!(
+        dec.push_bytes(&[KISS_FEND, KISS_CMD_DATA, 1, 2, 3, 4, 5, KISS_FEND]),
+        Err(KissError::FrameTooLarge)
+    );
+    count += 2;
+
+    // 2. DedupeRing & ReassemblyTable bounds + conflict rejection + out-of-order reassembly
+    let mut ring = DedupeRing::new(2);
+    let k1 = DedupeKey { kind: 1, msg_id: 1, digest64: 11 };
+    let k2 = DedupeKey { kind: 1, msg_id: 2, digest64: 22 };
+    let k3 = DedupeKey { kind: 1, msg_id: 3, digest64: 33 };
+    assert!(ring.insert(k1));
+    assert!(!ring.insert(k1));
+    assert!(ring.insert(k2));
+    assert!(ring.insert(k3));
+    assert_eq!(ring.len(), 2);
+    assert!(!ring.contains(k1));
+    assert!(ring.contains(k2));
+    assert!(ring.contains(k3));
+    count += 2;
+
+    let mut table = ReassemblyTable::with_limits(2, 8);
+    let f0 = RadioFragment {
+        kind: 2,
+        msg_id: 42,
+        frag_idx: 0,
+        frag_total: 3,
+        payload: vec![1, 2, 3, 4],
+    };
+    let f1 = RadioFragment {
+        kind: 2,
+        msg_id: 42,
+        frag_idx: 1,
+        frag_total: 3,
+        payload: vec![5, 6, 7, 8],
+    };
+    let f2 = RadioFragment {
+        kind: 2,
+        msg_id: 42,
+        frag_idx: 2,
+        frag_total: 3,
+        payload: vec![9, 10],
+    };
+
+    // Out-of-order f2, idempotent duplicate f2, conflict checks, then complete
+    assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, f2.clone()), Ok(None));
+    assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, f2.clone()), Ok(None));
+    assert_eq!(table.inflight_len(), 1);
+
+    // Conflicting frag_total rejected
+    let bad_total = RadioFragment {
+        kind: 2,
+        msg_id: 42,
+        frag_idx: 0,
+        frag_total: 4,
+        payload: vec![1, 2, 3, 4],
+    };
+    assert_eq!(
+        verify_reassembly_and_dedupe_bounds(&mut table, bad_total),
+        Err(RadioReassemblyError::ConflictingFragTotal)
+    );
+
+    // Conflicting payload for frag_idx=2 rejected
+    let bad_payload = RadioFragment {
+        kind: 2,
+        msg_id: 42,
+        frag_idx: 2,
+        frag_total: 3,
+        payload: vec![9, 99],
+    };
+    assert_eq!(
+        verify_reassembly_and_dedupe_bounds(&mut table, bad_payload),
+        Err(RadioReassemblyError::ConflictingPayload)
+    );
+
+    assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, f0.clone()), Ok(None));
+    let assembled = verify_reassembly_and_dedupe_bounds(&mut table, f1.clone())
+        .expect("completes")
+        .expect("message emitted");
+    assert_eq!(assembled.payload, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(assembled.fragment_count, 3);
+    assert_eq!(table.inflight_len(), 0);
+    assert_eq!(table.dedupe_len(), 1);
+
+    // Flood retransmission is suppressed by DedupeRing
+    assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, f0), Ok(None));
+    assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, f1), Ok(None));
+    assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, f2), Ok(None));
+    assert_eq!(table.deduped_count, 1);
+
+    // Eviction enforces max_inflight = 2 across 5 distinct incomplete messages
+    for id in 100u16..105u16 {
+        let partial = RadioFragment {
+            kind: 1,
+            msg_id: id,
+            frag_idx: 0,
+            frag_total: 2,
+            payload: vec![0xAA, 0xBB],
+        };
+        assert_eq!(verify_reassembly_and_dedupe_bounds(&mut table, partial), Ok(None));
+        assert!(table.inflight_len() <= 2);
+    }
+    assert_eq!(table.inflight_len(), 2);
+    count += 8;
+
+    count
+}
+
+fn main() {
+    let g = check_guard_vectors();
+    let o = check_oracle_vectors();
+    let r = check_radio_vectors();
+    println!(
+        "[PASS] mesh-verus-v2 compiled golden parity: guard={g} vectors, oracle={o} vectors, radio={r} vectors (total={} PASS)",
+        g + o + r
+    );
+}

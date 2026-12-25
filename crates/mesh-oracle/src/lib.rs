@@ -16,3 +16,6 @@ pub use crate::handler::{
     OracleResponse, StaticObservationProvider, TAG_ORACLE_REQUEST, TAG_ORACLE_RESPONSE,
     collect_oracle_quorum, request_oracle_observation,
 };
+
+#[cfg(kani)]
+mod kani_proofs;

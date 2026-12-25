@@ -4,10 +4,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_policy;
 pub mod cache;
 pub mod enrollment;
 pub mod gossip;
 pub mod handler;
+pub mod pool;
 pub mod pq_transport;
 pub mod root_recovery;
 pub mod rotation;
@@ -50,6 +52,10 @@ pub use mesh_codec::wire_cell::{
     CELL_WARM_BYTES, WireProfile,
 };
 
+pub use crate::app_policy::{
+    AppCedarEngine, AppPolicyContext, AppPolicyDecision, AppPolicyError, AuthPolicyMode,
+    EMBEDDED_APP_SCHEMA,
+};
 use crate::cache::CidCache;
 use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
 use crate::gossip::{
@@ -62,11 +68,11 @@ pub use crate::gossip::{
     BLINDED_GOSSIP_SENDER_SALT_BYTES, BLINDED_GOSSIP_SENDER_TAG_BYTES,
     CID_ANNOUNCE_KIND_GOSSIP_REKEY, DOMAIN_GOSSIP_PQ_REKEY, DOMAIN_GOSSIP_RATCHET,
     DOMAIN_GOSSIP_REKEY_CHAIN, DOMAIN_GOSSIP_SENDER_RATCHET, DOMAIN_GOSSIP_SENDER_TAG_KEY,
-    DOMAIN_GOSSIP_STATIC_SUBROOT, GossipKeyMode, MAX_RATCHET_SKIP, RecvRatchetState, ct_eq_4,
-    derive_blinded_sender_tag, derive_sender_ratchet_root, derive_static_subroot,
-    encode_ratchet_nonce, encode_sender_ratchet_nonce, epoch_step_aad_bytes,
+    DOMAIN_GOSSIP_STATIC_SUBROOT, GossipKeyMode, MAX_RATCHET_SKIP, PreparedSenderRatchetOpen,
+    RecvRatchetState, ct_eq_4, derive_blinded_sender_tag, derive_sender_ratchet_root,
+    derive_static_subroot, encode_ratchet_nonce, encode_sender_ratchet_nonce, epoch_step_aad_bytes,
     extract_ratchet_salt_from_nonce, extract_ratchet_step_from_nonce,
-    extract_sender_salt_from_nonce, extract_sender_tag_from_nonce,
+    extract_sender_salt_from_nonce, extract_sender_tag_from_nonce, fetch_artifact_over_quic_pooled,
 };
 #[cfg(feature = "pq-mldsa")]
 pub use crate::gossip::{
@@ -75,6 +81,7 @@ pub use crate::gossip::{
 };
 use crate::handler::{DaemonAuthHandler, SharedDaemonContext};
 pub use crate::handler::{Ed25519SessionBindingVerifier, SessionBinding, SessionBindingVerifier};
+pub use crate::pool::{MAX_POOLED_CONNECTIONS, QuicConnectionPool};
 pub use crate::pq_transport::{
     DOMAIN_TLS_EXPORTER_BINDING, PqEnforcementPolicy, PqTransportError, TLS_EXPORTER_LABEL,
     TlsExporterSessionBindingVerifier, classical_only_crypto_provider,
@@ -92,11 +99,12 @@ use crate::rotation::{
     KeyRotationLedger, KeyRotationRecord, RotationError, RotationOutcome, apply_key_rotation,
 };
 pub use crate::store::{
-    CHECKPOINT_FILENAME, CHECKPOINT_TMP_FILENAME, DOMAIN_DURABLE_JOURNAL_CHAIN,
+    AsyncJournalFlusher, CHECKPOINT_FILENAME, CHECKPOINT_TMP_FILENAME,
+    COMPACTED_JOURNAL_HEADER_BYTES, COMPACTED_JOURNAL_MAGIC, DOMAIN_DURABLE_JOURNAL_CHAIN,
     DOMAIN_DURABLE_ROLLBACK_SEAL, DOMAIN_DURABLE_SNAPSHOT_DIGEST, DurableGossipState,
     DurableJournalEntry, DurableNodeStore, DurableRecoveryStats, DurableRecvRatchetState,
-    DurableSecuritySnapshot, JOURNAL_FILENAME, MAX_JOURNAL_ENTRY_BYTES, RecoveredState,
-    RollbackSeal, SealedCheckpoint, StoreError,
+    DurableSecuritySnapshot, JOURNAL_FILENAME, JOURNAL_TMP_FILENAME, MAX_JOURNAL_ENTRY_BYTES,
+    RecoveredState, RollbackSeal, SealedCheckpoint, StoreError,
 };
 use crate::transport::{
     TransportAdapterHook, TransportError, TransportMode, bind_offline_endpoint_with_crypto_provider,
@@ -105,9 +113,10 @@ use crate::wire::{
     DAEMON_AUTH_ALPN, HydrateBlobs, InvokeMeta, PolicyReceiptFrame, PqWarmBundle, WireFrame,
     WireFrameError, read_frame_with_profile, write_frame_with_profile,
 };
+pub use crate::witness::request_witness_pooled;
 use crate::witness::{
     Clock, DAEMON_WITNESS_ALPN, DEFAULT_MAX_BOUND_RTT_NS, RangingSensor, StaticRangingSensor,
-    WitnessChallenge, WitnessError, WitnessHandler, WitnessResponse, request_witness_over_quic,
+    WitnessChallenge, WitnessError, WitnessHandler, WitnessResponse,
     request_witness_over_quic_with_echo_delay,
 };
 
@@ -241,6 +250,7 @@ pub struct DaemonNode {
     router: Router,
     gossip: GossipHandle,
     ctx: SharedDaemonContext,
+    conn_pool: Arc<QuicConnectionPool>,
     durable_store: Option<Arc<Mutex<DurableNodeStore>>>,
     signer_backend: Option<Arc<dyn SignerBackend>>,
     durable_recovery_stats: Option<DurableRecoveryStats>,
@@ -347,6 +357,16 @@ impl DaemonNode {
     /// `ArtifactFetchHandler` on one shared `Router`, and start the background blinded CRDT
     /// gossip & key-rotation worker.
     pub async fn spawn(config: DaemonNodeConfig) -> Result<Self, NodeError> {
+        Self::spawn_with_policy_mode(config, AuthPolicyMode::default()).await
+    }
+
+    /// Same as [`DaemonNode::spawn`] with an explicit [`AuthPolicyMode`] (for example,
+    /// `AuthPolicyMode::FastKernelWithAppCedar(Some(app_engine))` or
+    /// `AuthPolicyMode::FullProtocolCedar`).
+    pub async fn spawn_with_policy_mode(
+        config: DaemonNodeConfig,
+        policy_mode: AuthPolicyMode,
+    ) -> Result<Self, NodeError> {
         let keypair = DaemonKeypair::from_seed(config.did, config.secret_seed);
         let iroh_secret = SecretKey::from_bytes(&config.secret_seed);
         debug_assert_eq!(iroh_secret.public().as_bytes(), &keypair.public_key_bytes());
@@ -455,8 +475,11 @@ impl DaemonNode {
             revoked_full_cids: Arc::new(RwLock::new(revoked_full_cids_val)),
             session_binding_verifier,
             pq_policy: config.pq_policy,
+            policy_mode,
+            revoked_cid_expiries: Arc::new(RwLock::new(BTreeMap::new())),
         };
 
+        let conn_pool = Arc::new(QuicConnectionPool::new());
         let gossip_proto = Gossip::builder().spawn(bound.endpoint.clone());
         let auth_handler = DaemonAuthHandler::new(ctx.clone());
         let max_bound_rtt_ns = config.max_bound_rtt_ns.unwrap_or(DEFAULT_MAX_BOUND_RTT_NS);
@@ -478,7 +501,7 @@ impl DaemonNode {
             .accept(iroh_gossip::ALPN, gossip_proto.clone())
             .spawn();
 
-        let gossip = GossipHandle::subscribe_and_spawn_with_store(
+        let gossip = GossipHandle::subscribe_and_spawn_with_store_and_pool(
             gossip_proto,
             bound.endpoint.clone(),
             topic_id,
@@ -493,6 +516,7 @@ impl DaemonNode {
             Arc::clone(&ctx.revoked_full_cids),
             artifact_store,
             durable_store.clone(),
+            Some(Arc::clone(&conn_pool)),
         )
         .await?;
 
@@ -503,6 +527,7 @@ impl DaemonNode {
             router,
             gossip,
             ctx,
+            conn_pool,
             durable_store,
             signer_backend: config.signer_backend,
             durable_recovery_stats,
@@ -520,6 +545,18 @@ impl DaemonNode {
     #[must_use]
     pub const fn keypair(&self) -> &DaemonKeypair {
         &self.keypair
+    }
+
+    /// Return this node's shared bounded LRU [`QuicConnectionPool`].
+    #[must_use]
+    pub const fn connection_pool(&self) -> &Arc<QuicConnectionPool> {
+        &self.conn_pool
+    }
+
+    /// Return a reference to this node's internal [`SharedDaemonContext`].
+    #[must_use]
+    pub const fn shared_context(&self) -> &SharedDaemonContext {
+        &self.ctx
     }
 
     /// Return the currently active verified `VerifiedTrustManifest` (reflecting any root rotations).
@@ -737,6 +774,23 @@ impl DaemonNode {
         Ok(seal)
     }
 
+    /// Atomically persist and rollback-seal (`checkpoint.cbor.tmp -> sync_all() -> rename`)
+    /// the current [`DurableSecuritySnapshot`] via this node's configured [`SignerBackend`],
+    /// then compact `journal.cbor` down to its 44-byte `DMJ1` anchor header.
+    pub fn checkpoint_durable_state_and_compact(&self) -> Result<Option<RollbackSeal>, NodeError> {
+        let Some(ref store_lock) = self.durable_store else {
+            return Ok(None);
+        };
+        let snapshot = self.durable_security_snapshot();
+        let mut store = store_lock.lock().map_err(|_| {
+            NodeError::Store(StoreError::Io(std::io::Error::other(
+                "durable store lock poisoned",
+            )))
+        })?;
+        let seal = store.write_checkpoint_and_compact(&snapshot, self.signer_backend.as_deref())?;
+        Ok(seal)
+    }
+
     fn append_durable_entry(&self, entry: &DurableJournalEntry) {
         if let Some(ref store_lock) = self.durable_store
             && let Ok(mut store) = store_lock.lock()
@@ -752,6 +806,230 @@ impl DaemonNode {
             set.insert(cid);
         }
         self.append_durable_entry(&DurableJournalEntry::AddRevocation(cid));
+    }
+
+    /// Record a full 256-bit delegation `Cid` as revoked locally with an explicit expiry
+    /// timestamp (`expiry_unix_secs`) so expired revocations can later be reclaimed by
+    /// [`DaemonNode::prune_expired_revocations`].
+    pub fn record_revoked_full_cid_with_expiry(&self, cid: Cid, expiry_unix_secs: u64) {
+        if let Ok(mut set) = self.ctx.revoked_full_cids.write() {
+            set.insert(cid);
+        }
+        if let Ok(mut expiries) = self.ctx.revoked_cid_expiries.write() {
+            expiries.insert(cid, expiry_unix_secs);
+        }
+        if let Ok(mut st) = self.ctx.state.write() {
+            *st = merge_revocations(&st, &[Hash::from(cid)], &[]);
+        }
+        self.append_durable_entry(&DurableJournalEntry::AddRevocation(cid));
+    }
+
+    /// Reclaim revoked delegation CIDs whose recorded expiry timestamp is strictly less than
+    /// `now_unix_secs`, returning the number of pruned entries.
+    pub fn prune_expired_revocations(&self, now_unix_secs: u64) -> usize {
+        self.ctx.prune_expired_revocations(now_unix_secs)
+    }
+
+    /// Synchronously evaluate a local [`CapabilityBundle`] against this node's
+    /// [`SharedDaemonContext`], [`SessionBindingVerifier`], and configured [`AuthPolicyMode`]
+    /// (with optional application-layer [`AppPolicyContext`]).
+    ///
+    /// Returns `(PolicyReceiptFrame, is_channel_binding_mismatch, permitted_epoch_cid)`.
+    #[must_use]
+    pub fn evaluate_local_bundle(
+        &self,
+        binding: &SessionBinding,
+        meta: &InvokeMeta,
+        bundle: &CapabilityBundle,
+        app_ctx: Option<&AppPolicyContext>,
+    ) -> (PolicyReceiptFrame, bool, Option<Cid>) {
+        let handler = DaemonAuthHandler::new(self.ctx.clone());
+        handler.evaluate_bundle_with_app_context(binding, meta, bundle, &[], app_ctx)
+    }
+
+    /// Authenticate and apply a raw 256-byte [`BlindedGossipEnvelope`] directly to this node's
+    /// local security state, key registry, revocation set, and durable journal (without requiring
+    /// `iroh-gossip` delivery — e.g. for off-grid radio / LoRa packet injection).
+    pub fn ingest_raw_gossip_envelope(&self, raw: &[u8]) -> Result<GossipDelta, GossipError> {
+        let current_cp = self
+            .ctx
+            .state
+            .read()
+            .map_err(|_| GossipError::Api("state lock poisoned".to_owned()))?
+            .current_checkpoint_epoch;
+
+        enum ReadOpenOutcome {
+            Opened(GossipDelta),
+            PreparedSender(PreparedSenderRatchetOpen),
+            LegacyRatchetCandidate(GossipKeyRing),
+            Rejected(GossipError),
+        }
+
+        let read_outcome = {
+            let kr = self
+                .ctx
+                .gossip_key_ring
+                .read()
+                .map_err(|_| GossipError::Api("gossip_key_ring lock poisoned".to_owned()))?;
+            let open_static_or_overlap = match kr.mode() {
+                GossipKeyMode::StaticCompat => kr.open_envelope(raw, current_cp),
+                GossipKeyMode::RatchetStrict => kr.open_overlap_envelope(raw, current_cp),
+            };
+            match open_static_or_overlap {
+                Ok((d, _matched_epoch, _overlap)) => ReadOpenOutcome::Opened(d),
+                Err(GossipError::AuthenticationFailed) => {
+                    if kr.sender_keys_enabled() {
+                        match kr.prepare_sender_ratchet_open(raw) {
+                            Ok(prepared) => ReadOpenOutcome::PreparedSender(prepared),
+                            Err(err) => ReadOpenOutcome::Rejected(err),
+                        }
+                    } else {
+                        ReadOpenOutcome::LegacyRatchetCandidate(kr.clone())
+                    }
+                }
+                Err(err) => ReadOpenOutcome::Rejected(err),
+            }
+        };
+
+        let mut journal_entries: Vec<DurableJournalEntry> = Vec::new();
+        let delta = match read_outcome {
+            ReadOpenOutcome::Opened(d) => d,
+            ReadOpenOutcome::PreparedSender(prepared) => {
+                let mut kr =
+                    self.ctx.gossip_key_ring.write().map_err(|_| {
+                        GossipError::Api("gossip_key_ring lock poisoned".to_owned())
+                    })?;
+                let (d, _ep, sender_did, step) = match kr.commit_prepared_sender_ratchet(prepared) {
+                    Ok(ok) => ok,
+                    Err(GossipError::AuthenticationFailed) => {
+                        kr.open_sender_ratcheted_envelope(raw)?
+                    }
+                    Err(err) => return Err(err),
+                };
+                journal_entries.push(DurableJournalEntry::ConsumeRatchetStep {
+                    sender: sender_did,
+                    step,
+                });
+                d
+            }
+            ReadOpenOutcome::LegacyRatchetCandidate(mut key_ring_snap) => {
+                let _ = key_ring_snap.open_ratcheted_envelope(raw)?;
+                let mut kr =
+                    self.ctx.gossip_key_ring.write().map_err(|_| {
+                        GossipError::Api("gossip_key_ring lock poisoned".to_owned())
+                    })?;
+                let (d, _ep, _step) = kr.open_ratcheted_envelope(raw)?;
+                d
+            }
+            ReadOpenOutcome::Rejected(err) => return Err(err),
+        };
+
+        match &delta {
+            GossipDelta::RevocationNotice(rev) => {
+                let reg_snapshot = self
+                    .ctx
+                    .registry
+                    .read()
+                    .map_err(|_| GossipError::Api("registry lock poisoned".to_owned()))?
+                    .clone();
+                rev.verify_agile_with_registry(&reg_snapshot)?;
+                if let Some(full_cid) = rev.body.target_cid {
+                    self.ctx
+                        .revoked_full_cids
+                        .write()
+                        .map_err(|_| {
+                            GossipError::Api("revoked_full_cids lock poisoned".to_owned())
+                        })?
+                        .insert(full_cid);
+                    journal_entries.push(DurableJournalEntry::AddRevocation(full_cid));
+                }
+                if let Some(target_did) = rev.body.target_did {
+                    journal_entries.push(DurableJournalEntry::AddRevokedDid(target_did));
+                }
+                let cids: Vec<Hash> = rev.body.target_cid.into_iter().map(Hash::from).collect();
+                let dids: Vec<Did> = rev.body.target_did.into_iter().collect();
+                let mut st = self
+                    .ctx
+                    .state
+                    .write()
+                    .map_err(|_| GossipError::Api("state lock poisoned".to_owned()))?;
+                *st = merge_revocations(&st, &cids, &dids);
+            }
+            GossipDelta::FaultEvidenceNotice(fault) => {
+                let reg_snapshot = self
+                    .ctx
+                    .registry
+                    .read()
+                    .map_err(|_| GossipError::Api("registry lock poisoned".to_owned()))?
+                    .clone();
+                fault.verify_with_registry(&reg_snapshot)?;
+                let mut st = self
+                    .ctx
+                    .state
+                    .write()
+                    .map_err(|_| GossipError::Api("state lock poisoned".to_owned()))?;
+                *st = merge_equivocators(&st, &[fault.body.evidence.actor]);
+                journal_entries.push(DurableJournalEntry::QuarantineDid(
+                    fault.body.evidence.actor,
+                ));
+            }
+            GossipDelta::KeyRotation(record) => {
+                match apply_key_rotation(
+                    &self.ctx.state,
+                    &self.ctx.registry,
+                    &self.ctx.rotation_ledger,
+                    &self.ctx.cache,
+                    record,
+                )
+                .map_err(|e| GossipError::Api(e.to_string()))?
+                {
+                    RotationOutcome::Applied { did, seq, .. } => {
+                        journal_entries.push(DurableJournalEntry::AdvanceKeyRotation { did, seq });
+                    }
+                    RotationOutcome::EquivocationQuarantined { did, .. } => {
+                        journal_entries.push(DurableJournalEntry::QuarantineDid(did));
+                    }
+                    RotationOutcome::Duplicate { .. } => {}
+                }
+            }
+            GossipDelta::RootFaultEvidenceNotice(rf) => {
+                let reg_snapshot = self
+                    .ctx
+                    .registry
+                    .read()
+                    .map_err(|_| GossipError::Api("registry lock poisoned".to_owned()))?
+                    .clone();
+                rf.verify_with_registry(&reg_snapshot)?;
+                let mut st = self
+                    .ctx
+                    .state
+                    .write()
+                    .map_err(|_| GossipError::Api("state lock poisoned".to_owned()))?;
+                let mut rl = self
+                    .ctx
+                    .root_ledger
+                    .write()
+                    .map_err(|_| GossipError::Api("root_ledger lock poisoned".to_owned()))?;
+                if rf.body.is_equivocation {
+                    st.root_equivocated = true;
+                }
+                rl.record_fault_evidence(rf.body.evidence);
+            }
+            GossipDelta::RecoveryVetoNotice(veto) => {
+                let _ = apply_recovery_veto(&self.ctx.state, &self.ctx.root_ledger, veto)
+                    .map_err(|e| GossipError::Api(e.to_string()))?;
+            }
+            GossipDelta::CidAnnounce { .. } => {}
+        }
+
+        if !journal_entries.is_empty()
+            && let Some(ref store_lock) = self.durable_store
+            && let Ok(mut store) = store_lock.lock()
+        {
+            let _ = store.append_batch(&journal_entries);
+        }
+
+        Ok(delta)
     }
 
     /// Sign a challenge-bound `SignedUserPresenceAttestation` at this node's current clock time.
@@ -1050,15 +1328,55 @@ impl DaemonNode {
         Ok(outcome)
     }
 
-    /// Send a single `WitnessChallenge` to a peer witness `DaemonNode` over `DAEMON_WITNESS_ALPN`,
-    /// completing the 2-step timed nonce-echo distance-bounding exchange.
+    async fn open_pooled_auth_bi(
+        &self,
+        target: EndpointAddr,
+    ) -> Result<
+        (
+            iroh::endpoint::Connection,
+            iroh::endpoint::SendStream,
+            iroh::endpoint::RecvStream,
+        ),
+        NodeError,
+    > {
+        self.conn_pool
+            .open_bi(self.endpoint(), target, DAEMON_AUTH_ALPN)
+            .await
+            .map_err(NodeError::Connect)
+    }
+
+    async fn finalize_pooled_auth_receipt(
+        &self,
+        target_id: EndpointId,
+        conn: &iroh::endpoint::Connection,
+        receipt: &PolicyReceiptFrame,
+    ) -> Option<ConnectionError> {
+        if receipt
+            .cedar_receipt
+            .diagnostics
+            .iter()
+            .any(|d| d == "channel-binding-mismatch")
+        {
+            self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+            timeout(Duration::from_millis(500), conn.closed())
+                .await
+                .ok()
+        } else {
+            None
+        }
+    }
+
+    /// Send a single `WitnessChallenge` to a peer witness `DaemonNode` over a pooled
+    /// `DAEMON_WITNESS_ALPN` connection, completing the 2-step timed nonce-echo
+    /// distance-bounding exchange.
     pub async fn request_witness_receipt(
         &self,
         target: impl Into<EndpointAddr>,
         challenge: WitnessChallenge,
     ) -> Result<(WitnessResponse, Option<ConnectionError>), WitnessError> {
-        request_witness_over_quic(
+        request_witness_pooled(
             self.endpoint(),
+            &self.conn_pool,
             target.into(),
             challenge,
             Duration::from_secs(3),
@@ -1107,38 +1425,34 @@ impl DaemonNode {
         let bundle_bytes = bundle.encode_dag_cbor()?;
         let frame = WireFrame::ColdBundle { meta, bundle_bytes };
 
-        let conn = self
-            .endpoint()
-            .connect(target, DAEMON_AUTH_ALPN)
-            .await
-            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+        let target_addr: EndpointAddr = target.into();
+        let target_id = target_addr.id;
+        let (conn, mut send, mut recv) = self.open_pooled_auth_bi(target_addr).await?;
 
-        let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
-        let _ = send.finish();
+        let res: Result<(PolicyReceiptFrame, usize), NodeError> = async {
+            let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
+            let _ = send.finish();
 
-        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-        let receipt = match reply {
-            WireFrame::PolicyReceipt(r) => r,
-            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+            let receipt = match reply {
+                WireFrame::PolicyReceipt(r) => r,
+                other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            };
+            Ok((receipt, initial_wire_bytes))
+        }
+        .await;
+
+        let (receipt, initial_wire_bytes) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+                return Err(err);
+            }
         };
 
-        let connection_close = if receipt
-            .cedar_receipt
-            .diagnostics
-            .iter()
-            .any(|d| d == "channel-binding-mismatch")
-        {
-            timeout(Duration::from_millis(500), conn.closed())
-                .await
-                .ok()
-        } else {
-            conn.close(0u32.into(), b"done");
-            None
-        };
+        let connection_close = self
+            .finalize_pooled_auth_receipt(target_id, &conn, &receipt)
+            .await;
 
         Ok(InvokeOutcome {
             receipt,
@@ -1165,44 +1479,44 @@ impl DaemonNode {
         let bundle_bytes = bundle.encode_dag_cbor()?;
         let cold_frame = WireFrame::ColdBundle { meta, bundle_bytes };
 
-        let conn = self
-            .endpoint()
-            .connect(target, DAEMON_AUTH_ALPN)
-            .await
-            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
-        let exporter_token = export_session_binding_token(&conn)?;
-        let proof = sign_tls_exporter_binding(agile_keypair, conn.alpn(), &exporter_token)?;
+        let target_addr: EndpointAddr = target.into();
+        let target_id = target_addr.id;
+        let (conn, mut send, mut recv) = self.open_pooled_auth_bi(target_addr).await?;
 
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+        let res: Result<(PolicyReceiptFrame, usize), NodeError> = async {
+            let exporter_token = export_session_binding_token(&conn)?;
+            let proof = sign_tls_exporter_binding(agile_keypair, conn.alpn(), &exporter_token)?;
 
-        let _binding_wire_bytes =
-            write_frame_with_profile(&mut send, &WireFrame::ExporterBindingProof(proof), profile)
-                .await?;
-        let initial_wire_bytes = write_frame_with_profile(&mut send, &cold_frame, profile).await?;
-        let _ = send.finish();
+            let _binding_wire_bytes = write_frame_with_profile(
+                &mut send,
+                &WireFrame::ExporterBindingProof(proof),
+                profile,
+            )
+            .await?;
+            let initial_wire_bytes =
+                write_frame_with_profile(&mut send, &cold_frame, profile).await?;
+            let _ = send.finish();
 
-        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-        let receipt = match reply {
-            WireFrame::PolicyReceipt(r) => r,
-            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+            let receipt = match reply {
+                WireFrame::PolicyReceipt(r) => r,
+                other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            };
+            Ok((receipt, initial_wire_bytes))
+        }
+        .await;
+
+        let (receipt, initial_wire_bytes) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+                return Err(err);
+            }
         };
 
-        let connection_close = if receipt
-            .cedar_receipt
-            .diagnostics
-            .iter()
-            .any(|d| d == "channel-binding-mismatch")
-        {
-            timeout(Duration::from_millis(500), conn.closed())
-                .await
-                .ok()
-        } else {
-            conn.close(0u32.into(), b"done");
-            None
-        };
+        let connection_close = self
+            .finalize_pooled_auth_receipt(target_id, &conn, &receipt)
+            .await;
 
         Ok(InvokeOutcome {
             receipt,
@@ -1227,44 +1541,45 @@ impl DaemonNode {
         let bundle_bytes = bundle.encode_dag_cbor()?;
         let cold_frame = WireFrame::ColdBundle { meta, bundle_bytes };
 
-        let conn = self
-            .endpoint()
-            .connect(target, DAEMON_AUTH_ALPN)
-            .await
-            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
-        let exporter_token = export_session_binding_token(&conn)?;
-        let proof = sign_tls_exporter_binding_with_backend(signer, conn.alpn(), &exporter_token)?;
+        let target_addr: EndpointAddr = target.into();
+        let target_id = target_addr.id;
+        let (conn, mut send, mut recv) = self.open_pooled_auth_bi(target_addr).await?;
 
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+        let res: Result<(PolicyReceiptFrame, usize), NodeError> = async {
+            let exporter_token = export_session_binding_token(&conn)?;
+            let proof =
+                sign_tls_exporter_binding_with_backend(signer, conn.alpn(), &exporter_token)?;
 
-        let _binding_wire_bytes =
-            write_frame_with_profile(&mut send, &WireFrame::ExporterBindingProof(proof), profile)
-                .await?;
-        let initial_wire_bytes = write_frame_with_profile(&mut send, &cold_frame, profile).await?;
-        let _ = send.finish();
+            let _binding_wire_bytes = write_frame_with_profile(
+                &mut send,
+                &WireFrame::ExporterBindingProof(proof),
+                profile,
+            )
+            .await?;
+            let initial_wire_bytes =
+                write_frame_with_profile(&mut send, &cold_frame, profile).await?;
+            let _ = send.finish();
 
-        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-        let receipt = match reply {
-            WireFrame::PolicyReceipt(r) => r,
-            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+            let receipt = match reply {
+                WireFrame::PolicyReceipt(r) => r,
+                other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            };
+            Ok((receipt, initial_wire_bytes))
+        }
+        .await;
+
+        let (receipt, initial_wire_bytes) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+                return Err(err);
+            }
         };
 
-        let connection_close = if receipt
-            .cedar_receipt
-            .diagnostics
-            .iter()
-            .any(|d| d == "channel-binding-mismatch")
-        {
-            timeout(Duration::from_millis(500), conn.closed())
-                .await
-                .ok()
-        } else {
-            conn.close(0u32.into(), b"done");
-            None
-        };
+        let connection_close = self
+            .finalize_pooled_auth_receipt(target_id, &conn, &receipt)
+            .await;
 
         Ok(InvokeOutcome {
             receipt,
@@ -1288,41 +1603,41 @@ impl DaemonNode {
         let bundle_bytes = bundle.encode_dag_cbor()?;
         let cold_frame = WireFrame::ColdBundle { meta, bundle_bytes };
 
-        let conn = self
-            .endpoint()
-            .connect(target, DAEMON_AUTH_ALPN)
-            .await
-            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+        let target_addr: EndpointAddr = target.into();
+        let target_id = target_addr.id;
+        let (conn, mut send, mut recv) = self.open_pooled_auth_bi(target_addr).await?;
 
-        let _ =
-            write_frame_with_profile(&mut send, &WireFrame::ExporterBindingProof(proof), profile)
-                .await?;
-        let initial_wire_bytes = write_frame_with_profile(&mut send, &cold_frame, profile).await?;
-        let _ = send.finish();
+        let res: Result<(PolicyReceiptFrame, usize), NodeError> = async {
+            let _ = write_frame_with_profile(
+                &mut send,
+                &WireFrame::ExporterBindingProof(proof),
+                profile,
+            )
+            .await?;
+            let initial_wire_bytes =
+                write_frame_with_profile(&mut send, &cold_frame, profile).await?;
+            let _ = send.finish();
 
-        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-        let receipt = match reply {
-            WireFrame::PolicyReceipt(r) => r,
-            other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+            let receipt = match reply {
+                WireFrame::PolicyReceipt(r) => r,
+                other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            };
+            Ok((receipt, initial_wire_bytes))
+        }
+        .await;
+
+        let (receipt, initial_wire_bytes) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+                return Err(err);
+            }
         };
 
-        let connection_close = if receipt
-            .cedar_receipt
-            .diagnostics
-            .iter()
-            .any(|d| d == "channel-binding-mismatch")
-        {
-            timeout(Duration::from_millis(500), conn.closed())
-                .await
-                .ok()
-        } else {
-            conn.close(0u32.into(), b"done");
-            None
-        };
+        let connection_close = self
+            .finalize_pooled_auth_receipt(target_id, &conn, &receipt)
+            .await;
 
         Ok(InvokeOutcome {
             receipt,
@@ -1415,53 +1730,66 @@ impl DaemonNode {
             compact_bundle_bytes,
         };
 
-        let conn = self
-            .endpoint()
-            .connect(target, DAEMON_AUTH_ALPN)
-            .await
-            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+        let target_addr: EndpointAddr = target.into();
+        let target_id = target_addr.id;
+        let (conn, mut send, mut recv) = self.open_pooled_auth_bi(target_addr).await?;
 
-        let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
+        struct WarmExchangeResult {
+            receipt: PolicyReceiptFrame,
+            initial_wire_bytes: usize,
+            hydrated_cids: Vec<[u8; 32]>,
+            hydration_wire_bytes: Option<usize>,
+        }
 
-        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-        let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
-            WireFrame::PolicyReceipt(r) => {
-                let _ = send.finish();
-                (r, Vec::new(), None)
-            }
-            WireFrame::NeedCidResponse(need) => {
-                let blobs = hydrate_fn(&need.missing_cids);
-                let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
-                let hydrate_bytes =
-                    write_frame_with_profile(&mut send, &hydrate_frame, profile).await?;
-                let _ = send.finish();
+        let res: Result<WarmExchangeResult, NodeError> = async {
+            let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
 
-                let (final_reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-                match final_reply {
-                    WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
-                    other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+            let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
+                WireFrame::PolicyReceipt(r) => {
+                    let _ = send.finish();
+                    (r, Vec::new(), None)
                 }
+                WireFrame::NeedCidResponse(need) => {
+                    let blobs = hydrate_fn(&need.missing_cids);
+                    let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
+                    let hydrate_bytes =
+                        write_frame_with_profile(&mut send, &hydrate_frame, profile).await?;
+                    let _ = send.finish();
+
+                    let (final_reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+                    match final_reply {
+                        WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
+                        other => return Err(NodeError::UnexpectedFrame(other.tag())),
+                    }
+                }
+                other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            };
+            Ok(WarmExchangeResult {
+                receipt,
+                initial_wire_bytes,
+                hydrated_cids,
+                hydration_wire_bytes,
+            })
+        }
+        .await;
+
+        let WarmExchangeResult {
+            receipt,
+            initial_wire_bytes,
+            hydrated_cids,
+            hydration_wire_bytes,
+        } = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+                return Err(err);
             }
-            other => return Err(NodeError::UnexpectedFrame(other.tag())),
         };
 
-        let connection_close = if receipt
-            .cedar_receipt
-            .diagnostics
-            .iter()
-            .any(|d| d == "channel-binding-mismatch")
-        {
-            timeout(Duration::from_millis(500), conn.closed())
-                .await
-                .ok()
-        } else {
-            conn.close(0u32.into(), b"done");
-            None
-        };
+        let connection_close = self
+            .finalize_pooled_auth_receipt(target_id, &conn, &receipt)
+            .await;
 
         Ok(InvokeOutcome {
             receipt,
@@ -1489,57 +1817,70 @@ impl DaemonNode {
             compact_bundle_bytes,
         };
 
-        let conn = self
-            .endpoint()
-            .connect(target, DAEMON_AUTH_ALPN)
-            .await
-            .map_err(|e| NodeError::Connect(format!("{e:#}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NodeError::StreamOpen(format!("{e:#}")))?;
+        let target_addr: EndpointAddr = target.into();
+        let target_id = target_addr.id;
+        let (conn, mut send, mut recv) = self.open_pooled_auth_bi(target_addr).await?;
 
-        let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
+        struct WarmExchangeResult {
+            receipt: PolicyReceiptFrame,
+            initial_wire_bytes: usize,
+            hydrated_cids: Vec<[u8; 32]>,
+            hydration_wire_bytes: Option<usize>,
+        }
 
-        let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-        let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
-            WireFrame::PolicyReceipt(r) => {
-                let _ = send.finish();
-                (r, Vec::new(), None)
-            }
-            WireFrame::NeedCidResponse(need) => {
-                let blobs = need
-                    .missing_cids
-                    .iter()
-                    .filter_map(|cid| local_blobs.get(cid).cloned())
-                    .collect();
-                let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
-                let hydrate_bytes =
-                    write_frame_with_profile(&mut send, &hydrate_frame, profile).await?;
-                let _ = send.finish();
+        let res: Result<WarmExchangeResult, NodeError> = async {
+            let initial_wire_bytes = write_frame_with_profile(&mut send, &frame, profile).await?;
 
-                let (final_reply, _) = read_frame_with_profile(&mut recv, profile).await?;
-                match final_reply {
-                    WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
-                    other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            let (reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+            let (receipt, hydrated_cids, hydration_wire_bytes) = match reply {
+                WireFrame::PolicyReceipt(r) => {
+                    let _ = send.finish();
+                    (r, Vec::new(), None)
                 }
+                WireFrame::NeedCidResponse(need) => {
+                    let blobs = need
+                        .missing_cids
+                        .iter()
+                        .filter_map(|cid| local_blobs.get(cid).cloned())
+                        .collect();
+                    let hydrate_frame = WireFrame::HydrateBlobs(HydrateBlobs { blobs });
+                    let hydrate_bytes =
+                        write_frame_with_profile(&mut send, &hydrate_frame, profile).await?;
+                    let _ = send.finish();
+
+                    let (final_reply, _) = read_frame_with_profile(&mut recv, profile).await?;
+                    match final_reply {
+                        WireFrame::PolicyReceipt(r) => (r, need.missing_cids, Some(hydrate_bytes)),
+                        other => return Err(NodeError::UnexpectedFrame(other.tag())),
+                    }
+                }
+                other => return Err(NodeError::UnexpectedFrame(other.tag())),
+            };
+            Ok(WarmExchangeResult {
+                receipt,
+                initial_wire_bytes,
+                hydrated_cids,
+                hydration_wire_bytes,
+            })
+        }
+        .await;
+
+        let WarmExchangeResult {
+            receipt,
+            initial_wire_bytes,
+            hydrated_cids,
+            hydration_wire_bytes,
+        } = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.conn_pool.evict(target_id, DAEMON_AUTH_ALPN);
+                return Err(err);
             }
-            other => return Err(NodeError::UnexpectedFrame(other.tag())),
         };
 
-        let connection_close = if receipt
-            .cedar_receipt
-            .diagnostics
-            .iter()
-            .any(|d| d == "channel-binding-mismatch")
-        {
-            timeout(Duration::from_millis(500), conn.closed())
-                .await
-                .ok()
-        } else {
-            conn.close(0u32.into(), b"done");
-            None
-        };
+        let connection_close = self
+            .finalize_pooled_auth_receipt(target_id, &conn, &receipt)
+            .await;
 
         Ok(InvokeOutcome {
             receipt,
@@ -1550,9 +1891,11 @@ impl DaemonNode {
         })
     }
 
-    /// Gracefully shut down the gossip worker and await `router.shutdown().await`.
+    /// Gracefully shut down the gossip worker, close pooled QUIC connections, and await
+    /// `router.shutdown().await`.
     pub async fn shutdown(self) -> Result<(), NodeError> {
         self.gossip.abort_worker();
+        self.conn_pool.close_all(0, b"shutdown");
         self.router
             .shutdown()
             .await

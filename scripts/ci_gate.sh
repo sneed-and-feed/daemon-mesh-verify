@@ -209,6 +209,9 @@ for rel in \
     "crates/sim-eval/src/main.rs" \
     "crates/mesh-codec/src/lib.rs" \
     "crates/mesh-iroh/src/lib.rs" \
+    "crates/mesh-oracle/src/lib.rs" \
+    "crates/mesh-guard/src/lib.rs" \
+    "crates/mesh-radio/src/lib.rs" \
     "crates/daemon-mesh-cli/src/main.rs" \
     "crates/mesh-verus/src/lib.rs"; do
     if ! grep -Fq '#![forbid(unsafe_code)]' "${REPO_ROOT}/${rel}"; then
@@ -218,10 +221,10 @@ for rel in \
 done
 (cd "${CRATES_DIR}" && cargo fmt --all -- --check)
 (cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets -- -D warnings)
-(cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets --features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa -- -D warnings)
+(cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets --features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,mesh-oracle/pq-mldsa,mesh-guard/pq-mldsa,mesh-radio/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test --workspace)
 (cd "${CRATES_DIR}" && cargo test -p sim-core --features pq-mldsa)
-echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (8 crates), workspace tests (incl. daemon-mesh-cli 4/4), pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
+echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. mesh-oracle, mesh-guard, mesh-radio, sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (11 crates), workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)

@@ -61,7 +61,8 @@ use crate::pq_transport::is_pq_kem_negotiated;
 use crate::root_recovery::{RootTrustLedger, apply_recovery_veto, ingest_root_manifest};
 use crate::rotation::{KeyRotationLedger, KeyRotationRecord, RotationOutcome, apply_key_rotation};
 use crate::store::{
-    DurableGossipState, DurableJournalEntry, DurableNodeStore, DurableRecvRatchetState,
+    AsyncJournalFlusher, DurableGossipState, DurableJournalEntry, DurableNodeStore,
+    DurableRecvRatchetState,
 };
 use crate::wire::MAX_FRAME_BYTES;
 
@@ -363,38 +364,38 @@ impl ProtocolHandler for ArtifactFetchHandler {
             conn.close(403u32.into(), b"pq-kem-required");
             return Ok(());
         }
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let mut req = [0u8; ARTIFACT_REQ_BYTES];
-        if recv.read_exact(&mut req).await.is_err() {
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let mut req = [0u8; ARTIFACT_REQ_BYTES];
+            if recv.read_exact(&mut req).await.is_err() {
+                let _ = send.finish();
+                continue;
+            }
+            let _kind = req[0];
+            let mut cid_bytes = [0u8; 32];
+            cid_bytes.copy_from_slice(&req[1..]);
+            let cid = Cid(cid_bytes);
+
+            let maybe_blob = self
+                .store
+                .read()
+                .ok()
+                .and_then(|s| s.get(&cid).map(<[u8]>::to_vec));
+
+            match maybe_blob {
+                Some(blob) if !blob.is_empty() && blob.len() <= MAX_ARTIFACT_BYTES => {
+                    let mut hdr = [0u8; ARTIFACT_RESP_HEADER_BYTES];
+                    hdr[0] = ARTIFACT_STATUS_OK;
+                    hdr[1..].copy_from_slice(&(blob.len() as u32).to_be_bytes());
+                    let _ = send.write_all(&hdr).await;
+                    let _ = send.write_all(&blob).await;
+                }
+                _ => {
+                    let hdr = [ARTIFACT_STATUS_NOT_FOUND, 0, 0, 0, 0];
+                    let _ = send.write_all(&hdr).await;
+                }
+            }
             let _ = send.finish();
-            return Ok(());
         }
-        let _kind = req[0];
-        let mut cid_bytes = [0u8; 32];
-        cid_bytes.copy_from_slice(&req[1..]);
-        let cid = Cid(cid_bytes);
-
-        let maybe_blob = self
-            .store
-            .read()
-            .ok()
-            .and_then(|s| s.get(&cid).map(<[u8]>::to_vec));
-
-        match maybe_blob {
-            Some(blob) if !blob.is_empty() && blob.len() <= MAX_ARTIFACT_BYTES => {
-                let mut hdr = [0u8; ARTIFACT_RESP_HEADER_BYTES];
-                hdr[0] = ARTIFACT_STATUS_OK;
-                hdr[1..].copy_from_slice(&(blob.len() as u32).to_be_bytes());
-                let _ = send.write_all(&hdr).await;
-                let _ = send.write_all(&blob).await;
-            }
-            _ => {
-                let hdr = [ARTIFACT_STATUS_NOT_FOUND, 0, 0, 0, 0];
-                let _ = send.write_all(&hdr).await;
-            }
-        }
-        let _ = send.finish();
-        let _ = timeout(Duration::from_secs(2), conn.closed()).await;
         Ok(())
     }
 }
@@ -470,6 +471,101 @@ pub async fn fetch_artifact_over_quic(
     })
     .await
     .map_err(|_| GossipError::ArtifactFetch("artifact fetch timed out".to_owned()))?
+}
+
+/// Fetch a bounded out-of-band artifact from `peer` over a pooled `DAEMON_ARTIFACT_ALPN`
+/// connection, keeping the connection open for reuse on normal completion and evicting on
+/// transport, timeout, length, or BLAKE3 CID verification failure.
+pub async fn fetch_artifact_over_quic_pooled(
+    endpoint: &Endpoint,
+    pool: &crate::pool::QuicConnectionPool,
+    peer: EndpointAddr,
+    kind: u8,
+    cid: Cid,
+    expected_byte_len: u32,
+    fetch_timeout: Duration,
+) -> Result<Vec<u8>, GossipError> {
+    if expected_byte_len == 0 || (expected_byte_len as usize) > MAX_ARTIFACT_BYTES {
+        return Err(GossipError::PayloadTooLarge {
+            size: expected_byte_len as usize,
+            limit: MAX_ARTIFACT_BYTES,
+        });
+    }
+    let peer_id = peer.id;
+    let res = timeout(fetch_timeout, async move {
+        let (conn, mut send, mut recv) =
+            pool.open_bi(endpoint, peer, DAEMON_ARTIFACT_ALPN)
+                .await
+                .map_err(|e| GossipError::ArtifactFetch(format!("pooled open_bi failed: {e}")))?;
+
+        let mut req = [0u8; ARTIFACT_REQ_BYTES];
+        req[0] = kind;
+        req[1..].copy_from_slice(&cid.0);
+        if let Err(e) = send.write_all(&req).await {
+            pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+            conn.close(0u32.into(), b"write-error");
+            return Err(GossipError::ArtifactFetch(format!("write req failed: {e}")));
+        }
+        let _ = send.finish();
+
+        let mut hdr = [0u8; ARTIFACT_RESP_HEADER_BYTES];
+        if let Err(e) = recv.read_exact(&mut hdr).await {
+            pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+            conn.close(0u32.into(), b"read-error");
+            return Err(GossipError::ArtifactFetch(format!(
+                "read header failed: {e}"
+            )));
+        }
+
+        if hdr[0] != ARTIFACT_STATUS_OK {
+            if hdr[0] != ARTIFACT_STATUS_NOT_FOUND {
+                pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+                conn.close(0u32.into(), b"bad-status");
+            }
+            return Err(GossipError::ArtifactFetch(format!(
+                "peer returned artifact status 0x{:02x}",
+                hdr[0]
+            )));
+        }
+        let declared_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        if declared_len != expected_byte_len || (declared_len as usize) > MAX_ARTIFACT_BYTES {
+            pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+            conn.close(0u32.into(), b"length-mismatch");
+            return Err(GossipError::ArtifactFetch(format!(
+                "artifact length mismatch: declared {declared_len}, announced {expected_byte_len}"
+            )));
+        }
+
+        let mut buf = vec![0u8; declared_len as usize];
+        if let Err(e) = recv.read_exact(&mut buf).await {
+            pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+            conn.close(0u32.into(), b"read-error");
+            return Err(GossipError::ArtifactFetch(format!(
+                "read payload failed: {e}"
+            )));
+        }
+
+        let computed = ArtifactStore::compute_cid(&buf);
+        if computed != cid {
+            pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+            conn.close(0u32.into(), b"cid-mismatch");
+            return Err(GossipError::ArtifactFetch(
+                "fetched artifact failed BLAKE3 CID verification".to_owned(),
+            ));
+        }
+        Ok(buf)
+    })
+    .await;
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => {
+            pool.evict(peer_id, DAEMON_ARTIFACT_ALPN);
+            Err(GossipError::ArtifactFetch(
+                "artifact fetch timed out".to_owned(),
+            ))
+        }
+    }
 }
 
 /// Entry retained in the bounded gossip key overlap ring after an owner-root rotation.
@@ -714,6 +810,44 @@ impl Drop for RecvRatchetState {
 }
 
 impl ZeroizeOnDrop for RecvRatchetState {}
+
+/// Pre-authenticated Option A v2 per-sender ratcheted gossip envelope ready for single-pass
+/// commit under a write lock without decrypting a second time.
+///
+/// Implements `Zeroize` + `Drop` + `ZeroizeOnDrop` so derived skipped step keys and next chain
+/// key material are wiped from memory immediately if dropped before commit.
+#[derive(Debug)]
+pub struct PreparedSenderRatchetOpen {
+    pub delta: GossipDelta,
+    pub active_epoch: u64,
+    pub sender_did: Did,
+    pub step: u32,
+    derived_skipped: Vec<(u32, Zeroizing<[u8; 32]>)>,
+    next_chain_state: Option<(Zeroizing<[u8; 32]>, u32)>,
+    expected_rekey_gen: u64,
+    expected_chain_step: u32,
+}
+
+impl Zeroize for PreparedSenderRatchetOpen {
+    fn zeroize(&mut self) {
+        for (_, key) in &mut self.derived_skipped {
+            key.zeroize();
+        }
+        self.derived_skipped.clear();
+        if let Some((ref mut chain_key, _)) = self.next_chain_state {
+            chain_key.zeroize();
+        }
+        self.next_chain_state = None;
+    }
+}
+
+impl Drop for PreparedSenderRatchetOpen {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PreparedSenderRatchetOpen {}
 
 /// Bounded ring of symmetric `mesh_gossip_key`s supporting seamless owner-root rotation,
 /// domain-separated forward-secret sub-roots (zero `epoch_root` RAM retention and optional
@@ -1260,20 +1394,16 @@ impl GossipKeyRing {
         })
     }
 
-    /// Authenticate and open a 256-byte Option A v2 per-sender forward-secret ratcheted envelope.
+    /// Authenticate and decrypt a 256-byte Option A v2 per-sender ratcheted envelope under an
+    /// immutable `&self` borrow (zero write lock required on forged or replayed frames).
     ///
-    /// - Extracts `(step, wire_tag, salt_16)` from the 24-byte nonce.
-    /// - Scans all enrolled peers in `recv_chains` using constant-time [`ct_eq_4`] (handling
-    ///   theoretical 32-bit blinded tag collisions cleanly).
-    /// - Authenticates matching candidate(s) via [`BlindedGossipEnvelope::open_frame_ct`] BEFORE
-    ///   mutating any ratchet state.
-    /// - Commits ONLY the authenticated sender's [`RecvRatchetState`] and immediately zeroizes
-    ///   the consumed step key.
-    /// - Returns `(delta, active_epoch, sender_did, step)`.
-    pub fn open_sender_ratcheted_envelope(
-        &mut self,
+    /// Pass the returned [`PreparedSenderRatchetOpen`] to
+    /// [`Self::commit_prepared_sender_ratchet`] under a write lock to advance the sender's
+    /// ratchet state in a single pass without decrypting a second time.
+    pub fn prepare_sender_ratchet_open(
+        &self,
         raw: &[u8],
-    ) -> Result<(GossipDelta, u64, Did, u32), GossipError> {
+    ) -> Result<PreparedSenderRatchetOpen, GossipError> {
         let frame = BlindedEnvelopeFrame::from_bytes(raw)?;
         let step = extract_ratchet_step_from_nonce(&frame.nonce);
         let wire_tag = extract_sender_tag_from_nonce(&frame.nonce);
@@ -1299,6 +1429,7 @@ impl GossipKeyRing {
             let Some(recv_state) = self.recv_chains.get(&peer_did) else {
                 continue;
             };
+            let expected_chain_step = recv_state.chain_step();
             let (candidate_step_key, derived_skipped, next_chain_state) =
                 match recv_state.derive_candidate_step(step) {
                     Ok(v) => v,
@@ -1313,10 +1444,16 @@ impl GossipKeyRing {
             let (enc_key, mac_key) = derive_ratchet_step_subkeys(&candidate_step_key, step);
             match BlindedGossipEnvelope::open_frame_ct(&enc_key, &mac_key, &aad, raw) {
                 Ok(delta) => {
-                    if let Some(recv_mut) = self.recv_chains.get_mut(&peer_did) {
-                        recv_mut.commit_step(step, derived_skipped, next_chain_state);
-                    }
-                    return Ok((delta, self.active_epoch, peer_did, step));
+                    return Ok(PreparedSenderRatchetOpen {
+                        delta,
+                        active_epoch: self.active_epoch,
+                        sender_did: peer_did,
+                        step,
+                        derived_skipped,
+                        next_chain_state,
+                        expected_rekey_gen: self.rekey_gen,
+                        expected_chain_step,
+                    });
                 }
                 Err(GossipError::AuthenticationFailed) => {}
                 Err(other) => return Err(other),
@@ -1327,6 +1464,88 @@ impl GossipKeyRing {
             return Err(err);
         }
         Err(GossipError::AuthenticationFailed)
+    }
+
+    /// Commit a pre-authenticated [`PreparedSenderRatchetOpen`] without decrypting a second time.
+    ///
+    /// Verifies `self.active_epoch == prepared.active_epoch`,
+    /// `self.rekey_gen == prepared.expected_rekey_gen`, and that `prepared.step` is still
+    /// unconsumed and consistent with the sender's current ratchet state. Returns
+    /// `Err(GossipError::RatchetReplayOrOutOfWindow { .. })` if `step` was already consumed,
+    /// or `Err(GossipError::AuthenticationFailed)` if a concurrent rotation/rekey/chain advance
+    /// raced with preparation.
+    pub fn commit_prepared_sender_ratchet(
+        &mut self,
+        mut prepared: PreparedSenderRatchetOpen,
+    ) -> Result<(GossipDelta, u64, Did, u32), GossipError> {
+        if self.active_epoch != prepared.active_epoch
+            || self.rekey_gen != prepared.expected_rekey_gen
+        {
+            return Err(GossipError::AuthenticationFailed);
+        }
+
+        let Some(recv_mut) = self.recv_chains.get_mut(&prepared.sender_did) else {
+            return Err(GossipError::AuthenticationFailed);
+        };
+
+        let max_step = recv_mut.floor().saturating_add(MAX_RATCHET_SKIP);
+        if prepared.step < recv_mut.floor()
+            || prepared.step > max_step
+            || recv_mut.consumed_steps().contains(&prepared.step)
+        {
+            return Err(GossipError::RatchetReplayOrOutOfWindow {
+                step: prepared.step,
+                recv_floor: recv_mut.floor(),
+                max_step,
+            });
+        }
+
+        if prepared.next_chain_state.is_some() {
+            if recv_mut.chain_step() != prepared.expected_chain_step {
+                return Err(GossipError::AuthenticationFailed);
+            }
+        } else if !recv_mut.skipped_keys().contains_key(&prepared.step) {
+            return Err(GossipError::RatchetReplayOrOutOfWindow {
+                step: prepared.step,
+                recv_floor: recv_mut.floor(),
+                max_step,
+            });
+        }
+
+        let active_epoch = prepared.active_epoch;
+        let sender_did = prepared.sender_did;
+        let step = prepared.step;
+        let derived_skipped = std::mem::take(&mut prepared.derived_skipped);
+        let next_chain_state = prepared.next_chain_state.take();
+        let delta = std::mem::replace(
+            &mut prepared.delta,
+            GossipDelta::CidAnnounce {
+                kind: 0,
+                root_epoch: None,
+                cid: Cid([0u8; 32]),
+                byte_len: 0,
+            },
+        );
+        recv_mut.commit_step(step, derived_skipped, next_chain_state);
+        Ok((delta, active_epoch, sender_did, step))
+    }
+
+    /// Authenticate and open a 256-byte Option A v2 per-sender forward-secret ratcheted envelope.
+    ///
+    /// - Extracts `(step, wire_tag, salt_16)` from the 24-byte nonce.
+    /// - Scans all enrolled peers in `recv_chains` using constant-time [`ct_eq_4`] (handling
+    ///   theoretical 32-bit blinded tag collisions cleanly).
+    /// - Authenticates matching candidate(s) via [`BlindedGossipEnvelope::open_frame_ct`] BEFORE
+    ///   mutating any ratchet state.
+    /// - Commits ONLY the authenticated sender's [`RecvRatchetState`] and immediately zeroizes
+    ///   the consumed step key.
+    /// - Returns `(delta, active_epoch, sender_did, step)`.
+    pub fn open_sender_ratcheted_envelope(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<(GossipDelta, u64, Did, u32), GossipError> {
+        let prepared = self.prepare_sender_ratchet_open(raw)?;
+        self.commit_prepared_sender_ratchet(prepared)
     }
 
     /// Seal `delta` into an exact 256-byte legacy v1 forward-secret Option A ratcheted envelope
@@ -2868,6 +3087,47 @@ impl GossipHandle {
         artifact_store: Arc<RwLock<ArtifactStore>>,
         durable_store: Option<Arc<Mutex<DurableNodeStore>>>,
     ) -> Result<Self, GossipError> {
+        Self::subscribe_and_spawn_with_store_and_pool(
+            gossip,
+            endpoint,
+            topic_id,
+            bootstrap,
+            local_endpoint_id,
+            key_ring,
+            state,
+            registry,
+            rotation_ledger,
+            root_ledger,
+            cache,
+            revoked_full_cids,
+            artifact_store,
+            durable_store,
+            None,
+        )
+        .await
+    }
+
+    /// Subscribe to `topic_id` and spawn the gossip ingestion worker with optional crash-safe
+    /// [`DurableNodeStore`] journaling (offloaded via [`AsyncJournalFlusher`]) and optional
+    /// [`crate::pool::QuicConnectionPool`] for pooled `DAEMON_ARTIFACT_ALPN` fetches.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subscribe_and_spawn_with_store_and_pool(
+        gossip: Gossip,
+        endpoint: Endpoint,
+        topic_id: TopicId,
+        bootstrap: Vec<EndpointId>,
+        local_endpoint_id: EndpointId,
+        key_ring: Arc<RwLock<GossipKeyRing>>,
+        state: Arc<RwLock<NodeState>>,
+        registry: Arc<RwLock<KeyRegistry>>,
+        rotation_ledger: Arc<RwLock<KeyRotationLedger>>,
+        root_ledger: Arc<RwLock<RootTrustLedger>>,
+        cache: Arc<RwLock<CidCache>>,
+        revoked_full_cids: Arc<RwLock<BTreeSet<Cid>>>,
+        artifact_store: Arc<RwLock<ArtifactStore>>,
+        durable_store: Option<Arc<Mutex<DurableNodeStore>>>,
+        connection_pool: Option<Arc<crate::pool::QuicConnectionPool>>,
+    ) -> Result<Self, GossipError> {
         let topic = gossip
             .subscribe(topic_id, bootstrap)
             .await
@@ -2895,7 +3155,8 @@ impl GossipHandle {
         let key_ring_bg = Arc::clone(&key_ring);
         #[cfg(feature = "pq-mldsa")]
         let kem_keypair_bg = Arc::clone(&kem_keypair);
-        let durable_store_bg = durable_store;
+        let journal_flusher = durable_store.map(AsyncJournalFlusher::spawn);
+        let connection_pool_bg = connection_pool;
         let worker = tokio::spawn(async move {
             let mut version: u64 = 0;
             while let Some(item) = receiver.next().await {
@@ -2919,112 +3180,117 @@ impl GossipHandle {
                             m.received_messages = m.received_messages.saturating_add(1);
                         }
 
-                        // Step 1: Snapshot GossipKeyRing + current_checkpoint_epoch, then verify
-                        // fixed 256 B envelope MAC & decrypt BEFORE acquiring ANY write lock!
-                        let mut key_ring_snap = match key_ring_bg.read() {
-                            Ok(kr) => kr.clone(),
-                            Err(_) => continue,
-                        };
+                        // Step 1: Read current_checkpoint_epoch, then verify fixed 256 B envelope
+                        // MAC & decrypt under a shared read lock BEFORE acquiring ANY write lock!
                         let current_cp = match state.read() {
                             Ok(st) => st.current_checkpoint_epoch,
                             Err(_) => continue,
                         };
 
-                        let active_epoch = key_ring_snap.active_epoch();
-                        let open_static_or_overlap = match key_ring_snap.mode() {
-                            GossipKeyMode::StaticCompat => {
-                                key_ring_snap.open_envelope(&msg.content, current_cp)
-                            }
-                            // In RatchetStrict mode, skip static active_key decryption completely;
-                            // check only non-expired pre-rotation overlap keys (if any), then ratchet.
-                            GossipKeyMode::RatchetStrict => {
-                                key_ring_snap.open_overlap_envelope(&msg.content, current_cp)
-                            }
+                        enum ReadOpenOutcome {
+                            Opened(GossipDelta, u64, bool),
+                            PreparedSender(PreparedSenderRatchetOpen),
+                            LegacyRatchetCandidate(GossipKeyRing),
+                            Rejected(GossipError),
+                        }
+
+                        let (mut active_epoch, read_outcome) = {
+                            let kr = match key_ring_bg.read() {
+                                Ok(kr) => kr,
+                                Err(_) => continue,
+                            };
+                            let active_epoch = kr.active_epoch();
+                            let open_static_or_overlap = match kr.mode() {
+                                GossipKeyMode::StaticCompat => {
+                                    kr.open_envelope(&msg.content, current_cp)
+                                }
+                                // In RatchetStrict mode, skip static active_key decryption completely;
+                                // check only non-expired pre-rotation overlap keys (if any), then ratchet.
+                                GossipKeyMode::RatchetStrict => {
+                                    kr.open_overlap_envelope(&msg.content, current_cp)
+                                }
+                            };
+                            let outcome = match open_static_or_overlap {
+                                Ok((d, matched_epoch, overlap)) => {
+                                    ReadOpenOutcome::Opened(d, matched_epoch, overlap)
+                                }
+                                Err(GossipError::AuthenticationFailed) => {
+                                    if kr.sender_keys_enabled() {
+                                        match kr.prepare_sender_ratchet_open(&msg.content) {
+                                            Ok(prepared) => {
+                                                ReadOpenOutcome::PreparedSender(prepared)
+                                            }
+                                            Err(err) => ReadOpenOutcome::Rejected(err),
+                                        }
+                                    } else {
+                                        ReadOpenOutcome::LegacyRatchetCandidate(kr.clone())
+                                    }
+                                }
+                                Err(err) => ReadOpenOutcome::Rejected(err),
+                            };
+                            (active_epoch, outcome)
                         };
 
                         let mut journal_entries: Vec<DurableJournalEntry> = Vec::new();
-                        let (delta, matched_epoch, used_overlap, used_ratchet) =
-                            match open_static_or_overlap {
-                                Ok((d, matched_epoch, overlap)) => {
-                                    (d, matched_epoch, overlap, false)
-                                }
-                                Err(GossipError::AuthenticationFailed) => {
-                                    // Try forward-secret Option A ratcheted envelope on snapshot first
-                                    // (zero write lock acquired on forged frames!).
-                                    if key_ring_snap.sender_keys_enabled() {
-                                        match key_ring_snap
-                                            .open_sender_ratcheted_envelope(&msg.content)
-                                        {
-                                            Ok(_) => {
-                                                let committed = key_ring_bg
-                                                    .write()
-                                                    .map_err(|_| GossipError::AuthenticationFailed)
-                                                    .and_then(|mut kr| {
-                                                        kr.open_sender_ratcheted_envelope(
-                                                            &msg.content,
-                                                        )
-                                                    });
-                                                match committed {
-                                                    Ok((d, ep, sender_did, step)) => {
-                                                        journal_entries.push(
-                                                            DurableJournalEntry::ConsumeRatchetStep {
-                                                                sender: sender_did,
-                                                                step,
-                                                            },
-                                                        );
-                                                        (d, ep, false, true)
-                                                    }
-                                                    Err(err) => {
-                                                        warn!(error = %err, "rejected per-sender ratcheted blinded gossip envelope");
-                                                        if let Ok(mut m) = metrics_bg.write() {
-                                                            m.rejected_invalid_messages = m
-                                                                .rejected_invalid_messages
-                                                                .saturating_add(1);
-                                                        }
-                                                        version = version.saturating_add(1);
-                                                        let _ = version_tx.send(version);
-                                                        continue;
-                                                    }
-                                                }
+                        let (delta, matched_epoch, used_overlap, used_ratchet) = match read_outcome
+                        {
+                            ReadOpenOutcome::Opened(d, matched_epoch, overlap) => {
+                                (d, matched_epoch, overlap, false)
+                            }
+                            ReadOpenOutcome::PreparedSender(prepared) => {
+                                // Single-pass commit without decrypting a second time (retry via
+                                // `open_sender_ratcheted_envelope` ONLY if concurrent mutation raced).
+                                let committed = key_ring_bg
+                                    .write()
+                                    .map_err(|_| GossipError::AuthenticationFailed)
+                                    .and_then(|mut kr| {
+                                        match kr.commit_prepared_sender_ratchet(prepared) {
+                                            Ok(ok) => Ok(ok),
+                                            Err(GossipError::AuthenticationFailed) => {
+                                                kr.open_sender_ratcheted_envelope(&msg.content)
                                             }
-                                            Err(err) => {
-                                                warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
-                                                if let Ok(mut m) = metrics_bg.write() {
-                                                    m.rejected_invalid_messages = m
-                                                        .rejected_invalid_messages
-                                                        .saturating_add(1);
-                                                }
-                                                version = version.saturating_add(1);
-                                                let _ = version_tx.send(version);
-                                                continue;
-                                            }
+                                            Err(err) => Err(err),
                                         }
-                                    } else {
-                                        match key_ring_snap.open_ratcheted_envelope(&msg.content) {
-                                            Ok(_) => {
-                                                let committed = key_ring_bg
-                                                    .write()
-                                                    .map_err(|_| GossipError::AuthenticationFailed)
-                                                    .and_then(|mut kr| {
-                                                        kr.open_ratcheted_envelope(&msg.content)
-                                                    });
-                                                match committed {
-                                                    Ok((d, ep, _step)) => (d, ep, false, true),
-                                                    Err(err) => {
-                                                        warn!(error = %err, "rejected ratcheted blinded gossip envelope");
-                                                        if let Ok(mut m) = metrics_bg.write() {
-                                                            m.rejected_invalid_messages = m
-                                                                .rejected_invalid_messages
-                                                                .saturating_add(1);
-                                                        }
-                                                        version = version.saturating_add(1);
-                                                        let _ = version_tx.send(version);
-                                                        continue;
-                                                    }
-                                                }
+                                    });
+                                match committed {
+                                    Ok((d, ep, sender_did, step)) => {
+                                        active_epoch = ep;
+                                        journal_entries.push(
+                                            DurableJournalEntry::ConsumeRatchetStep {
+                                                sender: sender_did,
+                                                step,
+                                            },
+                                        );
+                                        (d, ep, false, true)
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "rejected per-sender ratcheted blinded gossip envelope");
+                                        if let Ok(mut m) = metrics_bg.write() {
+                                            m.rejected_invalid_messages =
+                                                m.rejected_invalid_messages.saturating_add(1);
+                                        }
+                                        version = version.saturating_add(1);
+                                        let _ = version_tx.send(version);
+                                        continue;
+                                    }
+                                }
+                            }
+                            ReadOpenOutcome::LegacyRatchetCandidate(mut key_ring_snap) => {
+                                match key_ring_snap.open_ratcheted_envelope(&msg.content) {
+                                    Ok(_) => {
+                                        let committed = key_ring_bg
+                                            .write()
+                                            .map_err(|_| GossipError::AuthenticationFailed)
+                                            .and_then(|mut kr| {
+                                                kr.open_ratcheted_envelope(&msg.content)
+                                            });
+                                        match committed {
+                                            Ok((d, ep, _step)) => {
+                                                active_epoch = ep;
+                                                (d, ep, false, true)
                                             }
                                             Err(err) => {
-                                                warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
+                                                warn!(error = %err, "rejected ratcheted blinded gossip envelope");
                                                 if let Ok(mut m) = metrics_bg.write() {
                                                     m.rejected_invalid_messages = m
                                                         .rejected_invalid_messages
@@ -3036,18 +3302,29 @@ impl GossipHandle {
                                             }
                                         }
                                     }
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
-                                    if let Ok(mut m) = metrics_bg.write() {
-                                        m.rejected_invalid_messages =
-                                            m.rejected_invalid_messages.saturating_add(1);
+                                    Err(err) => {
+                                        warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
+                                        if let Ok(mut m) = metrics_bg.write() {
+                                            m.rejected_invalid_messages =
+                                                m.rejected_invalid_messages.saturating_add(1);
+                                        }
+                                        version = version.saturating_add(1);
+                                        let _ = version_tx.send(version);
+                                        continue;
                                     }
-                                    version = version.saturating_add(1);
-                                    let _ = version_tx.send(version);
-                                    continue;
                                 }
-                            };
+                            }
+                            ReadOpenOutcome::Rejected(err) => {
+                                warn!(error = %err, "rejected unauthenticated or malformed blinded gossip envelope");
+                                if let Ok(mut m) = metrics_bg.write() {
+                                    m.rejected_invalid_messages =
+                                        m.rejected_invalid_messages.saturating_add(1);
+                                }
+                                version = version.saturating_add(1);
+                                let _ = version_tx.send(version);
+                                continue;
+                            }
+                        };
 
                         if used_overlap && let Ok(mut m) = metrics_bg.write() {
                             m.overlap_key_decryptions = m.overlap_key_decryptions.saturating_add(1);
@@ -3202,16 +3479,29 @@ impl GossipHandle {
                                 if already_have {
                                     Ok(AppliedKind::Duplicate)
                                 } else {
-                                    match fetch_artifact_over_quic(
-                                        &endpoint,
-                                        EndpointAddr::from(msg.delivered_from),
-                                        kind,
-                                        cid,
-                                        byte_len,
-                                        Duration::from_secs(3),
-                                    )
-                                    .await
-                                    {
+                                    let fetch_res = if let Some(ref pool) = connection_pool_bg {
+                                        fetch_artifact_over_quic_pooled(
+                                            &endpoint,
+                                            pool,
+                                            EndpointAddr::from(msg.delivered_from),
+                                            kind,
+                                            cid,
+                                            byte_len,
+                                            Duration::from_secs(3),
+                                        )
+                                        .await
+                                    } else {
+                                        fetch_artifact_over_quic(
+                                            &endpoint,
+                                            EndpointAddr::from(msg.delivered_from),
+                                            kind,
+                                            cid,
+                                            byte_len,
+                                            Duration::from_secs(3),
+                                        )
+                                        .await
+                                    };
+                                    match fetch_res {
                                         Ok(raw) => {
                                             let reg_snapshot = match registry.read() {
                                                 Ok(r) => r.clone(),
@@ -3578,16 +3868,13 @@ impl GossipHandle {
                         };
 
                         // Flush committed journal entries (including ratchet step consumption) to
-                        // durable storage BEFORE notifying watchers so crash/reboot sees them atomically.
+                        // durable storage off the async runtime via group-commit BEFORE notifying
+                        // watchers so crash/reboot sees them atomically.
                         if !journal_entries.is_empty()
-                            && let Some(ref store_lock) = durable_store_bg
-                            && let Ok(mut store) = store_lock.lock()
+                            && let Some(ref flusher) = journal_flusher
+                            && let Err(err) = flusher.flush_entries(journal_entries).await
                         {
-                            for entry in &journal_entries {
-                                if let Err(err) = store.append(entry) {
-                                    warn!(error = %err, "failed to append durable journal entry");
-                                }
-                            }
+                            warn!(error = %err, "failed to flush durable journal entries");
                         }
 
                         match outcome {
@@ -4630,6 +4917,151 @@ mod tests {
                 candidate_gen: 1,
                 current_gen: 1
             })
+        ));
+    }
+
+    #[test]
+    fn prepared_sender_ratchet_open_and_commit_enforces_single_pass_replay_and_race_checks() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<PreparedSenderRatchetOpen>();
+
+        let epoch_root = blake3::derive_key("test/prepared-ratchet", b"mesh-wave1c");
+        let next_epoch_root = blake3::derive_key("test/prepared-ratchet", b"mesh-wave1c-next");
+        let peers: BTreeSet<Did> = [1, 2, 3].into_iter().collect();
+        let kp_root = DaemonKeypair::from_seed(1, test_seed(1, 55));
+
+        let mut sender = GossipKeyRing::new_for_mesh(
+            9,
+            epoch_root,
+            2,
+            peers.clone(),
+            GossipKeyMode::RatchetStrict,
+        );
+        let mut receiver =
+            GossipKeyRing::new_for_mesh(9, epoch_root, 1, peers, GossipKeyMode::RatchetStrict);
+
+        let make_delta = |did: u64, ts: u64| {
+            GossipDelta::RevocationNotice(
+                SignedRevocation::sign(
+                    &kp_root,
+                    RevocationBody {
+                        target_cid: None,
+                        target_did: Some(did),
+                        issuer: 1,
+                        timestamp: ts,
+                    },
+                )
+                .expect("sign rev"),
+            )
+        };
+
+        let d0 = make_delta(700, 1_000);
+        let d1 = make_delta(701, 1_001);
+        let d2 = make_delta(702, 1_002);
+        let d3 = make_delta(703, 1_003);
+
+        let w0 = sender
+            .seal_sender_ratcheted_envelope(&d0, [0x20; BLINDED_GOSSIP_SENDER_SALT_BYTES])
+            .expect("seal step 0")
+            .to_bytes();
+        let w1 = sender
+            .seal_sender_ratcheted_envelope(&d1, [0x21; BLINDED_GOSSIP_SENDER_SALT_BYTES])
+            .expect("seal step 1")
+            .to_bytes();
+        let w2 = sender
+            .seal_sender_ratcheted_envelope(&d2, [0x22; BLINDED_GOSSIP_SENDER_SALT_BYTES])
+            .expect("seal step 2")
+            .to_bytes();
+        let w3 = sender
+            .seal_sender_ratcheted_envelope(&d3, [0x23; BLINDED_GOSSIP_SENDER_SALT_BYTES])
+            .expect("seal step 3")
+            .to_bytes();
+
+        // Forged envelope fails immutable prepare without mutating receiver state.
+        let mut forged = w0;
+        forged[255] ^= 0xFF;
+        assert!(matches!(
+            receiver.prepare_sender_ratchet_open(&forged),
+            Err(GossipError::AuthenticationFailed)
+        ));
+        assert_eq!(receiver.recv_floor_for(2), Some(0));
+
+        // Simulate concurrent prepare of step 0 and step 2 on immutable &receiver.
+        let prep0_stale = receiver
+            .prepare_sender_ratchet_open(&w0)
+            .expect("prepare step 0");
+        let prep2 = receiver
+            .prepare_sender_ratchet_open(&w2)
+            .expect("prepare step 2");
+        assert_eq!(prep2.active_epoch, 9);
+        assert_eq!(prep2.sender_did, 2);
+        assert_eq!(prep2.step, 2);
+        assert_eq!(prep2.delta, d2);
+
+        // Commit step 2 first -> advances chain_step to 3 and caches skipped keys 0 & 1.
+        let (opened2, ep2, sender2, step2) = receiver
+            .commit_prepared_sender_ratchet(prep2)
+            .expect("commit step 2");
+        assert_eq!((opened2, ep2, sender2, step2), (d2, 9, 2, 2));
+        assert_eq!(receiver.recv_floor_for(2), Some(0));
+        assert_eq!(receiver.skipped_keys_len_for(2), 2);
+
+        // Committing the stale step-0 preparation whose expected_chain_step was 0 MUST fail
+        // with AuthenticationFailed so the worker safely retries instead of regressing chain_step!
+        assert!(matches!(
+            receiver.commit_prepared_sender_ratchet(prep0_stale),
+            Err(GossipError::AuthenticationFailed)
+        ));
+        assert_eq!(
+            receiver.recv_chain_state(2).expect("peer 2").chain_step(),
+            3
+        );
+
+        // Re-preparing step 0 & step 1 from skipped_keys commits cleanly out of order!
+        let prep0 = receiver
+            .prepare_sender_ratchet_open(&w0)
+            .expect("prepare skipped step 0");
+        let prep1 = receiver
+            .prepare_sender_ratchet_open(&w1)
+            .expect("prepare skipped step 1");
+        let (opened1, _, _, step1) = receiver
+            .commit_prepared_sender_ratchet(prep1)
+            .expect("commit skipped step 1");
+        assert_eq!((opened1, step1), (d1, 1));
+        let (opened0, _, _, step0) = receiver
+            .commit_prepared_sender_ratchet(prep0)
+            .expect("commit skipped step 0");
+        assert_eq!((opened0, step0), (d0, 0));
+        assert_eq!(receiver.recv_floor_for(2), Some(3));
+        assert_eq!(receiver.skipped_keys_len_for(2), 0);
+
+        // Replay of step 2 fails closed at prepare time.
+        assert!(matches!(
+            receiver.prepare_sender_ratchet_open(&w2),
+            Err(GossipError::RatchetReplayOrOutOfWindow { step: 2, .. })
+        ));
+
+        // Concurrent rekey_gen bump invalidates a prepared open cleanly.
+        let mut receiver_rekey = receiver.clone();
+        let prep3_for_rekey = receiver_rekey
+            .prepare_sender_ratchet_open(&w3)
+            .expect("prepare step 3 before rekey");
+        receiver_rekey
+            .apply_mlkem_rekey(1, [0x99u8; 32])
+            .expect("apply mlkem rekey");
+        assert!(matches!(
+            receiver_rekey.commit_prepared_sender_ratchet(prep3_for_rekey),
+            Err(GossipError::AuthenticationFailed)
+        ));
+
+        // Concurrent epoch rotation invalidates a prepared open cleanly.
+        let prep3_for_rotate = receiver
+            .prepare_sender_ratchet_open(&w3)
+            .expect("prepare step 3 before rotate");
+        receiver.rotate_epoch(10, next_epoch_root, 1, None);
+        assert!(matches!(
+            receiver.commit_prepared_sender_ratchet(prep3_for_rotate),
+            Err(GossipError::AuthenticationFailed)
         ));
     }
 }

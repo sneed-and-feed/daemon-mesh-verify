@@ -1,0 +1,25 @@
+[package]
+name = "mesh-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local MCP JSON-RPC 2.0 and A2A v1.0 agent tool guardrail proxy over verified sim-core, mesh-iroh, AppCedarEngine, and mesh-oracle"
+
+[features]
+default = []
+pq-mldsa = ["sim-core/pq-mldsa", "mesh-iroh/pq-mldsa", "mesh-oracle/pq-mldsa"]
+
+[dependencies]
+sim-core.workspace = true
+sim-policy.workspace = true
+mesh-iroh = { path = "../mesh-iroh" }
+mesh-oracle = { path = "../mesh-oracle" }
+
+tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros", "rt-multi-thread"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+blake3.workspace = true

@@ -35,7 +35,8 @@ fn cli_help_lists_all_subcommands() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     for sub in [
-        "enroll", "serve", "witness", "invoke", "revoke", "recover", "demo",
+        "enroll", "serve", "witness", "invoke", "revoke", "recover", "guard", "oracle", "radio",
+        "demo",
     ] {
         assert!(
             stdout.contains(sub),
@@ -153,7 +154,7 @@ fn cli_enroll_serve_and_recover_modes() {
 }
 
 #[test]
-fn cli_demo_executes_all_five_live_stages() {
+fn cli_demo_executes_all_eight_live_stages() {
     let demo_dir = unique_temp_dir("demo");
     let out = Command::new(BIN)
         .args(["demo", "--mesh-dir", demo_dir.to_str().expect("utf8 dir")])
@@ -167,21 +168,28 @@ fn cli_demo_executes_all_five_live_stages() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     for marker in [
-        "[Stage 1/5]",
+        "[Stage 1/8]",
         "gossip_key_mode=RatchetStrict static_key_in_ram=false",
-        "[Stage 2/5]",
+        "[Stage 2/8]",
         "distance=35 cm",
         "wire=640 B",
         "Decision=Permit",
-        "[Stage 3/5]",
+        "[Stage 3/8]",
         "envelope=256 B",
         "Decision=Deny(RevokedCid)",
-        "[Stage 4/5]",
+        "[Stage 4/8]",
         "torn_tail_truncated=",
         "step 0 replay rejected",
-        "[Stage 5/5]",
+        "[Stage 5/8]",
         "epoch 0 -> 1",
-        "ALL 5 STAGES PASSED",
+        "[Stage 6/8]",
+        "median=100010",
+        "outliers_filtered=1",
+        "[Stage 7/8]",
+        "fragments=2 zero-QUIC=true",
+        "[Stage 8/8]",
+        "Decision=Deny(PolicyForbid)",
+        "ALL 8 STAGES PASSED",
     ] {
         assert!(
             stdout.contains(marker),
@@ -190,6 +198,142 @@ fn cli_demo_executes_all_five_live_stages() {
     }
 
     let _ = fs::remove_dir_all(&demo_dir);
+}
+
+#[test]
+fn cli_oracle_radio_and_guard_with_app_policy() {
+    let mesh_dir = unique_temp_dir("suite-subcommands");
+    let mesh_str = mesh_dir.to_str().expect("utf8 mesh_dir");
+
+    let enroll_out = Command::new(BIN)
+        .args([
+            "enroll",
+            "--mesh-dir",
+            mesh_str,
+            "--peers",
+            "3",
+            "--seed",
+            "5150",
+        ])
+        .output()
+        .expect("run enroll");
+    assert!(
+        enroll_out.status.success(),
+        "enroll failed: {}",
+        String::from_utf8_lossy(&enroll_out.stderr)
+    );
+
+    // 1. `daemon-mesh oracle` 2-of-3 Byzantine outlier filtering over pooled QUIC.
+    let oracle_out = Command::new(BIN)
+        .args([
+            "oracle",
+            "--mesh-dir",
+            mesh_str,
+            "--feed",
+            "btc-usd-cents",
+            "--round",
+            "1",
+            "--quorum",
+            "2",
+            "--values",
+            "1000,1005,9999",
+            "--max-dispersion",
+            "50",
+        ])
+        .output()
+        .expect("run oracle");
+    assert!(
+        oracle_out.status.success(),
+        "oracle failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&oracle_out.stdout),
+        String::from_utf8_lossy(&oracle_out.stderr)
+    );
+    let oracle_stdout = String::from_utf8_lossy(&oracle_out.stdout);
+    assert!(oracle_stdout.contains("Daemon Mesh Oracle Consensus"));
+    assert!(oracle_stdout.contains("consensus_value:   1002"));
+    assert!(oracle_stdout.contains("outliers_filtered: 1"));
+    assert!(oracle_stdout.contains("verified:          true"));
+
+    // 2. `daemon-mesh radio` LoRa 237 B loopback self-test with zero QUIC.
+    let radio_out = Command::new(BIN)
+        .args([
+            "radio",
+            "--mesh-dir",
+            mesh_str,
+            "--node",
+            "hub",
+            "--profile",
+            "lora237",
+            "--duration-ms",
+            "1500",
+        ])
+        .output()
+        .expect("run radio");
+    assert!(
+        radio_out.status.success(),
+        "radio failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&radio_out.stdout),
+        String::from_utf8_lossy(&radio_out.stderr)
+    );
+    let radio_stdout = String::from_utf8_lossy(&radio_out.stdout);
+    assert!(radio_stdout.contains("Daemon Mesh Off-Grid Packet Radio Bridge"));
+    assert!(radio_stdout.contains("loopback self-test (zero QUIC)"));
+    assert!(radio_stdout.contains("tx_frames=2 rx_frames=2 dropped_crc=0"));
+    assert!(radio_stdout.contains("(applied=true)"));
+    assert!(radio_stdout.contains("stopped cleanly."));
+
+    // 3. `daemon-mesh guard` with a real DaemonApp Cedar `--app-policy` file.
+    let policy_path = mesh_dir.join("spend_cap.cedar");
+    fs::write(
+        &policy_path,
+        r#"
+@id("permit-all-tools")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+);
+
+@id("forbid-over-cap")
+forbid (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.amountCents > 50000
+};
+"#,
+    )
+    .expect("write app policy");
+
+    let guard_out = Command::new(BIN)
+        .args([
+            "guard",
+            "--mesh-dir",
+            mesh_str,
+            "--node",
+            "hub",
+            "--app-policy",
+            policy_path.to_str().expect("utf8 policy path"),
+            "--duration-ms",
+            "150",
+        ])
+        .output()
+        .expect("run guard");
+    assert!(
+        guard_out.status.success(),
+        "guard failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&guard_out.stdout),
+        String::from_utf8_lossy(&guard_out.stderr)
+    );
+    let guard_stdout = String::from_utf8_lossy(&guard_out.stdout);
+    assert!(guard_stdout.contains("Daemon Mesh MCP Guardrail Serving"));
+    assert!(guard_stdout.contains("spend_cap.cedar"));
+    assert!(guard_stdout.contains("treasury.transfer"));
+    assert!(guard_stdout.contains("stopped cleanly."));
+
+    let _ = fs::remove_dir_all(&mesh_dir);
 }
 
 #[test]

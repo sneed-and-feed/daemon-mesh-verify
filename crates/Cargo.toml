@@ -6,6 +6,9 @@ members = [
     "sim-eval",
     "mesh-codec",
     "mesh-iroh",
+    "mesh-oracle",
+    "mesh-guard",
+    "mesh-radio",
     "daemon-mesh-cli",
 ]
 resolver = "2"

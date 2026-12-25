@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sim_core::{
@@ -44,6 +45,19 @@ pub const DOMAIN_DURABLE_JOURNAL_CHAIN: &str = "daemon-mesh/durable-journal-chai
 
 /// Append-only hash-chained security journal filename.
 pub const JOURNAL_FILENAME: &str = "journal.cbor";
+
+/// Temporary staging filename used for atomic compacted journal rename.
+pub const JOURNAL_TMP_FILENAME: &str = "journal.cbor.tmp";
+
+/// 4-byte magic prefix marking a compacted journal anchor header:
+/// `[b"DMJ1"][journal_seq: u64 BE][chain_hash: 32 B]` (44 bytes total).
+///
+/// Interpreted as big-endian `u32`, `0x444D4A31` strictly exceeds [`MAX_JOURNAL_ENTRY_BYTES`],
+/// guaranteeing zero ambiguity against uncompacted `[len: u32 BE]` frames.
+pub const COMPACTED_JOURNAL_MAGIC: &[u8; 4] = b"DMJ1";
+
+/// Fixed byte length of a compacted journal anchor header (`4 B magic + 8 B seq + 32 B hash`).
+pub const COMPACTED_JOURNAL_HEADER_BYTES: usize = 44;
 
 /// Atomic rollback-sealed checkpoint filename.
 pub const CHECKPOINT_FILENAME: &str = "checkpoint.cbor";
@@ -431,6 +445,7 @@ fn sync_dir_best_effort(dir: &Path) {
 pub struct DurableNodeStore {
     dir: PathBuf,
     journal_path: PathBuf,
+    journal_tmp_path: PathBuf,
     checkpoint_path: PathBuf,
     checkpoint_tmp_path: PathBuf,
     journal_file: File,
@@ -445,7 +460,9 @@ impl DurableNodeStore {
     /// - Verifies `checkpoint.cbor` (if present) against `verify_pk` and `min_hw_counter`.
     ///   Fails closed with [`StoreError::RollbackDetected`] if `min_hw_counter > 0` and either
     ///   `checkpoint.cbor` is missing or `seal.hardware_sign_counter < min_hw_counter`.
-    /// - Walks `journal.cbor` validating every committed frame's BLAKE3 chain hash.
+    /// - Walks `journal.cbor` (supporting both uncompacted journals starting at sequence `0` and
+    ///   compacted `DMJ1` anchor headers starting at `offset = 44`), validating every committed
+    ///   frame's BLAKE3 chain hash.
     /// - Cleanly recovers from torn-tail partial writes by truncating corrupt/incomplete trailing
     ///   bytes back to the last valid frame boundary (`sync_data()`), while rejecting tampered
     ///   complete frames with [`StoreError::JournalHashMismatch`].
@@ -458,6 +475,7 @@ impl DurableNodeStore {
         fs::create_dir_all(&dir)?;
 
         let journal_path = dir.join(JOURNAL_FILENAME);
+        let journal_tmp_path = dir.join(JOURNAL_TMP_FILENAME);
         let checkpoint_path = dir.join(CHECKPOINT_FILENAME);
         let checkpoint_tmp_path = dir.join(CHECKPOINT_TMP_FILENAME);
 
@@ -519,6 +537,33 @@ impl DurableNodeStore {
         if journal_path.exists() {
             let bytes = fs::read(&journal_path)?;
             let mut offset: usize = 0;
+
+            if bytes.len() >= COMPACTED_JOURNAL_HEADER_BYTES
+                && bytes.starts_with(COMPACTED_JOURNAL_MAGIC)
+            {
+                let anchor_seq = u64::from_be_bytes([
+                    bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
+                    bytes[11],
+                ]);
+                let mut anchor_hash = [0u8; 32];
+                anchor_hash.copy_from_slice(&bytes[12..COMPACTED_JOURNAL_HEADER_BYTES]);
+                seq = anchor_seq;
+                chain_hash = anchor_hash;
+                offset = COMPACTED_JOURNAL_HEADER_BYTES;
+
+                if let Some(expected_ckpt_hash) = ckpt_expected_hash
+                    && seq == ckpt_seq
+                {
+                    if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                        chain_hash.as_slice(),
+                        expected_ckpt_hash.as_slice(),
+                    )) {
+                        return Err(StoreError::JournalHashMismatch { seq });
+                    }
+                    ckpt_hash_verified = true;
+                }
+            }
+
             while offset < bytes.len() {
                 let rem = bytes.len() - offset;
                 if rem < 4 {
@@ -607,6 +652,7 @@ impl DurableNodeStore {
         let store = Self {
             dir,
             journal_path,
+            journal_tmp_path,
             checkpoint_path,
             checkpoint_tmp_path,
             journal_file,
@@ -627,27 +673,78 @@ impl DurableNodeStore {
     /// Append a single [`DurableJournalEntry`] as `[len: u32 BE][cbor][blake3_chain_hash: 32 B]`
     /// and flush via `sync_data()`. Returns the new monotonic `journal_seq`.
     pub fn append(&mut self, entry: &DurableJournalEntry) -> Result<u64, StoreError> {
-        let cbor = to_dag_cbor(entry)?;
-        if cbor.is_empty() || cbor.len() > MAX_JOURNAL_ENTRY_BYTES {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("journal entry size {} exceeds limit", cbor.len()),
-            )));
+        self.append_batch(std::slice::from_ref(entry))
+    }
+
+    /// Append a batch of [`DurableJournalEntry`] frames to `journal.cbor` and flush once via
+    /// a single `sync_data()` call. Returns the current `journal_seq` without performing I/O
+    /// when `entries` is empty.
+    pub fn append_batch(&mut self, entries: &[DurableJournalEntry]) -> Result<u64, StoreError> {
+        if entries.is_empty() {
+            return Ok(self.journal_seq);
         }
-        let next_seq = self.journal_seq.saturating_add(1);
-        let next_hash = compute_journal_chain_hash(&self.chain_hash, next_seq, &cbor);
+        let mut cur_seq = self.journal_seq;
+        let mut cur_hash = self.chain_hash;
+        let mut frames: Vec<u8> = Vec::with_capacity(entries.len().saturating_mul(128));
 
-        let mut frame = Vec::with_capacity(4 + cbor.len() + 32);
-        frame.extend_from_slice(&(cbor.len() as u32).to_be_bytes());
-        frame.extend_from_slice(&cbor);
-        frame.extend_from_slice(&next_hash);
+        for entry in entries {
+            let cbor = to_dag_cbor(entry)?;
+            if cbor.is_empty() || cbor.len() > MAX_JOURNAL_ENTRY_BYTES {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("journal entry size {} exceeds limit", cbor.len()),
+                )));
+            }
+            let next_seq = cur_seq.saturating_add(1);
+            let next_hash = compute_journal_chain_hash(&cur_hash, next_seq, &cbor);
 
-        self.journal_file.write_all(&frame)?;
+            frames.extend_from_slice(&(cbor.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&cbor);
+            frames.extend_from_slice(&next_hash);
+
+            cur_seq = next_seq;
+            cur_hash = next_hash;
+        }
+
+        self.journal_file.write_all(&frames)?;
         self.journal_file.sync_data()?;
 
-        self.journal_seq = next_seq;
-        self.chain_hash = next_hash;
-        Ok(next_seq)
+        self.journal_seq = cur_seq;
+        self.chain_hash = cur_hash;
+        Ok(self.journal_seq)
+    }
+
+    /// Atomically compact `journal.cbor` to a 44-byte hash-chain anchor header
+    /// `[b"DMJ1"][journal_seq: u64 BE][chain_hash: 32 B]` via
+    /// `journal.cbor.tmp -> sync_all() -> rename("journal.cbor") -> sync_dir_best_effort`,
+    /// reopening `self.journal_file` at EOF. Returns the compacted journal file length (`44`).
+    pub fn compact_journal(&mut self) -> Result<u64, StoreError> {
+        let mut anchor = [0u8; COMPACTED_JOURNAL_HEADER_BYTES];
+        anchor[..4].copy_from_slice(COMPACTED_JOURNAL_MAGIC);
+        anchor[4..12].copy_from_slice(&self.journal_seq.to_be_bytes());
+        anchor[12..COMPACTED_JOURNAL_HEADER_BYTES].copy_from_slice(&self.chain_hash);
+
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.journal_tmp_path)?;
+            tmp.write_all(&anchor)?;
+            tmp.sync_all()?;
+        }
+        fs::rename(&self.journal_tmp_path, &self.journal_path)?;
+        sync_dir_best_effort(&self.dir);
+
+        let mut journal_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.journal_path)?;
+        journal_file.seek(SeekFrom::End(0))?;
+        self.journal_file = journal_file;
+
+        Ok(COMPACTED_JOURNAL_HEADER_BYTES as u64)
     }
 
     /// Atomically persist `snapshot` to `checkpoint.cbor.tmp -> sync_all() -> rename("checkpoint.cbor")`,
@@ -688,6 +785,18 @@ impl DurableNodeStore {
         Ok(seal)
     }
 
+    /// Atomically persist a sealed checkpoint (`write_checkpoint`) and immediately compact
+    /// `journal.cbor` to a 44-byte `DMJ1` chain-anchor header (`compact_journal`).
+    pub fn write_checkpoint_and_compact(
+        &mut self,
+        snapshot: &DurableSecuritySnapshot,
+        signer: Option<&dyn SignerBackend>,
+    ) -> Result<Option<RollbackSeal>, StoreError> {
+        let seal = self.write_checkpoint(snapshot, signer)?;
+        let _ = self.compact_journal()?;
+        Ok(seal)
+    }
+
     /// Return the store directory path.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -722,6 +831,90 @@ impl DurableNodeStore {
     #[must_use]
     pub const fn persisted_hw_counter(&self) -> u64 {
         self.persisted_hw_counter
+    }
+}
+
+#[derive(Debug)]
+struct JournalFlushRequest {
+    entries: Vec<DurableJournalEntry>,
+    reply: tokio::sync::oneshot::Sender<Result<(), StoreError>>,
+}
+
+/// Non-blocking group-commit journal flusher backed by a dedicated Tokio blocking worker.
+///
+/// Drains all queued batches with `try_recv()` and persists them via a single
+/// [`DurableNodeStore::append_batch`] (`sync_data()`) call off the async runtime.
+#[derive(Debug, Clone)]
+pub struct AsyncJournalFlusher {
+    tx: tokio::sync::mpsc::UnboundedSender<JournalFlushRequest>,
+}
+
+impl AsyncJournalFlusher {
+    /// Spawn a background `spawn_blocking` group-commit loop holding `store`.
+    #[must_use]
+    pub fn spawn(store: Arc<Mutex<DurableNodeStore>>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<JournalFlushRequest>();
+        tokio::task::spawn_blocking(move || {
+            while let Some(first) = rx.blocking_recv() {
+                let mut combined = first.entries;
+                let mut waiters = vec![first.reply];
+                while let Ok(next) = rx.try_recv() {
+                    combined.extend(next.entries);
+                    waiters.push(next.reply);
+                }
+
+                let res = match store.lock() {
+                    Ok(mut guard) => guard.append_batch(&combined).map(|_| ()),
+                    Err(_) => Err(StoreError::Io(std::io::Error::other(
+                        "durable store mutex poisoned",
+                    ))),
+                };
+
+                match res {
+                    Ok(()) => {
+                        for waiter in waiters {
+                            let _ = waiter.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let mut first_err = Some(err);
+                        for waiter in waiters {
+                            let waiter_err = first_err.take().unwrap_or_else(|| {
+                                StoreError::Io(std::io::Error::other(msg.clone()))
+                            });
+                            let _ = waiter.send(Err(waiter_err));
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    /// Enqueue `entries` for group-committed persistence and await durable `sync_data()` completion.
+    pub async fn flush_entries(&self, entries: Vec<DurableJournalEntry>) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(JournalFlushRequest {
+                entries,
+                reply: reply_tx,
+            })
+            .map_err(|_| {
+                StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "async journal flusher channel closed",
+                ))
+            })?;
+        reply_rx.await.map_err(|_| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "async journal flusher worker dropped reply channel",
+            ))
+        })?
     }
 }
 
@@ -878,5 +1071,234 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&stale_dir);
         let _ = fs::remove_dir_all(&tamper_dir);
+    }
+
+    #[test]
+    fn write_checkpoint_and_compact_shrinks_journal_recovers_torn_tail_and_enforces_integrity() {
+        assert!(u32::from_be_bytes(*COMPACTED_JOURNAL_MAGIC) as usize > MAX_JOURNAL_ENTRY_BYTES);
+
+        let dir = fresh_temp_dir("compact");
+        let stale_dir = fresh_temp_dir("compact-stale");
+        let anchor_tamper_dir = fresh_temp_dir("compact-anchor-tamper");
+        let tail_tamper_dir = fresh_temp_dir("compact-tail-tamper");
+
+        let hsm = MockHardwareEnclaveSigner::from_seed(
+            5,
+            SigAlg::Ed25519,
+            [0x66u8; 32],
+            EnclaveKind::SecureEnclave,
+            [0x77u8; 32],
+            false,
+        )
+        .expect("provision mock hardware enclave");
+        let pk = hsm.public_key();
+
+        let cid1 = blake3_cid(b"test/compact", b"rev-1");
+        let cid2 = blake3_cid(b"test/compact", b"rev-2");
+        let cid3 = blake3_cid(b"test/compact", b"rev-3");
+        let cid4 = blake3_cid(b"test/compact", b"rev-4");
+
+        let (mut store, _) =
+            DurableNodeStore::open(&dir, Some(&pk), hsm.sign_counter()).expect("fresh open");
+
+        // Empty batch is a zero-op.
+        assert_eq!(store.append_batch(&[]).expect("empty batch"), 0);
+
+        // Batch append 3 entries in one sync_data().
+        let seq_after_batch = store
+            .append_batch(&[
+                DurableJournalEntry::AddRevocation(cid1),
+                DurableJournalEntry::AddRevocation(cid2),
+                DurableJournalEntry::ConsumeRatchetStep { sender: 7, step: 0 },
+            ])
+            .expect("append batch");
+        assert_eq!(seq_after_batch, 3);
+        let uncompacted_len = fs::metadata(store.journal_path())
+            .expect("journal meta")
+            .len();
+        assert!(uncompacted_len > COMPACTED_JOURNAL_HEADER_BYTES as u64);
+
+        // Write checkpoint 1 and compact journal -> shrinks journal.cbor to exact 44 B DMJ1 anchor.
+        let mut snap1 = DurableSecuritySnapshot::default();
+        snap1.revoked_cids.insert(cid1);
+        snap1.revoked_cids.insert(cid2);
+        let seal1 = store
+            .write_checkpoint_and_compact(&snap1, Some(&hsm))
+            .expect("checkpoint 1 and compact")
+            .expect("seal 1");
+        assert_eq!(seal1.hardware_sign_counter, 1);
+        assert_eq!(seal1.journal_seq, 3);
+
+        let compacted_raw = fs::read(store.journal_path()).expect("read compacted journal");
+        assert_eq!(compacted_raw.len(), COMPACTED_JOURNAL_HEADER_BYTES);
+        assert_eq!(&compacted_raw[..4], COMPACTED_JOURNAL_MAGIC);
+
+        // Snapshot compacted state before advancing further.
+        fs::copy(
+            dir.join(CHECKPOINT_FILENAME),
+            stale_dir.join(CHECKPOINT_FILENAME),
+        )
+        .expect("copy stale checkpoint");
+        fs::copy(dir.join(JOURNAL_FILENAME), stale_dir.join(JOURNAL_FILENAME))
+            .expect("copy stale journal");
+
+        // Prepare anchor-tamper copy (flip a bit in the 32 B anchor hash).
+        fs::copy(
+            dir.join(CHECKPOINT_FILENAME),
+            anchor_tamper_dir.join(CHECKPOINT_FILENAME),
+        )
+        .expect("copy anchor tamper checkpoint");
+        let mut bad_anchor = compacted_raw.clone();
+        bad_anchor[COMPACTED_JOURNAL_HEADER_BYTES - 1] ^= 0x01;
+        fs::write(anchor_tamper_dir.join(JOURNAL_FILENAME), &bad_anchor)
+            .expect("write tampered anchor");
+
+        // Append post-compaction entries, advance checkpoint 2, compact again, then append tail.
+        let seq4 = store
+            .append(&DurableJournalEntry::AddRevocation(cid3))
+            .expect("append cid3 after compact");
+        assert_eq!(seq4, 4);
+        let mut snap2 = snap1.clone();
+        snap2.revoked_cids.insert(cid3);
+        let seal2 = store
+            .write_checkpoint_and_compact(&snap2, Some(&hsm))
+            .expect("checkpoint 2 and compact")
+            .expect("seal 2");
+        assert_eq!(seal2.hardware_sign_counter, 2);
+        assert_eq!(seal2.journal_seq, 4);
+        assert_eq!(
+            fs::metadata(store.journal_path()).expect("meta 2").len(),
+            COMPACTED_JOURNAL_HEADER_BYTES as u64
+        );
+
+        let seq5 = store
+            .append(&DurableJournalEntry::AddRevocation(cid4))
+            .expect("append cid4 tail");
+        assert_eq!(seq5, 5);
+        drop(store);
+
+        // Copy valid compacted + 1-frame tail for frame-tampering check.
+        fs::copy(
+            dir.join(CHECKPOINT_FILENAME),
+            tail_tamper_dir.join(CHECKPOINT_FILENAME),
+        )
+        .expect("copy tail tamper checkpoint");
+        let mut tampered_tail = fs::read(dir.join(JOURNAL_FILENAME)).expect("read tail journal");
+        let last_idx = tampered_tail.len() - 1;
+        tampered_tail[last_idx] ^= 0xFF;
+        fs::write(tail_tamper_dir.join(JOURNAL_FILENAME), &tampered_tail)
+            .expect("write tampered tail");
+
+        // Append torn-tail partial write after frame 5.
+        {
+            let mut jf = OpenOptions::new()
+                .append(true)
+                .open(dir.join(JOURNAL_FILENAME))
+                .expect("open for torn tail");
+            jf.write_all(b"\x00\x00\x00\x99truncated-post-compact")
+                .expect("write torn tail");
+            jf.sync_data().expect("sync torn tail");
+        }
+
+        // Reboot recovery succeeds, replays cid4, and truncates torn tail cleanly.
+        let (mut reopened, rec) = DurableNodeStore::open(&dir, Some(&pk), hsm.sign_counter())
+            .expect("reopen compacted store after torn tail");
+        assert!(rec.stats.loaded_checkpoint);
+        assert_eq!(rec.stats.journal_seq, 5);
+        assert_eq!(rec.stats.persisted_hw_counter, 2);
+        assert_eq!(rec.stats.torn_tail_bytes_truncated, 26);
+        assert_eq!(
+            rec.checkpoint.as_ref().expect("ckpt 2").revoked_cids,
+            BTreeSet::from([cid1, cid2, cid3])
+        );
+        assert_eq!(
+            rec.tail_entries,
+            vec![DurableJournalEntry::AddRevocation(cid4)]
+        );
+        assert_eq!(
+            reopened
+                .append(&DurableJournalEntry::QuarantineDid(99))
+                .expect("append after reopen"),
+            6
+        );
+
+        // Stale compacted snapshot directory MUST fail closed with RollbackDetected.
+        let rb_err = DurableNodeStore::open(&stale_dir, Some(&pk), hsm.sign_counter())
+            .expect_err("stale compacted dir must fail rollback check");
+        assert!(matches!(
+            rb_err,
+            StoreError::RollbackDetected {
+                persisted_counter: 1,
+                required_min_counter: 2
+            }
+        ));
+
+        // Tampered compacted anchor hash MUST fail closed with JournalHashMismatch at ckpt seq 3.
+        let anchor_err = DurableNodeStore::open(&anchor_tamper_dir, Some(&pk), 1)
+            .expect_err("tampered anchor must fail");
+        assert!(matches!(
+            anchor_err,
+            StoreError::JournalHashMismatch { seq: 3 }
+        ));
+
+        // Tampered post-compaction frame 5 MUST fail closed with JournalHashMismatch at seq 5.
+        let frame_err = DurableNodeStore::open(&tail_tamper_dir, Some(&pk), 2)
+            .expect_err("tampered post-compact frame must fail");
+        assert!(matches!(
+            frame_err,
+            StoreError::JournalHashMismatch { seq: 5 }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&stale_dir);
+        let _ = fs::remove_dir_all(&anchor_tamper_dir);
+        let _ = fs::remove_dir_all(&tail_tamper_dir);
+    }
+
+    #[tokio::test]
+    async fn async_journal_flusher_persists_batched_entries_off_runtime() {
+        let dir = fresh_temp_dir("async-flusher");
+        let (store, _) = DurableNodeStore::open(&dir, None, 0).expect("open store");
+        let store_arc = Arc::new(Mutex::new(store));
+        let flusher = AsyncJournalFlusher::spawn(Arc::clone(&store_arc));
+
+        let cid_a = blake3_cid(b"test/flusher", b"a");
+        let cid_b = blake3_cid(b"test/flusher", b"b");
+
+        let (r0, r1, r2) = tokio::join!(
+            flusher.flush_entries(Vec::new()),
+            flusher.flush_entries(vec![
+                DurableJournalEntry::AddRevocation(cid_a),
+                DurableJournalEntry::ConsumeRatchetStep { sender: 2, step: 0 },
+            ]),
+            flusher.flush_entries(vec![
+                DurableJournalEntry::AddRevocation(cid_b),
+                DurableJournalEntry::QuarantineDid(77),
+            ]),
+        );
+        r0.expect("empty flush");
+        r1.expect("batch 1 flush");
+        r2.expect("batch 2 flush");
+
+        drop(flusher);
+        drop(store_arc);
+
+        let (_reopened, rec) = DurableNodeStore::open(&dir, None, 0).expect("reopen flusher dir");
+        assert_eq!(rec.stats.journal_seq, 4);
+        assert_eq!(rec.tail_entries.len(), 4);
+        assert!(
+            rec.tail_entries
+                .contains(&DurableJournalEntry::AddRevocation(cid_a))
+        );
+        assert!(
+            rec.tail_entries
+                .contains(&DurableJournalEntry::AddRevocation(cid_b))
+        );
+        assert!(
+            rec.tail_entries
+                .contains(&DurableJournalEntry::QuarantineDid(77))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

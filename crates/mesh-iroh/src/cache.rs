@@ -5,6 +5,8 @@
 //! populated after BOTH digest verification AND full `sim-core` + `sim-policy` Cedar `Permit`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -267,6 +269,22 @@ impl CachedArtifact {
         }
         Ok(())
     }
+
+    /// Verify that every key in this artifact already exists in the trusted `base_registry`
+    /// with identical material (forbidding both unauthenticated DID injection and key substitution),
+    /// without requiring a mutable cloned `KeyRegistry`.
+    pub fn verify_against_registry(&self, base_registry: &KeyRegistry) -> Result<(), CacheError> {
+        let keys = self.extract_agile_keys()?;
+        for (did, pk) in keys {
+            let Some(existing) = base_registry.get_agile(did) else {
+                return Err(CacheError::MissingRegistryKey(did));
+            };
+            if existing != &pk {
+                return Err(CacheError::ConflictingKeyBinding { did });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Canonical warm-cache CID references and their raw CBOR blobs keyed by `blake3::hash`.
@@ -321,19 +339,60 @@ pub fn build_warm_cache_artifacts(
 }
 
 /// Single verified entry stored in `CidCache`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CachedBlob {
     pub raw_cbor: Vec<u8>,
+    pub parsed: Option<Arc<CachedArtifact>>,
     pub inserted_seq: u64,
-    pub last_access_seq: u64,
+    last_access_seq: AtomicU64,
 }
 
+impl CachedBlob {
+    /// Return the most recently recorded LRU access sequence number.
+    #[must_use]
+    pub fn last_access_seq(&self) -> u64 {
+        self.last_access_seq.load(Ordering::Relaxed)
+    }
+}
+
+impl Clone for CachedBlob {
+    fn clone(&self) -> Self {
+        Self {
+            raw_cbor: self.raw_cbor.clone(),
+            parsed: self.parsed.clone(),
+            inserted_seq: self.inserted_seq,
+            last_access_seq: AtomicU64::new(self.last_access_seq.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl PartialEq for CachedBlob {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_cbor == other.raw_cbor
+            && self.inserted_seq == other.inserted_seq
+            && self.last_access_seq.load(Ordering::Relaxed)
+                == other.last_access_seq.load(Ordering::Relaxed)
+    }
+}
+
+impl Eq for CachedBlob {}
+
 /// Deterministic, bounded content-addressed blob cache backed strictly by `BTreeMap`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CidCache {
     entries: BTreeMap<[u8; 32], CachedBlob>,
-    next_seq: u64,
+    next_seq: AtomicU64,
     max_entries: usize,
+}
+
+impl Clone for CidCache {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            next_seq: AtomicU64::new(self.next_seq.load(Ordering::Relaxed)),
+            max_entries: self.max_entries,
+        }
+    }
 }
 
 impl Default for CidCache {
@@ -348,7 +407,7 @@ impl CidCache {
     pub const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            next_seq: 1,
+            next_seq: AtomicU64::new(1),
             max_entries: MAX_CACHE_ENTRIES,
         }
     }
@@ -360,7 +419,7 @@ impl CidCache {
         }
         Ok(Self {
             entries: BTreeMap::new(),
-            next_seq: 1,
+            next_seq: AtomicU64::new(1),
             max_entries: max_entries.min(MAX_CACHE_ENTRIES),
         })
     }
@@ -397,11 +456,21 @@ impl CidCache {
 
     /// Lookup `cid` and update its deterministic LRU sequence counter.
     pub fn get(&mut self, cid: &[u8; 32]) -> Option<&[u8]> {
-        let seq = self.next_seq;
-        let entry = self.entries.get_mut(cid)?;
-        self.next_seq = seq.saturating_add(1);
-        entry.last_access_seq = seq;
+        let entry = self.entries.get(cid)?;
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        entry.last_access_seq.store(seq, Ordering::Relaxed);
         Some(entry.raw_cbor.as_slice())
+    }
+
+    /// Lookup a pre-parsed `CachedArtifact` under a shared `&self` reference,
+    /// updating the atomic LRU sequence counter without requiring a write lock
+    /// and avoiding BLAKE3/CBOR re-decoding on warm cache hits.
+    #[must_use]
+    pub fn get_parsed(&self, cid: &[u8; 32]) -> Option<Arc<CachedArtifact>> {
+        let entry = self.entries.get(cid)?;
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        entry.last_access_seq.store(seq, Ordering::Relaxed);
+        entry.parsed.as_ref().map(Arc::clone)
     }
 
     /// Verify `blake3::hash(raw_blob) == expected_cid`.
@@ -411,6 +480,9 @@ impl CidCache {
     }
 
     /// Insert a verified blob after confirming `blake3::hash(raw_blob) == expected_cid`.
+    ///
+    /// Pre-parses `CachedArtifact` once on insertion so warm lookups via [`Self::get_parsed`]
+    /// avoid repeated BLAKE3 hashing and DAG-CBOR decoding.
     ///
     /// Callers MUST only invoke this after full `sim-core` cryptographic verification
     /// AND `sim-policy` Cedar `Permit`.
@@ -427,11 +499,18 @@ impl CidCache {
             });
         }
 
-        let seq = self.next_seq;
-        self.next_seq = seq.saturating_add(1);
+        let parsed = from_dag_cbor::<CachedArtifact>(&raw_blob)
+            .ok()
+            .filter(|art| art.extract_agile_keys().is_ok())
+            .map(Arc::new);
+
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
 
         if let Some(existing) = self.entries.get_mut(&expected_cid) {
-            existing.last_access_seq = seq;
+            existing.last_access_seq.store(seq, Ordering::Relaxed);
+            if existing.parsed.is_none() && parsed.is_some() {
+                existing.parsed = parsed;
+            }
             return Ok(());
         }
 
@@ -440,7 +519,7 @@ impl CidCache {
             if let Some(evict_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(cid, blob)| (blob.last_access_seq, *cid))
+                .min_by_key(|(cid, blob)| (blob.last_access_seq.load(Ordering::Relaxed), *cid))
                 .map(|(cid, _)| *cid)
             {
                 self.entries.remove(&evict_key);
@@ -451,8 +530,9 @@ impl CidCache {
             expected_cid,
             CachedBlob {
                 raw_cbor: raw_blob,
+                parsed,
                 inserted_seq: seq,
-                last_access_seq: seq,
+                last_access_seq: AtomicU64::new(seq),
             },
         );
         Ok(())
@@ -463,7 +543,7 @@ impl CidCache {
     pub fn evict_referencing_pubkey(&mut self, pubkey: &[u8; 32]) -> usize {
         let mut to_remove = Vec::new();
         for (cid, blob) in &self.entries {
-            if let Ok(artifact) = from_dag_cbor::<CachedArtifact>(&blob.raw_cbor)
+            if let Some(artifact) = blob.parsed.as_deref()
                 && let Ok(keys) = artifact.extract_agile_keys()
                 && keys.values().any(|pk| pk.ed25519_bytes() == Some(pubkey))
             {
@@ -482,7 +562,7 @@ impl CidCache {
     pub fn evict_referencing_agile_pubkey(&mut self, pk: &PublicKeyMaterial) -> usize {
         let mut to_remove = Vec::new();
         for (cid, blob) in &self.entries {
-            if let Ok(artifact) = from_dag_cbor::<CachedArtifact>(&blob.raw_cbor)
+            if let Some(artifact) = blob.parsed.as_deref()
                 && let Ok(keys) = artifact.extract_agile_keys()
                 && keys.values().any(|entry| entry == pk)
             {
@@ -528,5 +608,35 @@ mod tests {
             .expect_err("must reject mismatch");
         assert!(matches!(err, CacheError::DigestMismatch { .. }));
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn read_lock_get_parsed_hits_preparsed_artifact_and_updates_lru() {
+        let mut cache = CidCache::with_max_entries(2).expect("cache");
+        let kp1 = sim_core::DaemonKeypair::from_seed(1, [1u8; 32]);
+        let kp2 = sim_core::DaemonKeypair::from_seed(2, [2u8; 32]);
+        let kp3 = sim_core::DaemonKeypair::from_seed(3, [3u8; 32]);
+
+        let a1 = CachedArtifact::issuer_card(1, &kp1.verifying_key());
+        let a2 = CachedArtifact::issuer_card(2, &kp2.verifying_key());
+        let a3 = CachedArtifact::issuer_card(3, &kp3.verifying_key());
+
+        let (c1, raw1) = a1.encode_with_cid().expect("encode 1");
+        let (c2, raw2) = a2.encode_with_cid().expect("encode 2");
+        let (c3, raw3) = a3.encode_with_cid().expect("encode 3");
+
+        cache.insert_verified(c1, raw1).expect("insert 1");
+        cache.insert_verified(c2, raw2).expect("insert 2");
+
+        // Shared reference lookup must return pre-parsed artifact and bump LRU seq of c1.
+        let shared_ref: &CidCache = &cache;
+        let hit = shared_ref.get_parsed(&c1).expect("pre-parsed hit");
+        assert_eq!(*hit, a1);
+
+        // Inserting c3 must evict c2 (LRU), preserving c1.
+        cache.insert_verified(c3, raw3).expect("insert 3");
+        assert!(cache.contains(&c1));
+        assert!(!cache.contains(&c2));
+        assert!(cache.contains(&c3));
     }
 }

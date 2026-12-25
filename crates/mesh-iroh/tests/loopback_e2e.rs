@@ -3966,6 +3966,8 @@ fn test_abstract_session_binding_token_decouples_l7_admission() {
             expected_token,
         }),
         pq_policy: PqEnforcementPolicy::default(),
+        policy_mode: mesh_iroh::AuthPolicyMode::default(),
+        revoked_cid_expiries: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
     };
     let handler = DaemonAuthHandler::new(ctx);
 

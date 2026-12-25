@@ -171,7 +171,7 @@ daemon-mesh-verify/
 │   ├── daemon_mesh.spthy            # Unified concurrent Dolev-Yao model (23/23 verified, 0 partial deconstructions)
 │   └── daemon_mesh_controls.spthy   # Negative-control suite (4/4 falsified incl. retained-key bug, 0 partial deconstructions)
 ├── crates/
-│   ├── Cargo.toml                   # Rust 2024 workspace (7 members; cedar 4.15.0, symcc 0.9.1, iroh 1.7.0, fips204 0.5.2, ml-kem 0.3.8)
+│   ├── Cargo.toml                   # Rust 2024 workspace (10 members; cedar 4.15.0, symcc 0.9.1, iroh 1.7.0, fips204 0.5.2, ml-kem 0.3.8)
 │   ├── clippy.toml                  # Workspace-wide HashMap/HashSet ban for deterministic order
 │   ├── mesh-codec/                  # Zero-dep CT codecs, ClassicBle/PostQuantum cells, Option A v1/v2 Sender-Key helpers + 15 Kani proofs
 │   ├── mesh-verus/                  # Standalone #![forbid(unsafe_code)] Verus refinement + compiled parity_check.rs (253 verified, 0 errors)
@@ -179,8 +179,11 @@ daemon-mesh-verify/
 │   ├── sim-policy/                  # Frozen raw-numeric 19-rule Cedar 4.15 evaluator, 10,752-case truth table, symcc/cvc5 (Low/Med/High)
 │   ├── sim-channel/                 # Virtual-clock heap, 3D mobility, root-manifest gossip, correlated ranging, pure-int BLE/UWB radio_link
 │   ├── sim-eval/                    # 5 stacks, 8 fault scenarios, 7-regime root sweep, 28-row radio budget, ct_dudect, Criterion, 6 SVGs
-│   ├── mesh-iroh/                   # Offline Iroh 1.7 X25519MLKEM768, RatchetStrict Sender Keys, ML-KEM-768 rekey, durable RollbackSeal store
-│   └── daemon-mesh-cli/             # Zero-extra-dep reference CLI binary (`daemon-mesh`: enroll, serve, witness, invoke, revoke, recover, demo)
+│   ├── mesh-iroh/                   # Offline Iroh 1.7 QUIC pool, AppCedarEngine, RatchetStrict Sender Keys, ML-KEM-768 rekey, DMJ1 durable store
+│   ├── mesh-guard/                  # Pillar 1: Local MCP JSON-RPC 2.0 (stdio/TCP) & A2A v1.0 agent tool guardrail proxy with AppCedarEngine
+│   ├── mesh-oracle/                 # Pillar 2: K-of-N Byzantine-tolerant peer-to-peer observation consensus (DAEMON_ORACLE_ALPN)
+│   ├── mesh-radio/                  # Pillar 3: Zero-QUIC off-grid LoRa-237 / Reticulum-500 / BLE-640 packet-radio framing, KISS & bridge
+│   └── daemon-mesh-cli/             # Reference CLI (`daemon-mesh`: enroll, serve, witness, invoke, revoke, recover, guard, oracle, radio, demo)
 ├── policies/
 │   ├── daemon.cedarschema           # Frozen Cedar 4.15 typed entity & raw numeric + root-epoch evidence schema
 │   └── daemon.cedar                 # Frozen 19 explicit permit/forbid rules enforcing numeric, presence & root-epoch bounds
@@ -199,17 +202,32 @@ daemon-mesh-verify/
 
 ---
 
+## Runtime Optimizations & Complete 1-2-3 Agent Mesh Suite
+
+Built on top of the frozen, 7-engine-verified `v0.0.9` core (`lean/`, `tamarin/`, `sim-core`, `sim-policy`, `mesh-codec`, `mesh-verus`, `policies/`, `vectors/`), the workspace adds runtime hot-path optimizations and three composable `#![forbid(unsafe_code)]`, zero-new-dependency agent mesh pillars:
+
+- **Runtime Hot-Path Optimizations (`crates/mesh-iroh` & `crates/daemon-mesh-cli`):**
+  - **Bounded LRU `QuicConnectionPool` + Multi-Stream Multiplexing (`pool.rs`, `handler.rs`, `witness.rs`, `gossip.rs`):** Reuses live Iroh QUIC connections (`MAX_POOLED_CONNECTIONS = 64`) across sequential `DAEMON_AUTH_ALPN`, `DAEMON_WITNESS_ALPN`, `DAEMON_ARTIFACT_ALPN`, and `DAEMON_ORACLE_ALPN` streams with automatic evict-and-reconnect retry on stale handles and immediate `403` channel-binding eviction.
+  - **Refocused Policy Fast Path (`AuthPolicyMode::FastKernelWithAppCedar` + `AppCedarEngine`):** Evaluates the verified `sim-core::evaluate_intent` kernel directly on the hot path (~0.2 µs) and runs user-defined, schema-validated `DaemonApp` `.cedar` application rules (`spend caps`, `time-of-day windows`, `transportMedium`, and `oracleVerified` / `oracleSignerCount` / `oracleValue` guards) via `AppCedarEngine` (`app_policy.rs`), while retaining `AuthPolicyMode::FullProtocolCedar` for full protocol-level Cedar evaluation.
+  - **Single-Pass Agile PQ Verification & Read-Lock Pre-Parsed `CidCache` (`handler.rs`, `cache.rs`):** Verifies delegation chains, witnesses, and presence attestations in a single pass without redundant `KeyRegistry` clones; `CidCache::get_parsed(&self)` serves warm cache hits under a shared `RwLock::read()` lock with zero CBOR/BLAKE3 re-decoding; `prune_expired_revocations` keeps revocation memory bounded.
+  - **`DMJ1` 44 B Journal Compaction, Off-Runtime Group Commit & Single-Pass Ratchet Open (`store.rs`, `gossip.rs`):** `write_checkpoint_and_compact` atomically rewrites `journal.cbor` down to a 44-byte `[b"DMJ1"][seq: u64 BE][chain_hash: 32 B]` anchor while preserving `RollbackDetected` and torn-tail safety; `AsyncJournalFlusher` batches `sync_data()` off the Tokio async runtime; `PreparedSenderRatchetOpen` authenticates valid per-sender ratcheted gossip packets in a single pass; `daemon-mesh` CLI runs cleanly on lean **`2 MiB`** worker stacks.
+- **Pillar 1 — Local MCP & A2A Agent Tool Guardrail Proxy (`crates/mesh-guard` + `daemon-mesh guard`):** Enforces `ParamSchema` validation, capability tier/scope containment, optional `OracleQuorumReport` verification, and `--app-policy <file.cedar>` rules before any tool executes, returning a BLAKE3 `receiptCid` over standard MCP JSON-RPC 2.0 (`stdio` or local TCP) and A2A v1.0 `JsonRpcIntentFrame` envelopes.
+- **Pillar 2 — `K-of-N` Multi-Daemon Observation Consensus (`crates/mesh-oracle` + `daemon-mesh oracle`):** Chainlink-OCR-inspired peer-to-peer oracle protocol (`DAEMON_ORACLE_ALPN`) that queries enrolled peer daemons concurrently over `QuicConnectionPool`, rejects revoked/equivocating/stale/tampered observations, emits `OracleEquivocationEvidence` on conflicting same-round signatures, filters Byzantine outliers via overflow-safe deterministic integer median + contiguous dispersion bounds (or exact 32-byte digest quorum), and produces compact DAG-CBOR `OracleQuorumReport`s.
+- **Pillar 3 — Zero-QUIC Off-Grid Packet-Radio Bridge (`crates/mesh-radio` + `daemon-mesh radio`):** Frames `256 B` `RatchetStrict` revocations (2 LoRa fragments), `640 B` `ClassicBle` warm auth cells/receipts (3 LoRa fragments), and `OracleQuorumReport`s across `MeshtasticLoRa237` (237 B), `Reticulum500` (500 B), and `BleL2cap640` (640 B) MTUs with 9-byte `0xD1` headers, CRC-16/CCITT-FALSE integrity, out-of-order reassembly, managed-flooding `DedupeRing` suppression, standard KISS serial/UDP modem framing, fail-closed rejection of oversized PQ frames (`PostQuantumUnsupportedOnLowMtu`), and direct `RadioMeshBridge` injection into `DaemonNode`.
+
+---
+
 ## `daemon-mesh` Quickstart (Offline Reference CLI)
 
-`crates/daemon-mesh-cli` provides a zero-extra-dependency, `#![forbid(unsafe_code)]` reference CLI (`daemon-mesh`) running strictly offline Iroh 1.7 QUIC (`X25519MLKEM768` + `GossipKeyMode::RatchetStrict`) with rollback-sealed durable persistence.
+`crates/daemon-mesh-cli` provides a `#![forbid(unsafe_code)]`, lean-stack (`2 MiB`) reference CLI (`daemon-mesh`) running strictly offline Iroh 1.7 QUIC (`X25519MLKEM768` + `GossipKeyMode::RatchetStrict`) with rollback-sealed durable persistence and all three Agent Mesh Suite pillars (`guard`, `oracle`, `radio`).
 
-### 1-Command Live 5-Stage Showcase (Loopback QUIC + Durable Journal)
+### 1-Command Live 8-Stage Full-Suite Showcase (Loopback QUIC + Oracle + LoRa Radio + MCP Guard)
 
 ```bash
 cargo run --manifest-path crates/Cargo.toml -p daemon-mesh-cli -- demo
 ```
 
-Exercises enrollment (`hub`, `phone`, `watch` + 2 Human / 2 Device guardians, `static_key_in_ram=false`), a live `640 B` `Tier::High` invocation (35 cm UWB witness + `MockHardwareEnclaveSigner` presence latch → `Permit`), a `256 B` forward-secret Sender-Key ratcheted revocation (`Deny(RevokedCid)`), torn-tail crash recovery with hardware-counter `RollbackSeal`, and planned `0`-epoch owner-root successor rotation (`epoch 0 -> 1`).
+Runs all **8 live stages** end-to-end: (1) enrollment (`hub`, `phone`, `watch` + 2 Human / 2 Device guardians, `static_key_in_ram=false`), (2) `640 B` `Tier::High` invocation (35 cm UWB witness + `MockHardwareEnclaveSigner` presence latch → `Permit`), (3) `256 B` forward-secret Sender-Key ratcheted revocation (`Deny(RevokedCid)`), (4) torn-tail crash recovery with hardware-counter `RollbackSeal`, (5) planned `0`-epoch owner-root successor rotation (`epoch 0 -> 1`), (6) 2-of-3 `mesh-oracle` observation consensus over pooled QUIC with Byzantine outlier filtering, (7) off-grid `MeshtasticLoRa237` (237 B MTU) KISS packet-radio delivery of a `256 B` `RatchetStrict` revocation into a live `DaemonNode` with zero QUIC, and (8) local MCP JSON-RPC `tools/call` guardrail (`mesh-guard`) enforcing an `AppCedarEngine` spend cap + verified `OracleQuorumReport` (`Permit` and `Deny(PolicyForbid)`).
 
 ### 3-Terminal Live LAN mDNS Workflow (`enroll` / `serve --mdns` / `invoke` / `revoke` / `recover`)
 
@@ -218,7 +236,7 @@ Build once:
 cargo build --manifest-path crates/Cargo.toml -p daemon-mesh-cli
 ```
 
-**Terminal 1 — Enroll mesh & serve `hub` with rollback-sealed journal + LAN mDNS:**
+**Terminal 1 — Enroll mesh & serve `hub` with rollback-sealed journal + LAN mDNS (and optional `--app-policy`):**
 ```bash
 MESH=./.mesh-demo
 ./crates/target/debug/daemon-mesh enroll --mesh-dir "$MESH" --peers 3 --seed 42
@@ -241,6 +259,23 @@ MESH=./.mesh-demo
 
 # 3. Planned 0-epoch owner-root successor rotation (or `--mode guardian` for mixed Human+Device recovery)
 ./crates/target/debug/daemon-mesh recover --mesh-dir "$MESH" --mode successor --data-dir "$MESH/data_hub"
+```
+
+### Agent Mesh Suite Subcommands (`guard`, `oracle`, `radio`)
+
+```bash
+MESH=./.mesh-demo
+
+# Pillar 1: Run local MCP JSON-RPC 2.0 tool guardrail proxy (stdio or --listen 127.0.0.1:8787)
+./crates/target/debug/daemon-mesh guard --mesh-dir "$MESH" --node hub --listen 127.0.0.1:8787 --duration-ms 5000
+# Optional user Cedar rules (e.g. spend caps, time windows, oracle quorum guards):
+# ./crates/target/debug/daemon-mesh guard --mesh-dir "$MESH" --node hub --app-policy ./app.cedar --mcp-stdio
+
+# Pillar 2: Collect K-of-N Byzantine-tolerant observation quorum over pooled QUIC (filters 9999 outlier -> median 1005)
+./crates/target/debug/daemon-mesh oracle --mesh-dir "$MESH" --feed btc-usd-cents --round 1 --quorum 2 --values 1000,1005,9999 --max-dispersion 50
+
+# Pillar 3: Run off-grid KISS UDP packet-radio bridge self-test over 237 B LoRa MTU (or reticulum500 / ble640)
+./crates/target/debug/daemon-mesh radio --mesh-dir "$MESH" --node hub --profile lora237 --duration-ms 2000
 ```
 
 ---

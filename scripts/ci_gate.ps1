@@ -236,6 +236,9 @@ $crateRoots = @(
     "crates\sim-eval\src\main.rs",
     "crates\mesh-codec\src\lib.rs",
     "crates\mesh-iroh\src\lib.rs",
+    "crates\mesh-oracle\src\lib.rs",
+    "crates\mesh-guard\src\lib.rs",
+    "crates\mesh-radio\src\lib.rs",
     "crates\daemon-mesh-cli\src\main.rs",
     "crates\mesh-verus\src\lib.rs"
 )
@@ -248,10 +251,10 @@ foreach ($rel in $crateRoots) {
 }
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("fmt", "--all", "--", "--check")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
-Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--features", "sim-core/pq-mldsa,mesh-iroh/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa", "--", "-D", "warnings")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--features", "sim-core/pq-mldsa,mesh-iroh/pq-mldsa,mesh-oracle/pq-mldsa,mesh-guard/pq-mldsa,mesh-radio/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "--workspace")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-core", "--features", "pq-mldsa")
-Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (8 crates), workspace tests (incl. daemon-mesh-cli 4/4), pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. mesh-oracle, mesh-guard, mesh-radio, sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (11 crates), workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)

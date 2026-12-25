@@ -1,37 +1,60 @@
 //! Subcommand implementations for `daemon-mesh`:
-//! `enroll`, `serve`, `witness`, `invoke`, `revoke`, `recover`, and `demo`.
+//! `enroll`, `serve`, `witness`, `invoke`, `revoke`, `recover`, `guard`, `oracle`, `radio`, and `demo`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
+use iroh::protocol::Router;
+use mesh_guard::{
+    GuardedToolSpec, LocalToolGuardrail, McpGuardServer, ResolvedAuthContext,
+    StaticAuthContextProvider, StaticToolRegistry, serve_mcp_tcp,
+};
 use mesh_iroh::cache::build_warm_cache_artifacts;
-use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest};
-use mesh_iroh::gossip::{BLINDED_GOSSIP_WIRE_BYTES, GossipError};
+use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest, VerifiedTrustManifest};
+use mesh_iroh::gossip::{BLINDED_GOSSIP_WIRE_BYTES, GossipDelta, GossipError};
 use mesh_iroh::root_recovery::{
     GuardianRecoveryProposal, RootRecoveryError, RootSuccessorRotation, RootTransitionOutcome,
 };
+use mesh_iroh::transport::{TransportMode, bind_offline_endpoint};
 use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
-use mesh_iroh::witness::{VirtualClock, WitnessChallenge, WitnessResponse};
-use mesh_iroh::{CELL_WARM_BYTES, GossipKeyMode, JOURNAL_FILENAME};
+use mesh_iroh::witness::{Clock, VirtualClock, WitnessChallenge, WitnessResponse};
+use mesh_iroh::{
+    AppCedarEngine, AuthPolicyMode, CELL_WARM_BYTES, DaemonNode, GossipKeyMode, JOURNAL_FILENAME,
+    QuicConnectionPool, SessionBinding,
+};
+use mesh_oracle::{
+    DAEMON_ORACLE_ALPN, ObservationValue, OracleHandler, OracleQuorumPolicy, OracleQuorumReport,
+    StaticObservationProvider, collect_oracle_quorum,
+};
+use mesh_radio::{RadioBridgeOutcome, RadioMeshBridge, RadioMtuProfile, UdpRadioLink};
+use serde_json::{Value, json};
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, DecisionKind,
-    DelegationBody, DenyReason, Did, GuardianApprovalBody, GuardianClass, Hash, RevocationBody,
-    ScopeEntry, SignedDelegation, SignedGuardianApproval, SignedRevocation,
-    SignedUserPresenceAttestation, SignerBackend, Tier, UserPresenceBody,
-    compute_successor_commitment, to_dag_cbor,
+    DelegationBody, DenyReason, Did, GuardianApprovalBody, GuardianClass, Hash, NumericBound,
+    ParamSchema, RevocationBody, ScopeEntry, SignedDelegation, SignedGuardianApproval,
+    SignedRevocation, SignedUserPresenceAttestation, SignerBackend, Tier, UserPresenceBody,
+    blake3_cid, compute_successor_commitment, to_dag_cbor,
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 
 use crate::mesh::{
-    ROOT_DID, ROOT_TOPIC_TAG, SpawnOptions, all_enrolled_device_dids, build_genesis_epoch,
-    build_hardware_enclave_signer, derive_seed, hex_decode_32, hex_encode, load_ceremony,
+    MeshCeremonyConfig, NodeBootstrapConfig, ROOT_DID, ROOT_TOPIC_TAG, SpawnOptions,
+    all_enrolled_device_dids, build_genesis_epoch, build_hardware_enclave_signer,
+    build_initial_state, derive_seed, hex_decode_32, hex_encode, load_ceremony,
     load_live_endpoints, load_node_config, load_verified_manifest, now_unix_secs,
-    resolve_target_addr, run_enrollment_ceremony, spawn_daemon_node, system_clock,
-    wait_for_neighbor_up, write_live_endpoint,
+    resolve_target_addr, run_enrollment_ceremony, spawn_daemon_node,
+    spawn_daemon_node_with_policy_mode, system_clock, wait_for_neighbor_up, write_live_endpoint,
 };
 
 /// `daemon-mesh enroll --mesh-dir <dir> [--peers <n>] [--seed <u64>]`
@@ -73,22 +96,32 @@ pub struct ServeArgs {
     pub mesh_dir: PathBuf,
     pub node: String,
     pub data_dir: Option<PathBuf>,
+    pub app_policy: Option<PathBuf>,
     pub mdns: bool,
     pub uwb_cm: Option<u32>,
     pub require_presence: bool,
     pub duration_ms: Option<u64>,
 }
 
-/// `daemon-mesh serve --mesh-dir <dir> --node <name> [--data-dir <dir>] [--mdns] [--uwb-cm <cm>] [--require-presence] [--duration-ms <ms>]`
+/// `daemon-mesh serve --mesh-dir <dir> --node <name> [--data-dir <dir>] [--app-policy <file>] [--mdns] [--uwb-cm <cm>] [--require-presence] [--duration-ms <ms>]`
 pub async fn cmd_serve(args: ServeArgs) -> Result<(), String> {
     let manifest = load_verified_manifest(&args.mesh_dir)?;
     let ceremony = load_ceremony(&args.mesh_dir)?;
     let node_cfg = load_node_config(&args.mesh_dir, &args.node)?;
     let seed = hex_decode_32(&node_cfg.seed_hex)?;
 
+    let policy_mode = match &args.app_policy {
+        Some(path) => {
+            let engine = AppCedarEngine::from_file(path)
+                .map_err(|e| format!("failed to load --app-policy '{}': {e}", path.display()))?;
+            AuthPolicyMode::FastKernelWithAppCedar(Some(Arc::new(engine)))
+        }
+        None => AuthPolicyMode::default(),
+    };
+
     let lookup = MemoryLookup::new();
     let live_peers = load_live_endpoints(&args.mesh_dir, &lookup);
-    let self_id = iroh::SecretKey::from_bytes(&seed).public();
+    let self_id = SecretKey::from_bytes(&seed).public();
     let gossip_bootstrap: Vec<_> = live_peers
         .keys()
         .copied()
@@ -107,7 +140,7 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<(), String> {
     };
     let signer_backend = hsm.as_ref().map(|s| s.clone() as Arc<dyn SignerBackend>);
 
-    let node = spawn_daemon_node(
+    let node = Box::pin(spawn_daemon_node_with_policy_mode(
         &node_cfg,
         &ceremony,
         manifest,
@@ -120,7 +153,8 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<(), String> {
             gossip_bootstrap,
             clock: system_clock(),
         },
-    )
+        policy_mode,
+    ))
     .await?;
 
     let addr = node.endpoint_addr();
@@ -133,6 +167,13 @@ pub async fn cmd_serve(args: ServeArgs) -> Result<(), String> {
     println!("listen_addrs:     {}", addrs_str.join(", "));
     println!("root_epoch:       {}", node.active_root_epoch());
     println!("gossip_key_mode:  {:?}", node.gossip_key_mode());
+    println!(
+        "app_policy:       {}",
+        args.app_policy.as_ref().map_or_else(
+            || "none (FastKernel default)".to_owned(),
+            |p| p.display().to_string()
+        )
+    );
     println!(
         "transport_mode:   {}",
         if args.mdns { "LanMdns" } else { "Loopback" }
@@ -850,10 +891,624 @@ pub async fn cmd_recover(
     Ok(())
 }
 
+/// Options for `daemon-mesh guard`.
+pub struct GuardArgs {
+    pub mesh_dir: PathBuf,
+    pub node: String,
+    pub app_policy: Option<PathBuf>,
+    pub mcp_stdio: bool,
+    pub listen: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+fn build_cli_guardrail(
+    oracle_feed: Option<String>,
+    oracle_policy: Option<OracleQuorumPolicy>,
+    exec_counter: Option<Arc<AtomicUsize>>,
+) -> LocalToolGuardrail {
+    let transfer_counter = exec_counter.clone();
+    let registry = StaticToolRegistry::new()
+        .with_handler("treasury.transfer", move |args| {
+            if let Some(ref c) = transfer_counter {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({
+                "status": "executed",
+                "to": args["to"],
+                "amountCents": args["amountCents"],
+            }))
+        })
+        .with_handler("status.ping", move |_args| {
+            if let Some(ref c) = exec_counter {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "status": "pong" }))
+        });
+
+    let mut transfer_bounds = BTreeMap::new();
+    transfer_bounds.insert(
+        "amountCents".to_owned(),
+        NumericBound {
+            min: 1.0,
+            max: 10_000_000.0,
+        },
+    );
+    let transfer_spec = GuardedToolSpec {
+        name: "treasury.transfer".to_owned(),
+        description: "Transfer treasury funds under capability + AppCedar + optional oracle gates"
+            .to_owned(),
+        required_tier: Tier::Medium,
+        scope_action: 7,
+        resource_mask: 0x0F,
+        param_schema: ParamSchema {
+            schema_id: "treasury.transfer.v1".to_owned(),
+            required_keys: vec!["to".to_owned(), "amountCents".to_owned()],
+            numeric_bounds: transfer_bounds,
+            allow_additional_properties: false,
+        },
+        requires_oracle_feed: oracle_feed,
+        oracle_policy,
+        amount_param_key: Some("amountCents".to_owned()),
+    };
+
+    let ping_spec = GuardedToolSpec {
+        name: "status.ping".to_owned(),
+        description: "Low-tier health check tool".to_owned(),
+        required_tier: Tier::Low,
+        scope_action: 1,
+        resource_mask: 0x01,
+        param_schema: ParamSchema {
+            schema_id: "status.ping.v1".to_owned(),
+            required_keys: vec![],
+            numeric_bounds: BTreeMap::new(),
+            allow_additional_properties: true,
+        },
+        requires_oracle_feed: None,
+        oracle_policy: None,
+        amount_param_key: None,
+    };
+
+    LocalToolGuardrail::new(Arc::new(registry))
+        .with_tool(transfer_spec)
+        .with_tool(ping_spec)
+}
+
+/// `daemon-mesh guard --mesh-dir <dir> --node <name> [--app-policy <path.cedar>] [--mcp-stdio | --listen <addr>] [--duration-ms <ms>]`
+pub async fn cmd_guard(args: GuardArgs) -> Result<(), String> {
+    let manifest = load_verified_manifest(&args.mesh_dir)?;
+    let ceremony = load_ceremony(&args.mesh_dir)?;
+    let node_cfg = load_node_config(&args.mesh_dir, &args.node)?;
+    let node_seed = hex_decode_32(&node_cfg.seed_hex)?;
+
+    let policy_mode = match &args.app_policy {
+        Some(path) => {
+            let engine = AppCedarEngine::from_file(path)
+                .map_err(|e| format!("failed to load --app-policy '{}': {e}", path.display()))?;
+            AuthPolicyMode::FastKernelWithAppCedar(Some(Arc::new(engine)))
+        }
+        None => AuthPolicyMode::default(),
+    };
+
+    let node = Arc::new(
+        Box::pin(spawn_daemon_node_with_policy_mode(
+            &node_cfg,
+            &ceremony,
+            manifest,
+            SpawnOptions {
+                mdns: false,
+                lookup: MemoryLookup::new(),
+                uwb_cm: None,
+                durable_dir: None,
+                signer_backend: None,
+                gossip_bootstrap: vec![],
+                clock: system_clock(),
+            },
+            policy_mode,
+        ))
+        .await?,
+    );
+
+    // Build a default local AuthContextProvider so MCP clients can call guarded tools
+    // with or without an inline `_mesh` envelope.
+    let now = now_unix_secs();
+    let epoch_cid = Cid(hex_decode_32(&ceremony.genesis_epoch_cid_hex)?);
+    let kp_root = DaemonKeypair::from_seed(ROOT_DID, hex_decode_32(&ceremony.root_seed_e0_hex)?);
+    let kp_self = DaemonKeypair::from_seed(node_cfg.did, node_seed);
+    let default_del = SignedDelegation::sign(
+        &kp_root,
+        DelegationBody {
+            issuer: ROOT_DID,
+            audience: node_cfg.did,
+            scope: vec![
+                ScopeEntry {
+                    action: 1,
+                    resource_mask: 0xFF,
+                },
+                ScopeEntry {
+                    action: 7,
+                    resource_mask: 0xFF,
+                },
+            ],
+            not_before: now.saturating_sub(60),
+            expiry: now.saturating_add(3_600),
+            parent_cid: None,
+        },
+    )
+    .map_err(|e| format!("failed to sign default guard delegation: {e}"))?;
+    let default_auth = Arc::new(StaticAuthContextProvider::new(ResolvedAuthContext {
+        binding: SessionBinding::Ed25519EndpointId(kp_self.public_key_bytes()),
+        meta: InvokeMeta::new(1, 1, Tier::Medium),
+        bundle: CapabilityBundle {
+            chain: vec![default_del],
+            witnesses: vec![],
+            history_merkle_root: Some(epoch_cid),
+            presence: None,
+        },
+        oracle_report: None,
+    }));
+
+    let guardrail = Arc::new(build_cli_guardrail(None, None, None));
+    let server =
+        Arc::new(McpGuardServer::new(Arc::clone(&node), guardrail).with_default_auth(default_auth));
+
+    println!("=== Daemon Mesh MCP Guardrail Serving ===");
+    println!("node:             {} (did={})", node_cfg.name, node_cfg.did);
+    println!(
+        "app_policy:       {}",
+        args.app_policy.as_ref().map_or_else(
+            || "none (FastKernel default)".to_owned(),
+            |p| p.display().to_string()
+        )
+    );
+    println!("tools:            status.ping, treasury.transfer");
+
+    if args.mcp_stdio {
+        println!("transport:        mcp-stdio");
+        let stdin = BufReader::new(tokio::io::stdin());
+        let stdout = tokio::io::stdout();
+        if let Some(ms) = args.duration_ms {
+            tokio::select! {
+                res = server.serve_io(stdin, stdout) => {
+                    res.map_err(|e| format!("MCP stdio error: {e}"))?;
+                }
+                _ = sleep(Duration::from_millis(ms)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        } else {
+            tokio::select! {
+                res = server.serve_io(stdin, stdout) => {
+                    res.map_err(|e| format!("MCP stdio error: {e}"))?;
+                }
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+    } else {
+        let listen_addr = args
+            .listen
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:0".to_owned());
+        let listener = TcpListener::bind(&listen_addr)
+            .await
+            .map_err(|e| format!("failed to bind MCP TCP '{listen_addr}': {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read local TCP address: {e}"))?;
+        println!("transport:        tcp");
+        println!("listen_addr:      {local_addr}");
+        if let Some(ms) = args.duration_ms {
+            println!("serving MCP for {ms} ms (or Ctrl-C)...");
+            tokio::select! {
+                res = serve_mcp_tcp(listener, Arc::clone(&server)) => {
+                    res.map_err(|e| format!("MCP TCP server error: {e}"))?;
+                }
+                _ = sleep(Duration::from_millis(ms)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        } else {
+            println!("serving MCP until Ctrl-C...");
+            tokio::select! {
+                res = serve_mcp_tcp(listener, Arc::clone(&server)) => {
+                    res.map_err(|e| format!("MCP TCP server error: {e}"))?;
+                }
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+    }
+
+    drop(server);
+    if let Ok(owned_node) = Arc::try_unwrap(node) {
+        let _ = owned_node.shutdown().await;
+    }
+    println!("guard '{}' stopped cleanly.", node_cfg.name);
+    Ok(())
+}
+
+/// Options for `daemon-mesh oracle`.
+pub struct OracleArgs {
+    pub mesh_dir: PathBuf,
+    pub feed: String,
+    pub round: u64,
+    pub quorum: usize,
+    pub values: Vec<i64>,
+    pub max_dispersion: u64,
+}
+
+struct OracleRoundRequest<'a> {
+    mesh_dir: &'a Path,
+    ceremony: &'a MeshCeremonyConfig,
+    manifest: &'a VerifiedTrustManifest,
+    feed_id: &'a str,
+    round: u64,
+    values: &'a [i64],
+    policy: &'a OracleQuorumPolicy,
+    clock: Arc<dyn Clock>,
+}
+
+struct OracleRoundResult {
+    report: OracleQuorumReport,
+    cbor_bytes: usize,
+    connects: u64,
+    reuses: u64,
+    outliers_filtered: usize,
+}
+
+async fn run_oracle_consensus_round(
+    req: OracleRoundRequest<'_>,
+) -> Result<OracleRoundResult, String> {
+    if req.values.len() > req.ceremony.peers.len() {
+        return Err(format!(
+            "requested {} oracle values but mesh only enrolled {} peers (re-enroll with `--peers {}`)",
+            req.values.len(),
+            req.ceremony.peers.len(),
+            req.values.len()
+        ));
+    }
+    let lookup = MemoryLookup::new();
+    let mut routers = Vec::with_capacity(req.values.len());
+    let mut peer_addrs = Vec::with_capacity(req.values.len());
+
+    for (idx, &val) in req.values.iter().enumerate() {
+        let peer = &req.ceremony.peers[idx];
+        let cfg = load_node_config(req.mesh_dir, &peer.name)?;
+        let seed = hex_decode_32(&cfg.seed_hex)?;
+        let kp = DaemonKeypair::from_seed(cfg.did, seed);
+
+        let bound = bind_offline_endpoint(
+            SecretKey::from_bytes(&seed),
+            TransportMode::loopback_with(lookup.clone()),
+            None,
+        )
+        .await
+        .map_err(|e| format!("failed to bind oracle peer '{}': {e}", peer.name))?;
+        let addr = bound.endpoint.addr();
+        lookup.add_endpoint_info(addr.clone());
+
+        let mut provider = StaticObservationProvider::new();
+        provider.insert(req.feed_id, ObservationValue::ScaledInt(val));
+        let handler = OracleHandler::new(kp, Arc::clone(&req.clock), Arc::new(provider));
+        let router = Router::builder(bound.endpoint)
+            .accept(DAEMON_ORACLE_ALPN, handler)
+            .spawn();
+        routers.push(router);
+        peer_addrs.push(addr);
+    }
+
+    let client_seed = derive_seed(
+        req.ceremony.seed,
+        &format!("oracle-client:{}:{}", req.feed_id, req.round),
+    );
+    let client_bound = bind_offline_endpoint(
+        SecretKey::from_bytes(&client_seed),
+        TransportMode::loopback_with(lookup.clone()),
+        None,
+    )
+    .await
+    .map_err(|e| format!("failed to bind oracle client endpoint: {e}"))?;
+    lookup.add_endpoint_info(client_bound.endpoint.addr());
+    let client_router = Router::builder(client_bound.endpoint).spawn();
+
+    let registry = req.manifest.build_key_registry();
+    let (_, genesis_epoch) = build_genesis_epoch(req.ceremony.seed, req.ceremony.genesis_timestamp);
+    let now = req.clock.now_unix_secs();
+    let state = build_initial_state(genesis_epoch, now);
+    let pool = QuicConnectionPool::new();
+
+    let outcome = collect_oracle_quorum(
+        client_router.endpoint(),
+        &pool,
+        &peer_addrs,
+        req.feed_id,
+        req.round,
+        Duration::from_secs(5),
+        &registry,
+        &state,
+        now,
+        req.policy,
+    )
+    .await
+    .map_err(|e| format!("collect_oracle_quorum failed: {e}"))?;
+
+    let connects = pool.connect_count();
+    let reuses = pool.reuse_count();
+    pool.close_all(0, b"oracle-done");
+    let _ = client_router.shutdown().await;
+    for r in routers {
+        let _ = r.shutdown().await;
+    }
+
+    let report = outcome
+        .report
+        .ok_or_else(|| format!("oracle quorum not reached for feed '{}'", req.feed_id))?;
+    report
+        .verify(&registry, &state, now, req.policy)
+        .map_err(|e| format!("OracleQuorumReport verification failed: {e}"))?;
+    let cbor_bytes = report
+        .encode_dag_cbor()
+        .map_err(|e| format!("OracleQuorumReport CBOR encode failed: {e}"))?
+        .len();
+    let outliers_filtered = req.values.len().saturating_sub(report.signer_dids.len());
+
+    Ok(OracleRoundResult {
+        report,
+        cbor_bytes,
+        connects,
+        reuses,
+        outliers_filtered,
+    })
+}
+
+/// `daemon-mesh oracle --mesh-dir <dir> --feed <id> [--round <u64>] [--quorum <k>] [--values <v1,v2,v3>] [--max-dispersion <u64>]`
+pub async fn cmd_oracle(args: OracleArgs) -> Result<(), String> {
+    let manifest = load_verified_manifest(&args.mesh_dir)?;
+    let ceremony = load_ceremony(&args.mesh_dir)?;
+    let policy = OracleQuorumPolicy {
+        quorum_k: args.quorum,
+        max_age_sec: 60,
+        max_dispersion: args.max_dispersion,
+    };
+
+    let res = Box::pin(run_oracle_consensus_round(OracleRoundRequest {
+        mesh_dir: &args.mesh_dir,
+        ceremony: &ceremony,
+        manifest: &manifest,
+        feed_id: &args.feed,
+        round: args.round,
+        values: &args.values,
+        policy: &policy,
+        clock: system_clock(),
+    }))
+    .await?;
+
+    println!("=== Daemon Mesh Oracle Consensus (DAEMON_ORACLE_ALPN) ===");
+    println!("feed_id:           {}", res.report.feed_id);
+    println!("round:             {}", res.report.round);
+    println!("input_values:      {:?}", args.values);
+    println!(
+        "quorum_policy:     k={} max_dispersion={}",
+        policy.quorum_k, policy.max_dispersion
+    );
+    println!(
+        "consensus_value:   {}",
+        res.report.scaled_int_value().map_or_else(
+            || format!("{:?}", res.report.consensus_value),
+            |v| v.to_string()
+        )
+    );
+    println!("signer_dids:       {:?}", res.report.signer_dids);
+    println!("outliers_filtered: {}", res.outliers_filtered);
+    println!("report_cbor_bytes: {} B", res.cbor_bytes);
+    println!(
+        "pool_stats:        connects={} reuses={}",
+        res.connects, res.reuses
+    );
+    println!("verified:          true");
+    Ok(())
+}
+
+/// Options for `daemon-mesh radio`.
+pub struct RadioArgs {
+    pub mesh_dir: PathBuf,
+    pub node: String,
+    pub profile: String,
+    pub bind: String,
+    pub peer: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+fn parse_radio_profile(raw: &str) -> Result<RadioMtuProfile, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "lora237" | "meshtastic" | "meshtastic-lora-237" => Ok(RadioMtuProfile::MeshtasticLoRa237),
+        "reticulum500" | "reticulum" | "reticulum-500" => Ok(RadioMtuProfile::Reticulum500),
+        "ble640" | "ble" | "ble-l2cap-640" => Ok(RadioMtuProfile::BleL2cap640),
+        other => Err(format!(
+            "invalid --profile '{other}' (expected lora237, reticulum500, or ble640)"
+        )),
+    }
+}
+
+/// `daemon-mesh radio --mesh-dir <dir> --node <name> [--profile lora237|reticulum500|ble640] [--bind <addr>] [--peer <addr>] [--duration-ms <ms>]`
+pub async fn cmd_radio(args: RadioArgs) -> Result<(), String> {
+    let profile = parse_radio_profile(&args.profile)?;
+    let bind_addr = SocketAddr::from_str(&args.bind)
+        .map_err(|e| format!("invalid --bind address '{}': {e}", args.bind))?;
+    let manifest = load_verified_manifest(&args.mesh_dir)?;
+    let ceremony = load_ceremony(&args.mesh_dir)?;
+    let rx_cfg = load_node_config(&args.mesh_dir, &args.node)?;
+
+    let rx_node = Arc::new(
+        Box::pin(spawn_daemon_node(
+            &rx_cfg,
+            &ceremony,
+            manifest.clone(),
+            SpawnOptions {
+                mdns: false,
+                lookup: MemoryLookup::new(),
+                uwb_cm: None,
+                durable_dir: None,
+                signer_backend: None,
+                gossip_bootstrap: vec![],
+                clock: system_clock(),
+            },
+        ))
+        .await?,
+    );
+    let rx_link = UdpRadioLink::bind(bind_addr, profile)
+        .await
+        .map_err(|e| format!("failed to bind UDP radio link '{bind_addr}': {e}"))?;
+    let local_addr = rx_link
+        .local_addr()
+        .map_err(|e| format!("failed to query UDP radio local_addr: {e}"))?;
+    let rx_bridge = RadioMeshBridge::new(Arc::clone(&rx_node), profile);
+
+    println!("=== Daemon Mesh Off-Grid Packet Radio Bridge ===");
+    println!("node:             {} (did={})", rx_cfg.name, rx_cfg.did);
+    println!(
+        "profile:          {} (mtu={} B, max_frag_payload={} B)",
+        profile.as_str(),
+        profile.max_packet_bytes(),
+        profile.max_fragment_payload_bytes()
+    );
+    println!("bind_addr:        {local_addr}");
+
+    if args.peer.is_none() && args.duration_ms.is_some() {
+        // Loopback off-grid self-test: deliver a 256 B RatchetStrict revocation over KISS UDP
+        // from a second enrolled peer with zero QUIC!
+        let tx_peer = ceremony
+            .peers
+            .iter()
+            .find(|p| p.name != rx_cfg.name)
+            .ok_or_else(|| {
+                "mesh requires at least 2 enrolled peers for radio self-test".to_owned()
+            })?;
+        let tx_cfg = load_node_config(&args.mesh_dir, &tx_peer.name)?;
+        let tx_node = Arc::new(
+            Box::pin(spawn_daemon_node(
+                &tx_cfg,
+                &ceremony,
+                manifest,
+                SpawnOptions {
+                    mdns: false,
+                    lookup: MemoryLookup::new(),
+                    uwb_cm: None,
+                    durable_dir: None,
+                    signer_backend: None,
+                    gossip_bootstrap: vec![],
+                    clock: system_clock(),
+                },
+            ))
+            .await?,
+        );
+        let tx_link = UdpRadioLink::bind_loopback(profile)
+            .await
+            .map_err(|e| format!("failed to bind loopback tx radio link: {e}"))?;
+        let tx_bridge = RadioMeshBridge::new(Arc::clone(&tx_node), profile);
+
+        let target_cid = blake3_cid(b"daemon-mesh-cli/radio-self-test", b"revoked-capability");
+        let rev = SignedRevocation::sign(
+            tx_node.keypair(),
+            RevocationBody {
+                target_cid: Some(target_cid),
+                target_did: None,
+                issuer: tx_node.did(),
+                timestamp: now_unix_secs(),
+            },
+        )
+        .map_err(|e| format!("failed to sign radio revocation: {e}"))?;
+        let envelope = tx_node
+            .gossip()
+            .seal_ratcheted_delta(&GossipDelta::RevocationNotice(rev))
+            .map_err(|e| format!("failed to seal RatchetStrict envelope: {e}"))?;
+        let env_len = envelope.to_bytes().len();
+
+        let frags_sent = tx_bridge
+            .send_gossip_256(&tx_link, local_addr, &envelope)
+            .await
+            .map_err(|e| format!("radio send_gossip_256 failed: {e}"))?;
+
+        let mut applied = false;
+        let deadline = Duration::from_millis(args.duration_ms.unwrap_or(2_000).max(500));
+        for _ in 0..frags_sent {
+            let res = timeout(deadline, rx_bridge.recv_and_ingest_one(&rx_link, None))
+                .await
+                .map_err(|_| "timed out waiting for radio fragment".to_owned())?
+                .map_err(|e| format!("radio recv_and_ingest_one failed: {e}"))?;
+            if let Some((RadioBridgeOutcome::GossipApplied(_), _)) = res {
+                applied = true;
+            }
+        }
+        if !applied || !rx_node.revoked_full_cids_snapshot().contains(&target_cid) {
+            return Err(
+                "off-grid radio revocation was not applied to target DaemonNode".to_owned(),
+            );
+        }
+
+        let tx_stats = tx_link.stats();
+        let rx_stats = rx_link.stats();
+        println!("mode:             loopback self-test (zero QUIC)");
+        println!("sender_node:      {} (did={})", tx_cfg.name, tx_cfg.did);
+        println!("envelope_bytes:   {env_len} B (RatchetStrict)");
+        println!(
+            "kiss_telemetry:   tx_frames={} rx_frames={} dropped_crc={} deduped={}",
+            tx_stats.tx_frames, rx_stats.rx_frames, rx_stats.dropped_crc, rx_stats.deduped_messages
+        );
+        println!(
+            "revocation_cid:   {} (applied=true)",
+            hex_encode(target_cid.as_bytes())
+        );
+
+        drop(tx_bridge);
+        if let Ok(n) = Arc::try_unwrap(tx_node) {
+            let _ = n.shutdown().await;
+        }
+    } else {
+        println!(
+            "mode:             bridge listen (peer={})",
+            args.peer.as_deref().unwrap_or("any")
+        );
+        let listen_loop = async {
+            loop {
+                match rx_bridge.recv_and_ingest_one(&rx_link, None).await {
+                    Ok(Some((outcome, src))) => {
+                        println!("  radio rx from {src}: {outcome:?}");
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("  radio rx error: {err}");
+                    }
+                }
+            }
+        };
+        if let Some(ms) = args.duration_ms {
+            tokio::select! {
+                _ = listen_loop => {}
+                _ = sleep(Duration::from_millis(ms)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        } else {
+            tokio::select! {
+                _ = listen_loop => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+        let rx_stats = rx_link.stats();
+        println!(
+            "kiss_telemetry:   tx_frames={} rx_frames={} dropped_crc={} deduped={}",
+            rx_stats.tx_frames, rx_stats.rx_frames, rx_stats.dropped_crc, rx_stats.deduped_messages
+        );
+    }
+
+    drop(rx_bridge);
+    if let Ok(n) = Arc::try_unwrap(rx_node) {
+        let _ = n.shutdown().await;
+    }
+    println!("radio '{}' stopped cleanly.", rx_cfg.name);
+    Ok(())
+}
+
 /// `daemon-mesh demo [--mesh-dir <dir>]`
 ///
-/// Self-contained 1-command local showcase running all 5 security & durability
-/// stages live over real loopback QUIC + rollback-sealed durable journal.
+/// Self-contained 1-command local showcase running all 8 security, durability,
+/// oracle consensus, off-grid packet-radio, and MCP guardrail stages live.
 pub async fn cmd_demo(explicit_mesh_dir: Option<PathBuf>) -> Result<(), String> {
     let demo_start = Instant::now();
     let (mesh_dir, cleanup_temp) = match explicit_mesh_dir {
@@ -875,22 +1530,47 @@ pub async fn cmd_demo(explicit_mesh_dir: Option<PathBuf>) -> Result<(), String> 
     result
 }
 
+const DEMO_NOW: u64 = 1_750_000_000;
+const DEMO_SEED: u64 = 2026;
+
+struct DemoCoreContext {
+    manifest: VerifiedTrustManifest,
+    ceremony: MeshCeremonyConfig,
+    hub_cfg: NodeBootstrapConfig,
+    phone_cfg: NodeBootstrapConfig,
+    watch_cfg: NodeBootstrapConfig,
+    epoch_cid: Cid,
+    clock: Arc<VirtualClock>,
+}
+
 async fn run_demo_stages(mesh_dir: &Path, demo_start: Instant) -> Result<(), String> {
-    const DEMO_NOW: u64 = 1_750_000_000;
-    const DEMO_SEED: u64 = 2026;
+    println!("==================================================================");
+    println!("  Daemon Mesh Live 8-Stage Full-Suite Showcase (Zero Cloud Relays)");
+    println!("==================================================================");
+
+    let ctx = Box::pin(demo_stages_1_to_5(mesh_dir)).await?;
+    let (oracle_report, oracle_policy) = Box::pin(demo_stage_6_oracle(mesh_dir, &ctx)).await?;
+    Box::pin(demo_stage_7_radio(&ctx)).await?;
+    Box::pin(demo_stage_8_guard(&ctx, &oracle_report, oracle_policy)).await?;
+
+    println!("\n==================================================================");
+    println!(
+        "  ALL 8 STAGES PASSED in {:.2}s (zero cloud relays, RatchetStrict)",
+        demo_start.elapsed().as_secs_f64()
+    );
+    println!("==================================================================");
+    Ok(())
+}
+
+async fn demo_stages_1_to_5(mesh_dir: &Path) -> Result<DemoCoreContext, String> {
     const UWB_DISTANCE_CM: u32 = 35;
-
     let clock = Arc::new(VirtualClock::new(DEMO_NOW));
-
-    println!("==================================================================");
-    println!("  Daemon Mesh Live End-to-End Showcase (Offline Loopback QUIC)");
-    println!("==================================================================");
 
     // -----------------------------------------------------------------------
     // Stage 1: Enroll 3 daemons (hub, phone, watch) + guardians in RatchetStrict
     //          with rollback-sealed durable store on hub.
     // -----------------------------------------------------------------------
-    println!("\n[Stage 1/5] Enrolling 3 daemons (hub, phone, watch) + mixed guardians...");
+    println!("\n[Stage 1/8] Enrolling 3 daemons (hub, phone, watch) + mixed guardians...");
     let enrolled = run_enrollment_ceremony(mesh_dir, 3, DEMO_SEED, DEMO_NOW - 10)?;
     let manifest = enrolled.manifest;
     let ceremony = enrolled.ceremony;
@@ -987,7 +1667,7 @@ async fn run_demo_stages(mesh_dir: &Path, demo_start: Instant) -> Result<(), Str
     //          MockHardwareEnclaveSigner presence latch -> Permit.
     // -----------------------------------------------------------------------
     println!(
-        "\n[Stage 2/5] Live 640 B Tier::High invocation (UWB 35 cm witness + HSM presence)..."
+        "\n[Stage 2/8] Live 640 B Tier::High invocation (UWB 35 cm witness + HSM presence)..."
     );
     let (epoch_cid, _) = build_genesis_epoch(ceremony.seed, ceremony.genesis_timestamp);
     let kp_root_e0 = DaemonKeypair::from_seed(ROOT_DID, hex_decode_32(&ceremony.root_seed_e0_hex)?);
@@ -1112,7 +1792,7 @@ async fn run_demo_stages(mesh_dir: &Path, demo_start: Instant) -> Result<(), Str
     // -----------------------------------------------------------------------
     // Stage 3: 256 B forward-secret Sender-Key ratcheted revocation -> Deny(Revoked)
     // -----------------------------------------------------------------------
-    println!("\n[Stage 3/5] Broadcasting 256 B forward-secret Sender-Key ratcheted revocation...");
+    println!("\n[Stage 3/8] Broadcasting 256 B forward-secret Sender-Key ratcheted revocation...");
     let mut hub_ver_rx = hub.gossip().subscribe_state_version();
     let revocation = SignedRevocation::sign(
         watch.keypair(),
@@ -1216,7 +1896,7 @@ async fn run_demo_stages(mesh_dir: &Path, demo_start: Instant) -> Result<(), Str
     // -----------------------------------------------------------------------
     // Stage 4: Reboot hub from rollback-sealed durable store with torn-tail check
     // -----------------------------------------------------------------------
-    println!("\n[Stage 4/5] Sealing hub checkpoint, injecting torn tail, and rebooting hub...");
+    println!("\n[Stage 4/8] Sealing hub checkpoint, injecting torn tail, and rebooting hub...");
     let seal_1 = hub
         .checkpoint_durable_state()
         .map_err(|e| format!("checkpoint_durable_state failed: {e}"))?
@@ -1352,7 +2032,7 @@ async fn run_demo_stages(mesh_dir: &Path, demo_start: Instant) -> Result<(), Str
     // -----------------------------------------------------------------------
     // Stage 5: Planned owner-root successor rotation (epoch 0 -> 1) + recovery verification
     // -----------------------------------------------------------------------
-    println!("\n[Stage 5/5] Executing planned owner-root successor rotation (epoch 0 -> 1)...");
+    println!("\n[Stage 5/8] Executing planned owner-root successor rotation (epoch 0 -> 1)...");
     let kp_root_e1 = DaemonKeypair::from_seed(ROOT_DID, hex_decode_32(&ceremony.root_seed_e1_hex)?);
     let kp_root_e2 = DaemonKeypair::from_seed(ROOT_DID, hex_decode_32(&ceremony.root_seed_e2_hex)?);
     let keep_dids = all_enrolled_device_dids(&manifest);
@@ -1485,11 +2165,423 @@ async fn run_demo_stages(mesh_dir: &Path, demo_start: Instant) -> Result<(), Str
         .await
         .map_err(|e| format!("hub_rebooted shutdown failed: {e}"))?;
 
-    println!("\n==================================================================");
+    Ok(DemoCoreContext {
+        manifest,
+        ceremony,
+        hub_cfg,
+        phone_cfg,
+        watch_cfg,
+        epoch_cid,
+        clock,
+    })
+}
+
+async fn demo_stage_6_oracle(
+    mesh_dir: &Path,
+    ctx: &DemoCoreContext,
+) -> Result<(OracleQuorumReport, OracleQuorumPolicy), String> {
     println!(
-        "  ALL 5 STAGES PASSED in {:.2}s (zero cloud relays, RatchetStrict)",
-        demo_start.elapsed().as_secs_f64()
+        "\n[Stage 6/8] Collecting 2-of-3 Byzantine-tolerant oracle quorum over pooled QUIC..."
     );
-    println!("==================================================================");
+    let feed_id = "btc-usd-cents";
+    let readings = [100_000_i64, 100_020_i64, 9_999_999_i64];
+    let policy = OracleQuorumPolicy {
+        quorum_k: 2,
+        max_age_sec: 60,
+        max_dispersion: 50,
+    };
+
+    let res = Box::pin(run_oracle_consensus_round(OracleRoundRequest {
+        mesh_dir,
+        ceremony: &ctx.ceremony,
+        manifest: &ctx.manifest,
+        feed_id,
+        round: 1,
+        values: &readings,
+        policy: &policy,
+        clock: ctx.clock.clone(),
+    }))
+    .await?;
+
+    let consensus = res
+        .report
+        .scaled_int_value()
+        .ok_or_else(|| "expected ScaledInt oracle consensus value".to_owned())?;
+    if consensus != 100_010 || res.outliers_filtered != 1 {
+        return Err(format!(
+            "Stage 6 unexpected oracle consensus={consensus} outliers_filtered={}",
+            res.outliers_filtered
+        ));
+    }
+
+    println!(
+        "  oracle:   feed={feed_id} readings={readings:?} -> median={consensus} signers={:?} outliers_filtered={}",
+        res.report.signer_dids, res.outliers_filtered
+    );
+    println!(
+        "  report:   cbor={} B pool_connects={} pool_reuses={} verified=true",
+        res.cbor_bytes, res.connects, res.reuses
+    );
+    Ok((res.report, policy))
+}
+
+async fn demo_stage_7_radio(ctx: &DemoCoreContext) -> Result<(), String> {
+    println!(
+        "\n[Stage 7/8] Delivering 256 B RatchetStrict revocation over MeshtasticLoRa237 KISS radio (zero QUIC)..."
+    );
+    let profile = RadioMtuProfile::MeshtasticLoRa237;
+    let hub_radio: Arc<DaemonNode> = Arc::new(
+        Box::pin(spawn_daemon_node(
+            &ctx.hub_cfg,
+            &ctx.ceremony,
+            ctx.manifest.clone(),
+            SpawnOptions {
+                mdns: false,
+                lookup: MemoryLookup::new(),
+                uwb_cm: None,
+                durable_dir: None,
+                signer_backend: None,
+                gossip_bootstrap: vec![],
+                clock: ctx.clock.clone(),
+            },
+        ))
+        .await?,
+    );
+    let watch_radio: Arc<DaemonNode> = Arc::new(
+        Box::pin(spawn_daemon_node(
+            &ctx.watch_cfg,
+            &ctx.ceremony,
+            ctx.manifest.clone(),
+            SpawnOptions {
+                mdns: false,
+                lookup: MemoryLookup::new(),
+                uwb_cm: None,
+                durable_dir: None,
+                signer_backend: None,
+                gossip_bootstrap: vec![],
+                clock: ctx.clock.clone(),
+            },
+        ))
+        .await?,
+    );
+
+    let rx_link = UdpRadioLink::bind_loopback(profile)
+        .await
+        .map_err(|e| format!("Stage 7 bind rx radio link failed: {e}"))?;
+    let tx_link = UdpRadioLink::bind_loopback(profile)
+        .await
+        .map_err(|e| format!("Stage 7 bind tx radio link failed: {e}"))?;
+    let rx_addr = rx_link
+        .local_addr()
+        .map_err(|e| format!("Stage 7 rx local_addr failed: {e}"))?;
+
+    let rx_bridge = RadioMeshBridge::new(Arc::clone(&hub_radio), profile);
+    let tx_bridge = RadioMeshBridge::new(Arc::clone(&watch_radio), profile);
+
+    let revoked_cid = blake3_cid(b"daemon-mesh-demo/stage7-lora", b"offgrid-revoked-cap");
+    let rev = SignedRevocation::sign(
+        watch_radio.keypair(),
+        RevocationBody {
+            target_cid: Some(revoked_cid),
+            target_did: None,
+            issuer: watch_radio.did(),
+            timestamp: DEMO_NOW,
+        },
+    )
+    .map_err(|e| format!("Stage 7 sign radio revocation failed: {e}"))?;
+    let envelope = watch_radio
+        .gossip()
+        .seal_ratcheted_delta(&GossipDelta::RevocationNotice(rev))
+        .map_err(|e| format!("Stage 7 seal RatchetStrict envelope failed: {e}"))?;
+
+    let frags_sent = tx_bridge
+        .send_gossip_256(&tx_link, rx_addr, &envelope)
+        .await
+        .map_err(|e| format!("Stage 7 send_gossip_256 failed: {e}"))?;
+    if frags_sent != 2 {
+        return Err(format!(
+            "Stage 7 expected 2 LoRa fragments for 256 B gossip, sent {frags_sent}"
+        ));
+    }
+
+    let mut applied = false;
+    for _ in 0..frags_sent {
+        let res = timeout(
+            Duration::from_secs(3),
+            rx_bridge.recv_and_ingest_one(&rx_link, None),
+        )
+        .await
+        .map_err(|_| "Stage 7 timed out receiving LoRa fragment".to_owned())?
+        .map_err(|e| format!("Stage 7 recv_and_ingest_one failed: {e}"))?;
+        if let Some((RadioBridgeOutcome::GossipApplied(_), _)) = res {
+            applied = true;
+        }
+    }
+    if !applied
+        || !hub_radio
+            .revoked_full_cids_snapshot()
+            .contains(&revoked_cid)
+    {
+        return Err("Stage 7 off-grid LoRa revocation did not apply to hub".to_owned());
+    }
+
+    println!(
+        "  radio:    profile={} (mtu={} B) envelope={} B fragments={} zero-QUIC=true",
+        profile.as_str(),
+        profile.max_packet_bytes(),
+        envelope.to_bytes().len(),
+        frags_sent
+    );
+    println!(
+        "  ingested: hub revoked_cid={} (rx_frames={} dropped_crc={})",
+        hex_encode(revoked_cid.as_bytes()),
+        rx_link.stats().rx_frames,
+        rx_link.stats().dropped_crc
+    );
+
+    drop(rx_bridge);
+    drop(tx_bridge);
+    if let Ok(n) = Arc::try_unwrap(watch_radio) {
+        let _ = n.shutdown().await;
+    }
+    if let Ok(n) = Arc::try_unwrap(hub_radio) {
+        let _ = n.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn demo_stage_8_guard(
+    ctx: &DemoCoreContext,
+    oracle_report: &OracleQuorumReport,
+    oracle_policy: OracleQuorumPolicy,
+) -> Result<(), String> {
+    println!(
+        "\n[Stage 8/8] Enforcing local MCP tools/call guardrail (AppCedar spend cap + Stage 6 oracle)..."
+    );
+    let app_policy_src = r#"
+@id("permit-treasury-oracle-gated")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.toolName == "treasury.transfer" &&
+  context.oracleVerified &&
+  context.oracleFeedId == "btc-usd-cents" &&
+  context.oracleSignerCount >= 2 &&
+  context.oracleValue >= 100000
+};
+
+@id("forbid-over-500-usd")
+forbid (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.amountCents > 50000
+};
+"#;
+    let app_engine = AppCedarEngine::from_cedar_str(app_policy_src)
+        .map_err(|e| format!("Stage 8 AppCedarEngine compile failed: {e}"))?;
+
+    let guard_node: Arc<DaemonNode> = Arc::new(
+        Box::pin(spawn_daemon_node_with_policy_mode(
+            &ctx.hub_cfg,
+            &ctx.ceremony,
+            ctx.manifest.clone(),
+            SpawnOptions {
+                mdns: false,
+                lookup: MemoryLookup::new(),
+                uwb_cm: None,
+                durable_dir: None,
+                signer_backend: None,
+                gossip_bootstrap: vec![],
+                clock: ctx.clock.clone(),
+            },
+            AuthPolicyMode::FastKernelWithAppCedar(Some(Arc::new(app_engine))),
+        ))
+        .await?,
+    );
+
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let guardrail = Arc::new(build_cli_guardrail(
+        Some("btc-usd-cents".to_owned()),
+        Some(oracle_policy),
+        Some(Arc::clone(&exec_calls)),
+    ));
+    let server = Arc::new(McpGuardServer::new(Arc::clone(&guard_node), guardrail));
+
+    let kp_root =
+        DaemonKeypair::from_seed(ROOT_DID, hex_decode_32(&ctx.ceremony.root_seed_e0_hex)?);
+    let phone_seed = hex_decode_32(&ctx.phone_cfg.seed_hex)?;
+    let kp_phone = DaemonKeypair::from_seed(ctx.phone_cfg.did, phone_seed);
+    let del = SignedDelegation::sign(
+        &kp_root,
+        DelegationBody {
+            issuer: ROOT_DID,
+            audience: ctx.phone_cfg.did,
+            scope: vec![ScopeEntry {
+                action: 7,
+                resource_mask: 0xFF,
+            }],
+            not_before: DEMO_NOW - 60,
+            expiry: DEMO_NOW + 3_600,
+            parent_cid: None,
+        },
+    )
+    .map_err(|e| format!("Stage 8 sign delegation failed: {e}"))?;
+    let bundle = CapabilityBundle {
+        chain: vec![del],
+        witnesses: vec![],
+        history_merkle_root: Some(ctx.epoch_cid),
+        presence: None,
+    };
+    let bundle_hex = hex_encode(
+        &bundle
+            .encode_dag_cbor()
+            .map_err(|e| format!("Stage 8 encode bundle failed: {e}"))?,
+    );
+    let oracle_hex = hex_encode(
+        &oracle_report
+            .encode_dag_cbor()
+            .map_err(|e| format!("Stage 8 encode oracle report failed: {e}"))?,
+    );
+    let presenter_hex = hex_encode(&kp_phone.public_key_bytes());
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let (srv_read, srv_write) = tokio::io::split(server_io);
+    let srv_task = {
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move { srv.serve_io(BufReader::new(srv_read), srv_write).await })
+    };
+
+    let (cli_read, mut cli_write) = tokio::io::split(client_io);
+    let mut cli_lines = BufReader::new(cli_read).lines();
+
+    // 1) MCP initialize
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    });
+    cli_write
+        .write_all(format!("{init_req}\n").as_bytes())
+        .await
+        .map_err(|e| format!("Stage 8 MCP write init failed: {e}"))?;
+    cli_write
+        .flush()
+        .await
+        .map_err(|e| format!("Stage 8 MCP flush init failed: {e}"))?;
+    let _init_line = cli_lines
+        .next_line()
+        .await
+        .map_err(|e| format!("Stage 8 MCP read init failed: {e}"))?
+        .ok_or_else(|| "Stage 8 MCP EOF on init".to_owned())?;
+
+    // 2) MCP tools/call within spend cap (25000 cents <= 50000) + Stage 6 oracle -> Permit
+    let permit_call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "treasury.transfer",
+            "arguments": { "to": "did:peer:42", "amountCents": 25000 },
+            "_mesh": {
+                "bundleCborHex": bundle_hex,
+                "meta": { "requestId": 8001, "targetResourceId": 1, "tier": "Medium" },
+                "oracleReportCborHex": oracle_hex,
+                "presenterEndpointHex": presenter_hex
+            }
+        }
+    });
+    cli_write
+        .write_all(format!("{permit_call}\n").as_bytes())
+        .await
+        .map_err(|e| format!("Stage 8 MCP write permit failed: {e}"))?;
+    cli_write
+        .flush()
+        .await
+        .map_err(|e| format!("Stage 8 MCP flush permit failed: {e}"))?;
+    let permit_line = cli_lines
+        .next_line()
+        .await
+        .map_err(|e| format!("Stage 8 MCP read permit failed: {e}"))?
+        .ok_or_else(|| "Stage 8 MCP EOF on permit".to_owned())?;
+    let permit_resp: Value = serde_json::from_str(&permit_line)
+        .map_err(|e| format!("Stage 8 parse permit JSON failed: {e}"))?;
+    if permit_resp["result"]["isError"] != json!(false)
+        || permit_resp["result"]["_meta"]["decision"] != json!("Permit")
+    {
+        return Err(format!("Stage 8 expected MCP Permit, got {permit_resp}"));
+    }
+
+    // 3) MCP tools/call over spend cap (75000 cents > 50000) -> Deny(PolicyForbid)
+    let deny_call = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "treasury.transfer",
+            "arguments": { "to": "did:peer:42", "amountCents": 75000 },
+            "_mesh": {
+                "bundleCborHex": bundle_hex,
+                "meta": { "requestId": 8002, "targetResourceId": 1, "tier": "Medium" },
+                "oracleReportCborHex": oracle_hex,
+                "presenterEndpointHex": presenter_hex
+            }
+        }
+    });
+    cli_write
+        .write_all(format!("{deny_call}\n").as_bytes())
+        .await
+        .map_err(|e| format!("Stage 8 MCP write deny failed: {e}"))?;
+    cli_write
+        .flush()
+        .await
+        .map_err(|e| format!("Stage 8 MCP flush deny failed: {e}"))?;
+    let deny_line = cli_lines
+        .next_line()
+        .await
+        .map_err(|e| format!("Stage 8 MCP read deny failed: {e}"))?
+        .ok_or_else(|| "Stage 8 MCP EOF on deny".to_owned())?;
+    let deny_resp: Value = serde_json::from_str(&deny_line)
+        .map_err(|e| format!("Stage 8 parse deny JSON failed: {e}"))?;
+    if deny_resp["result"]["isError"] != json!(true)
+        || deny_resp["result"]["_meta"]["decision"] != json!("Deny")
+        || deny_resp["result"]["_meta"]["denyReason"] != json!("PolicyForbid")
+    {
+        return Err(format!(
+            "Stage 8 expected MCP Deny(PolicyForbid), got {deny_resp}"
+        ));
+    }
+    if exec_calls.load(Ordering::SeqCst) != 1 {
+        return Err(format!(
+            "Stage 8 expected exactly 1 tool execution, observed {}",
+            exec_calls.load(Ordering::SeqCst)
+        ));
+    }
+
+    let _ = cli_write.shutdown().await;
+    drop(cli_write);
+    drop(cli_lines);
+    srv_task
+        .await
+        .map_err(|e| format!("Stage 8 MCP task join error: {e}"))?
+        .map_err(|e| format!("Stage 8 MCP server error: {e}"))?;
+
+    println!(
+        "  mcp_ok:   treasury.transfer (25000 cents + oracle=100010) -> Decision=Permit (executed=1)"
+    );
+    println!(
+        "  mcp_deny: treasury.transfer (75000 cents > 50000 cap) -> Decision=Deny(PolicyForbid) (forbid-over-500-usd, executed=1)"
+    );
+
+    drop(server);
+    if let Ok(n) = Arc::try_unwrap(guard_node) {
+        let _ = n.shutdown().await;
+    }
     Ok(())
 }

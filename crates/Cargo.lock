@@ -891,7 +891,10 @@ version = "0.1.0"
 dependencies = [
  "iroh",
  "mesh-codec",
+ "mesh-guard",
  "mesh-iroh",
+ "mesh-oracle",
+ "mesh-radio",
  "serde",
  "serde_json",
  "sim-core",
@@ -2604,11 +2607,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-guard"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "mesh-iroh",
+ "mesh-oracle",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "sim-policy",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "mesh-iroh"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "cedar-policy",
  "ed25519-dalek 2.2.0",
  "iroh",
  "iroh-gossip",
@@ -2627,6 +2647,39 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "mesh-oracle"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "iroh",
+ "mesh-iroh",
+ "serde",
+ "serde_bytes",
+ "sim-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mesh-radio"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "iroh",
+ "mesh-codec",
+ "mesh-guard",
+ "mesh-iroh",
+ "mesh-oracle",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

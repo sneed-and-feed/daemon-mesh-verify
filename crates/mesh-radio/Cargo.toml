@@ -1,0 +1,28 @@
+[package]
+name = "mesh-radio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Off-grid packet-radio framing, KISS TNC modem, reassembly, and zero-QUIC DaemonNode bridge (Meshtastic LoRa, Reticulum, BLE L2CAP)"
+
+[features]
+default = []
+pq-mldsa = ["sim-core/pq-mldsa", "mesh-iroh/pq-mldsa", "mesh-oracle/pq-mldsa"]
+
+[dependencies]
+sim-core.workspace = true
+mesh-codec.workspace = true
+mesh-iroh = { path = "../mesh-iroh" }
+mesh-oracle = { path = "../mesh-oracle" }
+
+tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt-multi-thread"] }
+serde.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+iroh = "1.7.0"
+mesh-guard = { path = "../mesh-guard" }
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util"] }

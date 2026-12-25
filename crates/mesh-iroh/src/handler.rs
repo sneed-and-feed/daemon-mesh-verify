@@ -19,17 +19,21 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
+use iroh::EndpointId;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use mesh_codec::session::{AuthSessionEvent, AuthSessionMachine, AuthSessionOutput};
 use sim_core::{
-    CapabilityBundle, Cid, CompactCborBundle, DecisionKind, DenyReason, Did, Hash, IntentRequest,
-    KeyRegistry, NodeState, PolicyReceipt, SigAlg, SignatureMaterial, from_dag_cbor,
+    CapabilityBundle, Cid, CompactCborBundle, CryptoError, DecisionKind, Delegation, DenyReason,
+    Did, Hash, IntentRequest, KeyRegistry, ListOracle, NodeState, OracleEntry, PolicyReceipt,
+    PublicKeyMaterial, SigAlg, SignatureMaterial, UserPresenceAttestation, WitnessReceipt,
+    evaluate_intent, from_dag_cbor,
 };
 use sim_policy::{CedarPolicyReceipt, PolicyEngine};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::app_policy::{AppPolicyContext, AuthPolicyMode};
 use crate::cache::{CachedArtifact, CidCache, build_warm_cache_artifacts};
 use crate::gossip::{ArtifactStore, GossipKeyRing};
 use crate::pq_transport::{
@@ -136,6 +140,11 @@ pub struct SharedDaemonContext {
     pub session_binding_verifier: Arc<dyn SessionBindingVerifier>,
     /// Opt-in post-quantum transport, root, signature-tier, and wire-framing enforcement policy.
     pub pq_policy: PqEnforcementPolicy,
+    /// Policy evaluation mode (`FastKernelWithAppCedar` default or `FullProtocolCedar`).
+    pub policy_mode: AuthPolicyMode,
+    /// Optional expiry timestamps (Unix seconds) associated with revoked delegation CIDs
+    /// for bounded garbage collection via [`Self::prune_expired_revocations`].
+    pub revoked_cid_expiries: Arc<RwLock<BTreeMap<Cid, u64>>>,
 }
 
 impl SharedDaemonContext {
@@ -158,6 +167,173 @@ impl SharedDaemonContext {
             .read()
             .expect("revoked_full_cids lock")
             .clone()
+    }
+
+    /// Prune revoked delegation CIDs whose recorded expiry timestamp is strictly less than
+    /// `now_unix_secs` from `revoked_cid_expiries`, `revoked_full_cids`, and `state.revoked_cids`.
+    ///
+    /// Returns the number of expired revocation entries pruned.
+    pub fn prune_expired_revocations(&self, now_unix_secs: u64) -> usize {
+        let expired: Vec<Cid> = {
+            let Ok(mut expiries) = self.revoked_cid_expiries.write() else {
+                return 0;
+            };
+            let expired: Vec<Cid> = expiries
+                .iter()
+                .filter(|&(_, &expiry)| expiry < now_unix_secs)
+                .map(|(&cid, _)| cid)
+                .collect();
+            for cid in &expired {
+                expiries.remove(cid);
+            }
+            expired
+        };
+
+        if expired.is_empty() {
+            return 0;
+        }
+
+        if let Ok(mut revoked_full) = self.revoked_full_cids.write() {
+            for cid in &expired {
+                revoked_full.remove(cid);
+            }
+        }
+
+        if let Ok(mut state) = self.state.write() {
+            let expired_hashes: BTreeSet<Hash> = expired.iter().copied().map(Hash::from).collect();
+            state.revoked_cids.retain(|h| !expired_hashes.contains(h));
+        }
+
+        expired.len()
+    }
+}
+
+struct SinglePassBundleVerification {
+    sym_chain: Vec<Delegation>,
+    sym_witnesses: Vec<WitnessReceipt>,
+    sym_presence: Option<UserPresenceAttestation>,
+    oracle: ListOracle,
+    min_effective_alg: Option<SigAlg>,
+    first_error: Option<CryptoError>,
+}
+
+/// Single-pass agile verification over `bundle.chain`, `bundle.witnesses`, and `bundle.presence`.
+///
+/// Verifies each signature at most once, tracks the minimum effective [`SigAlg`], captures the
+/// first cryptographic verification error, and projects verified artifacts into the symbolic
+/// `(chain, witnesses, presence, ListOracle)` tuple consumed by `sim-core` / `sim-policy`.
+fn verify_bundle_single_pass_agile(
+    bundle: &CapabilityBundle,
+    registry: &KeyRegistry,
+    root_already_verified: bool,
+    abort_on_error: bool,
+) -> SinglePassBundleVerification {
+    let mut valid_sigs = Vec::with_capacity(
+        bundle.chain.len() + bundle.witnesses.len() + usize::from(bundle.presence.is_some()),
+    );
+    let mut min_effective_alg: Option<SigAlg> = None;
+    let mut first_error: Option<CryptoError> = None;
+
+    let mut fold_alg = |alg: SigAlg| {
+        min_effective_alg = Some(match min_effective_alg {
+            None => alg,
+            Some(prev) => prev.min_effective(alg),
+        });
+    };
+
+    let mut sym_chain = Vec::with_capacity(bundle.chain.len());
+    for (idx, d) in bundle.chain.iter().enumerate() {
+        let sym = d.to_symbolic();
+        let verify_res = if idx == 0 && root_already_verified {
+            Ok(())
+        } else {
+            d.verify_agile_with_registry(registry)
+        };
+        match verify_res {
+            Ok(()) => {
+                fold_alg(d.sig_alg());
+                valid_sigs.push(OracleEntry {
+                    signer: sym.issuer,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                if abort_on_error {
+                    return SinglePassBundleVerification {
+                        sym_chain,
+                        sym_witnesses: Vec::new(),
+                        sym_presence: None,
+                        oracle: ListOracle::new(valid_sigs),
+                        min_effective_alg,
+                        first_error,
+                    };
+                }
+            }
+        }
+        sym_chain.push(sym);
+    }
+
+    let mut sym_witnesses = Vec::with_capacity(bundle.witnesses.len());
+    for w in &bundle.witnesses {
+        let sym = w.to_symbolic();
+        match w.verify_agile_with_registry(registry) {
+            Ok(()) => {
+                fold_alg(w.sig_alg());
+                valid_sigs.push(OracleEntry {
+                    signer: sym.witness,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                if abort_on_error {
+                    return SinglePassBundleVerification {
+                        sym_chain,
+                        sym_witnesses,
+                        sym_presence: None,
+                        oracle: ListOracle::new(valid_sigs),
+                        min_effective_alg,
+                        first_error,
+                    };
+                }
+            }
+        }
+        sym_witnesses.push(sym);
+    }
+
+    let sym_presence = if let Some(p) = &bundle.presence {
+        let sym = p.to_symbolic();
+        match p.verify_agile_with_registry(registry) {
+            Ok(()) => {
+                fold_alg(p.sig_alg());
+                valid_sigs.push(OracleEntry {
+                    signer: sym.authenticator,
+                    payload_hash: sym.sig.payload_hash,
+                });
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        Some(sym)
+    } else {
+        None
+    };
+
+    SinglePassBundleVerification {
+        sym_chain,
+        sym_witnesses,
+        sym_presence,
+        oracle: ListOracle::new(valid_sigs),
+        min_effective_alg,
+        first_error,
     }
 }
 
@@ -200,7 +376,7 @@ impl DaemonAuthHandler {
     }
 
     /// Evaluate a decoded `CapabilityBundle` through abstract [`SessionBinding`], full 256-bit
-    /// CID defense-in-depth checks, unmodified `sim-core`, and unmodified `sim-policy`
+    /// CID defense-in-depth checks, unmodified `sim-core`, and configured policy engine
     /// synchronously under short locks.
     ///
     /// Returns `(PolicyReceiptFrame, is_channel_binding_mismatch, permitted_epoch_cid)`.
@@ -211,44 +387,47 @@ impl DaemonAuthHandler {
         bundle: &CapabilityBundle,
         hydrated_artifacts: &[CachedArtifact],
     ) -> (PolicyReceiptFrame, bool, Option<Cid>) {
+        self.evaluate_bundle_with_app_context(
+            session_binding,
+            meta,
+            bundle,
+            hydrated_artifacts,
+            None,
+        )
+    }
+
+    /// Evaluate a decoded `CapabilityBundle` with optional application-level [`AppPolicyContext`]
+    /// for `AuthPolicyMode::FastKernelWithAppCedar`.
+    ///
+    /// Returns `(PolicyReceiptFrame, is_channel_binding_mismatch, permitted_epoch_cid)`.
+    pub fn evaluate_bundle_with_app_context(
+        &self,
+        session_binding: &SessionBinding,
+        meta: &InvokeMeta,
+        bundle: &CapabilityBundle,
+        hydrated_artifacts: &[CachedArtifact],
+        app_ctx: Option<&AppPolicyContext>,
+    ) -> (PolicyReceiptFrame, bool, Option<Cid>) {
+        self.evaluate_bundle_with_app_context_refs(
+            session_binding,
+            meta,
+            bundle,
+            hydrated_artifacts.iter(),
+            app_ctx,
+        )
+    }
+
+    fn evaluate_bundle_with_app_context_refs<'a>(
+        &self,
+        session_binding: &SessionBinding,
+        meta: &InvokeMeta,
+        bundle: &CapabilityBundle,
+        hydrated_artifacts: impl IntoIterator<Item = &'a CachedArtifact>,
+        app_ctx: Option<&AppPolicyContext>,
+    ) -> (PolicyReceiptFrame, bool, Option<Cid>) {
         let now = self.ctx.clock.now_unix_secs();
 
-        // Snapshot KeyRegistry under a short read lock and merge any digest-verified hydrated keys
-        // without mutating the node's trust store (no key substitution allowed).
-        let base_registry = match self.ctx.registry.read() {
-            Ok(guard) => guard.clone(),
-            Err(_) => {
-                return (
-                    Self::deny_receipt(
-                        meta.request_id,
-                        now,
-                        DenyReason::PolicyForbid,
-                        "registry-lock-poisoned",
-                    ),
-                    false,
-                    None,
-                );
-            }
-        };
-        let mut effective_registry = base_registry.clone();
-        for artifact in hydrated_artifacts {
-            if let Err(err) = artifact.merge_verified_into(&base_registry, &mut effective_registry)
-            {
-                return (
-                    Self::deny_receipt(
-                        meta.request_id,
-                        now,
-                        DenyReason::InvalidSignature,
-                        format!("hydration-key-conflict: {err}"),
-                    ),
-                    false,
-                    None,
-                );
-            }
-        }
-
-        // Strict cryptographic channel binding via abstract SessionBindingVerifier:
-        // The leaf delegation audience (presenter DID) MUST verify against `session_binding`.
+        // Leaf delegation audience identifies the presenter DID.
         let Some(leaf) = bundle.chain.last() else {
             return (
                 Self::deny_receipt(
@@ -262,26 +441,62 @@ impl DaemonAuthHandler {
             );
         };
         let invoker = leaf.body.audience;
-        let presenter_binding_ok = self.ctx.session_binding_verifier.verify_binding(
-            invoker,
-            session_binding,
-            &base_registry,
-        );
-        if !presenter_binding_ok {
-            warn!(
+
+        // Borrow KeyRegistry under a short read lock (zero clones): verify hydrated artifacts
+        // against the trusted KeyRegistry (forbidding key substitution / unauthenticated DID
+        // injection) and enforce L7 channel binding via `SessionBindingVerifier`.
+        {
+            let base_registry = match self.ctx.registry.read() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return (
+                        Self::deny_receipt(
+                            meta.request_id,
+                            now,
+                            DenyReason::PolicyForbid,
+                            "registry-lock-poisoned",
+                        ),
+                        false,
+                        None,
+                    );
+                }
+            };
+            for artifact in hydrated_artifacts {
+                if let Err(err) = artifact.verify_against_registry(&base_registry) {
+                    return (
+                        Self::deny_receipt(
+                            meta.request_id,
+                            now,
+                            DenyReason::InvalidSignature,
+                            format!("hydration-key-conflict: {err}"),
+                        ),
+                        false,
+                        None,
+                    );
+                }
+            }
+
+            let presenter_binding_ok = self.ctx.session_binding_verifier.verify_binding(
                 invoker,
-                "channel-binding-mismatch: presenter DID failed SessionBindingVerifier check"
+                session_binding,
+                &base_registry,
             );
-            return (
-                Self::deny_receipt(
-                    meta.request_id,
-                    now,
-                    DenyReason::InvalidSignature,
-                    "channel-binding-mismatch",
-                ),
-                true,
-                None,
-            );
+            if !presenter_binding_ok {
+                warn!(
+                    invoker,
+                    "channel-binding-mismatch: presenter DID failed SessionBindingVerifier check"
+                );
+                return (
+                    Self::deny_receipt(
+                        meta.request_id,
+                        now,
+                        DenyReason::InvalidSignature,
+                        "channel-binding-mismatch",
+                    ),
+                    true,
+                    None,
+                );
+            }
         }
 
         // Full 256-bit defense-in-depth check 1: exact 32-byte `parent_cid` chain linkage
@@ -390,10 +605,13 @@ impl DaemonAuthHandler {
         }
 
         let mut verified_root_epoch: Option<u64> = None;
+        let mut verified_root_pk: Option<(Did, PublicKeyMaterial)> = None;
+        let mut hist_overlay: Option<(Did, PublicKeyMaterial)> = None;
         if let Some(d_root) = bundle.chain.first() {
             if d_root.body.issuer == active_root_did && d_root.verify_agile(&active_root_pk).is_ok()
             {
                 verified_root_epoch = Some(active_root_epoch_ledger);
+                verified_root_pk = Some((active_root_did, active_root_pk));
             } else {
                 for (&hist_epoch, (hist_did, hist_pk)) in historical_root_pks.iter().rev() {
                     if hist_epoch < active_root_epoch_ledger
@@ -414,55 +632,100 @@ impl DaemonAuthHandler {
                                 .as_ref()
                                 .is_some_and(|p| p.body.authenticator == *hist_did);
                         if !shadows_non_root {
-                            effective_registry.insert_agile(*hist_did, hist_pk.clone());
+                            hist_overlay = Some((*hist_did, hist_pk.clone()));
                         }
+                        verified_root_pk = Some((*hist_did, hist_pk.clone()));
                         break;
                     }
                 }
             }
         }
 
-        // Opt-in per-tier minimum signature algorithm enforcement via `verify_all_agile`.
+        // Single-pass agile signature verification & symbolic projection under a short `registry`
+        // read lock (cloning `KeyRegistry` at most once when a historical root key overlay is needed,
+        // and strictly dropping the `registry` lock before acquiring `state`).
         let min_sig_alg = self.ctx.pq_policy.min_sig_alg_for_tier(meta.tier);
-        if min_sig_alg != SigAlg::Ed25519 {
-            match bundle.verify_all_agile(&effective_registry) {
-                Ok(effective_alg) => {
-                    if !effective_alg.meets_minimum(min_sig_alg) {
-                        return (
-                            Self::deny_receipt(
-                                meta.request_id,
-                                now,
-                                DenyReason::InvalidSignature,
-                                format!(
-                                    "min-sig-alg-unmet: got {}, need {}",
-                                    effective_alg.as_str(),
-                                    min_sig_alg.as_str()
-                                ),
-                            ),
-                            false,
-                            None,
-                        );
-                    }
-                }
-                Err(err) => {
+        let enforce_min_sig_alg = min_sig_alg != SigAlg::Ed25519;
+        let verify_res = {
+            let reg_guard = match self.ctx.registry.read() {
+                Ok(guard) => guard,
+                Err(_) => {
                     return (
                         Self::deny_receipt(
                             meta.request_id,
                             now,
-                            DenyReason::InvalidSignature,
-                            format!("pq-bundle-verify-failed: {err}"),
+                            DenyReason::PolicyForbid,
+                            "registry-lock-poisoned",
                         ),
                         false,
                         None,
                     );
                 }
+            };
+            if let Some((hist_did, hist_pk)) = hist_overlay {
+                let mut overlay_registry = reg_guard.clone();
+                drop(reg_guard);
+                overlay_registry.insert_agile(hist_did, hist_pk);
+                verify_bundle_single_pass_agile(
+                    bundle,
+                    &overlay_registry,
+                    true,
+                    enforce_min_sig_alg,
+                )
+            } else {
+                let root_already_verified = verified_root_pk
+                    .as_ref()
+                    .is_some_and(|(did, pk)| reg_guard.get_agile(*did) == Some(pk));
+                verify_bundle_single_pass_agile(
+                    bundle,
+                    &reg_guard,
+                    root_already_verified,
+                    enforce_min_sig_alg,
+                )
+            }
+        };
+
+        // Opt-in per-tier minimum signature algorithm enforcement (checked from the single pass).
+        if enforce_min_sig_alg {
+            if let Some(err) = verify_res.first_error {
+                return (
+                    Self::deny_receipt(
+                        meta.request_id,
+                        now,
+                        DenyReason::InvalidSignature,
+                        format!("pq-bundle-verify-failed: {err}"),
+                    ),
+                    false,
+                    None,
+                );
+            }
+            let effective_alg = verify_res.min_effective_alg.unwrap_or(SigAlg::Ed25519);
+            if !effective_alg.meets_minimum(min_sig_alg) {
+                return (
+                    Self::deny_receipt(
+                        meta.request_id,
+                        now,
+                        DenyReason::InvalidSignature,
+                        format!(
+                            "min-sig-alg-unmet: got {}, need {}",
+                            effective_alg.as_str(),
+                            min_sig_alg.as_str()
+                        ),
+                    ),
+                    false,
+                    None,
+                );
             }
         }
 
-        // Verify all signatures (Ed25519 / ML-DSA-44 / Hybrid) and domain-separated BLAKE3 CIDs
-        // via unmodified sim-core agile verification.
-        let (sym_chain, sym_witnesses, sym_presence, oracle) =
-            bundle.verify_to_symbolic_with_presence_agile(&effective_registry);
+        let SinglePassBundleVerification {
+            sym_chain,
+            sym_witnesses,
+            sym_presence,
+            oracle,
+            ..
+        } = verify_res;
+
         let required_scope = meta
             .required_scope
             .clone()
@@ -512,7 +775,7 @@ impl DaemonAuthHandler {
         }
 
         // Snapshot NodeState under a short read lock (monotonically reflecting the node's clock),
-        // then run unmodified sim-policy Cedar engine.
+        // then evaluate through `AuthPolicyMode`.
         let mut state_snapshot = match self.ctx.state.read() {
             Ok(guard) => guard.clone(),
             Err(_) => {
@@ -563,25 +826,73 @@ impl DaemonAuthHandler {
             manifest_epoch,
         };
 
-        let cedar_receipt = match self.ctx.policy_engine.evaluate_intent(
-            &oracle,
-            &state_snapshot,
-            &intent,
-            meta.target_resource_id,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                return (
-                    Self::deny_receipt(
-                        meta.request_id,
-                        now,
-                        DenyReason::PolicyForbid,
-                        format!("cedar-eval-error: {err}"),
-                    ),
-                    false,
-                    None,
-                );
+        let cedar_receipt = match &self.ctx.policy_mode {
+            AuthPolicyMode::FastKernelWithAppCedar(app_opt) => {
+                let mut kernel_receipt = evaluate_intent(&oracle, &state_snapshot, &intent);
+                if kernel_receipt.decision == DecisionKind::Permit
+                    && let Some(app_engine) = app_opt
+                {
+                    let default_ctx;
+                    let effective_app_ctx = match app_ctx {
+                        Some(ctx) => ctx,
+                        None => {
+                            default_ctx = AppPolicyContext::default();
+                            &default_ctx
+                        }
+                    };
+                    match app_engine.evaluate(invoker, meta.tier, effective_app_ctx) {
+                        Ok(app_decision) => {
+                            if !app_decision.permit {
+                                kernel_receipt.decision = DecisionKind::Deny;
+                                kernel_receipt.deny_reason = Some(DenyReason::PolicyForbid);
+                            }
+                            CedarPolicyReceipt {
+                                receipt: kernel_receipt,
+                                fired_policies: app_decision.fired_policies,
+                                diagnostics: app_decision.diagnostics,
+                            }
+                        }
+                        Err(err) => {
+                            return (
+                                Self::deny_receipt(
+                                    meta.request_id,
+                                    now,
+                                    DenyReason::PolicyForbid,
+                                    format!("app-cedar-eval-error: {err}"),
+                                ),
+                                false,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    CedarPolicyReceipt {
+                        receipt: kernel_receipt,
+                        fired_policies: Vec::new(),
+                        diagnostics: Vec::new(),
+                    }
+                }
             }
+            AuthPolicyMode::FullProtocolCedar => match self.ctx.policy_engine.evaluate_intent(
+                &oracle,
+                &state_snapshot,
+                &intent,
+                meta.target_resource_id,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    return (
+                        Self::deny_receipt(
+                            meta.request_id,
+                            now,
+                            DenyReason::PolicyForbid,
+                            format!("cedar-eval-error: {err}"),
+                        ),
+                        false,
+                        None,
+                    );
+                }
+            },
         };
 
         let frame = PolicyReceiptFrame::from_cedar(cedar_receipt);
@@ -629,23 +940,39 @@ impl DaemonAuthHandler {
         }
         cids
     }
-}
 
-impl ProtocolHandler for DaemonAuthHandler {
-    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id();
-        if self.ctx.pq_policy.require_pq_kem && !is_pq_kem_negotiated(&conn) {
-            warn!(
-                remote = %remote_id.fmt_short(),
-                "pq-kem-required: rejecting QUIC connection without X25519MLKEM768"
-            );
-            conn.close(CHANNEL_BINDING_CLOSE_CODE.into(), b"pq-kem-required");
-            return Ok(());
+    async fn finish_stream_with_receipt(
+        send: &mut SendStream,
+        receipt: PolicyReceiptFrame,
+        wire_profile: WireProfile,
+        channel_binding_mismatch: bool,
+    ) -> bool {
+        let _ =
+            write_frame_with_profile(send, &WireFrame::PolicyReceipt(receipt), wire_profile).await;
+        let _ = send.finish();
+
+        if channel_binding_mismatch {
+            // Allow the rejection receipt frame to flush to the peer before sending
+            // QUIC APPLICATION_CLOSE (403, b"channel-binding-mismatch").
+            let _ = timeout(Duration::from_millis(50), send.stopped()).await;
+            return true;
         }
+        false
+    }
 
-        let wire_profile = self.ctx.pq_policy.wire_profile;
+    /// Process a single bidirectional auth stream on a (possibly pooled) QUIC connection.
+    ///
+    /// Returns `true` iff `channel_binding_mismatch` occurred and the caller must close
+    /// the connection with `403` + [`CHANNEL_BINDING_CLOSE_REASON`].
+    async fn handle_bi_stream(
+        &self,
+        conn: &Connection,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        remote_id: EndpointId,
+        wire_profile: WireProfile,
+    ) -> bool {
         let mut session_binding = SessionBinding::Ed25519EndpointId(*remote_id.as_bytes());
-        let (mut send, mut recv) = conn.accept_bi().await?;
         let now = self.ctx.clock.now_unix_secs();
 
         let (mut first_frame, _bytes_read) = match read_frame_with_profile(&mut recv, wire_profile)
@@ -663,22 +990,15 @@ impl ProtocolHandler for DaemonAuthHandler {
                     DenyReason::EmptyOrMalformedChain,
                     format!("wire-read-error: {err}"),
                 );
-                let _ = write_frame_with_profile(
-                    &mut send,
-                    &WireFrame::PolicyReceipt(receipt),
-                    wire_profile,
-                )
-                .await;
-                let _ = send.finish();
-                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                return Ok(());
+                return Self::finish_stream_with_receipt(&mut send, receipt, wire_profile, false)
+                    .await;
             }
         };
 
         // Optional leading 0x06 ExporterBindingProof frame establishes a live TLS-exporter
         // L7 session binding (without altering the classic 640 B BLE warm/cold wire format).
         if let WireFrame::ExporterBindingProof(proof) = first_frame {
-            let exporter_token = match export_session_binding_token(&conn) {
+            let exporter_token = match export_session_binding_token(conn) {
                 Ok(tok) => tok,
                 Err(err) => {
                     let receipt = Self::deny_receipt(
@@ -687,15 +1007,13 @@ impl ProtocolHandler for DaemonAuthHandler {
                         DenyReason::InvalidSignature,
                         format!("tls-exporter-error: {err}"),
                     );
-                    let _ = write_frame_with_profile(
+                    return Self::finish_stream_with_receipt(
                         &mut send,
-                        &WireFrame::PolicyReceipt(receipt),
+                        receipt,
                         wire_profile,
+                        false,
                     )
                     .await;
-                    let _ = send.finish();
-                    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                    return Ok(());
                 }
             };
             session_binding = SessionBinding::TlsExporter {
@@ -712,15 +1030,13 @@ impl ProtocolHandler for DaemonAuthHandler {
                         DenyReason::EmptyOrMalformedChain,
                         format!("wire-read-error-after-binding: {err}"),
                     );
-                    let _ = write_frame_with_profile(
+                    return Self::finish_stream_with_receipt(
                         &mut send,
-                        &WireFrame::PolicyReceipt(receipt),
+                        receipt,
                         wire_profile,
+                        false,
                     )
                     .await;
-                    let _ = send.finish();
-                    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                    return Ok(());
                 }
             };
         }
@@ -819,15 +1135,13 @@ impl ProtocolHandler for DaemonAuthHandler {
                                         DenyReason::EmptyOrMalformedChain,
                                         format!("warm-cbor-decode-error: {err}"),
                                     );
-                                    let _ = write_frame_with_profile(
+                                    return Self::finish_stream_with_receipt(
                                         &mut send,
-                                        &WireFrame::PolicyReceipt(receipt),
+                                        receipt,
                                         wire_profile,
+                                        false,
                                     )
                                     .await;
-                                    let _ = send.finish();
-                                    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                                    return Ok(());
                                 }
                             }
                         }
@@ -841,24 +1155,26 @@ impl ProtocolHandler for DaemonAuthHandler {
                                 DenyReason::EmptyOrMalformedChain,
                                 format!("warm-cbor-decode-error: {err}"),
                             );
-                            let _ = write_frame_with_profile(
+                            return Self::finish_stream_with_receipt(
                                 &mut send,
-                                &WireFrame::PolicyReceipt(receipt),
+                                receipt,
                                 wire_profile,
+                                false,
                             )
                             .await;
-                            let _ = send.finish();
-                            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                            return Ok(());
                         }
                     };
-                let (mut cached_blobs, present_cids) = {
-                    let mut cache = self.ctx.cache.write().expect("cache lock");
-                    let mut present_map = BTreeMap::new();
+
+                // Warm cache read-lock fast path: acquire shared `RwLock::read()` and fetch
+                // pre-parsed `Arc<CachedArtifact>`s with atomic LRU updates (zero write-lock
+                // contention and zero BLAKE3/CBOR re-decode on warm cache hits).
+                let (mut cached_artifacts, present_cids) = {
+                    let cache = self.ctx.cache.read().expect("cache lock");
+                    let mut present_map: BTreeMap<[u8; 32], Arc<CachedArtifact>> = BTreeMap::new();
                     let mut present_set = BTreeSet::new();
                     for cid in &required_cids {
-                        if let Some(raw) = cache.get(cid) {
-                            present_map.insert(*cid, raw.to_vec());
+                        if let Some(art) = cache.get_parsed(cid) {
+                            present_map.insert(*cid, art);
                             present_set.insert(*cid);
                         }
                     }
@@ -869,50 +1185,25 @@ impl ProtocolHandler for DaemonAuthHandler {
                 let all_cached = required_cids.iter().all(|c| session.cache().contains(c));
 
                 if all_cached {
-                    // Warm cache HIT: decode cached artifacts and evaluate immediately.
-                    let mut artifacts = Vec::with_capacity(cached_blobs.len());
-                    let mut decode_failed: Option<String> = None;
-                    for (cid, raw_blob) in &cached_blobs {
-                        match CachedArtifact::verify_and_decode(cid, raw_blob) {
-                            Ok(art) => artifacts.push(art),
-                            Err(err) => {
-                                decode_failed = Some(format!("cached-artifact-invalid: {err}"));
-                                break;
-                            }
-                        }
-                    }
-
-                    let (receipt, mismatch, permitted_epoch) = if let Some(err_msg) = decode_failed
-                    {
-                        (
+                    // Warm cache HIT: evaluate directly using pre-parsed `CachedArtifact`s.
+                    let (receipt, mismatch, permitted_epoch) = match expanded_bundle {
+                        Ok(bundle) => self.evaluate_bundle_with_app_context_refs(
+                            &session_binding,
+                            &meta,
+                            &bundle,
+                            cached_artifacts.values().map(Arc::as_ref),
+                            None,
+                        ),
+                        Err(err) => (
                             Self::deny_receipt(
                                 meta.request_id,
                                 now,
-                                DenyReason::InvalidSignature,
-                                err_msg,
+                                DenyReason::EmptyOrMalformedChain,
+                                format!("compact-expand-error: {err}"),
                             ),
                             false,
                             None,
-                        )
-                    } else {
-                        match expanded_bundle {
-                            Ok(bundle) => self.evaluate_bundle_with_binding(
-                                &session_binding,
-                                &meta,
-                                &bundle,
-                                &artifacts,
-                            ),
-                            Err(err) => (
-                                Self::deny_receipt(
-                                    meta.request_id,
-                                    now,
-                                    DenyReason::EmptyOrMalformedChain,
-                                    format!("compact-expand-error: {err}"),
-                                ),
-                                false,
-                                None,
-                            ),
-                        }
+                        ),
                     };
 
                     let admit_permits = receipt.decision == DecisionKind::Permit;
@@ -956,7 +1247,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                         write_frame_with_profile(&mut send, &need_frame, wire_profile).await
                     {
                         debug!(error = %err, "failed to write NeedCidResponse");
-                        return Ok(());
+                        return false;
                     }
 
                     let follow_up = match read_frame_with_profile(&mut recv, wire_profile).await {
@@ -971,15 +1262,13 @@ impl ProtocolHandler for DaemonAuthHandler {
                                 DenyReason::EmptyOrMalformedChain,
                                 format!("hydration-read-failed: {err}"),
                             );
-                            let _ = write_frame_with_profile(
+                            return Self::finish_stream_with_receipt(
                                 &mut send,
-                                &WireFrame::PolicyReceipt(receipt),
+                                receipt,
                                 wire_profile,
+                                false,
                             )
                             .await;
-                            let _ = send.finish();
-                            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                            return Ok(());
                         }
                     };
 
@@ -1017,7 +1306,6 @@ impl ProtocolHandler for DaemonAuthHandler {
                                                 req_cid, &raw_blob
                                             ));
                                             provided_blobs.push((*req_cid, *req_cid));
-                                            cached_blobs.insert(*req_cid, raw_blob.clone());
                                             newly_hydrated.push((*req_cid, raw_blob));
                                         }
                                         None => {
@@ -1052,15 +1340,13 @@ impl ProtocolHandler for DaemonAuthHandler {
                                     DenyReason::InvalidSignature,
                                     reason_msg,
                                 );
-                                let _ = write_frame_with_profile(
+                                return Self::finish_stream_with_receipt(
                                     &mut send,
-                                    &WireFrame::PolicyReceipt(receipt),
+                                    receipt,
                                     wire_profile,
+                                    false,
                                 )
                                 .await;
-                                let _ = send.finish();
-                                let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                                return Ok(());
                             }
                         }
                         _ => {
@@ -1072,24 +1358,23 @@ impl ProtocolHandler for DaemonAuthHandler {
                                 DenyReason::EmptyOrMalformedChain,
                                 "unexpected-frame-during-hydration",
                             );
-                            let _ = write_frame_with_profile(
+                            return Self::finish_stream_with_receipt(
                                 &mut send,
-                                &WireFrame::PolicyReceipt(receipt),
+                                receipt,
                                 wire_profile,
+                                false,
                             )
                             .await;
-                            let _ = send.finish();
-                            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-                            return Ok(());
                         }
                     }
 
-                    // Decode verified blobs into `CachedArtifact`s (checking BLAKE3 digest again).
-                    let mut artifacts = Vec::with_capacity(cached_blobs.len());
+                    // Decode newly hydrated blobs into `CachedArtifact`s (checking BLAKE3 digest).
                     let mut decode_failed: Option<String> = None;
-                    for (cid, raw_blob) in &cached_blobs {
+                    for (cid, raw_blob) in &newly_hydrated {
                         match CachedArtifact::verify_and_decode(cid, raw_blob) {
-                            Ok(art) => artifacts.push(art),
+                            Ok(art) => {
+                                cached_artifacts.insert(*cid, Arc::new(art));
+                            }
                             Err(err) => {
                                 decode_failed = Some(format!("cached-artifact-invalid: {err}"));
                                 break;
@@ -1111,11 +1396,12 @@ impl ProtocolHandler for DaemonAuthHandler {
                         )
                     } else {
                         match expanded_bundle {
-                            Ok(bundle) => self.evaluate_bundle_with_binding(
+                            Ok(bundle) => self.evaluate_bundle_with_app_context_refs(
                                 &session_binding,
                                 &meta,
                                 &bundle,
-                                &artifacts,
+                                cached_artifacts.values().map(Arc::as_ref),
+                                None,
                             ),
                             Err(err) => (
                                 Self::deny_receipt(
@@ -1130,7 +1416,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                         }
                     };
 
-                    // Commit hydrated blobs to CidCache STRICTLY when AuthSessionMachine AND Cedar Permit!
+                    // Commit hydrated blobs to CidCache STRICTLY when AuthSessionMachine AND policy Permit!
                     if receipt.decision == DecisionKind::Permit {
                         let out = session.step(AuthSessionEvent::RecvHydrate { provided_blobs });
                         debug_assert_eq!(out, AuthSessionOutput::Receipt { permit: true });
@@ -1139,7 +1425,7 @@ impl ProtocolHandler for DaemonAuthHandler {
                             self.commit_permit_effects(permitted_epoch, newly_hydrated);
                         }
                     } else {
-                        // Cedar Deny or decode failure: transition to Terminated { permit: false }
+                        // Policy Deny or decode failure: transition to Terminated { permit: false }
                         // with ZERO cache mutation!
                         let out = session.step(AuthSessionEvent::RecvUnexpected);
                         debug_assert_eq!(out, AuthSessionOutput::Receipt { permit: false });
@@ -1165,21 +1451,39 @@ impl ProtocolHandler for DaemonAuthHandler {
             }
         };
 
-        let _ =
-            write_frame_with_profile(&mut send, &WireFrame::PolicyReceipt(receipt), wire_profile)
-                .await;
-        let _ = send.finish();
+        Self::finish_stream_with_receipt(&mut send, receipt, wire_profile, channel_binding_mismatch)
+            .await
+    }
+}
 
-        if channel_binding_mismatch {
-            // Allow the rejection receipt frame to flush to the peer before sending
-            // QUIC APPLICATION_CLOSE (403, b"channel-binding-mismatch").
-            let _ = timeout(Duration::from_millis(50), send.stopped()).await;
-            conn.close(
-                CHANNEL_BINDING_CLOSE_CODE.into(),
-                CHANNEL_BINDING_CLOSE_REASON,
+impl ProtocolHandler for DaemonAuthHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let remote_id = conn.remote_id();
+        if self.ctx.pq_policy.require_pq_kem && !is_pq_kem_negotiated(&conn) {
+            warn!(
+                remote = %remote_id.fmt_short(),
+                "pq-kem-required: rejecting QUIC connection without X25519MLKEM768"
             );
-        } else {
-            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+            conn.close(CHANNEL_BINDING_CLOSE_CODE.into(), b"pq-kem-required");
+            return Ok(());
+        }
+
+        let wire_profile = self.ctx.pq_policy.wire_profile;
+        loop {
+            let (send, recv) = match conn.accept_bi().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let channel_binding_mismatch = self
+                .handle_bi_stream(&conn, send, recv, remote_id, wire_profile)
+                .await;
+            if channel_binding_mismatch {
+                conn.close(
+                    CHANNEL_BINDING_CLOSE_CODE.into(),
+                    CHANNEL_BINDING_CLOSE_REASON,
+                );
+                break;
+            }
         }
 
         Ok(())

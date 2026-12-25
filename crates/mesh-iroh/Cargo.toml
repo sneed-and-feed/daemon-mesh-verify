@@ -10,6 +10,7 @@ default = []
 pq-mldsa = ["sim-core/pq-mldsa", "dep:ml-kem"]
 
 [dependencies]
+cedar-policy.workspace = true
 mesh-codec.workspace = true
 sim-core.workspace = true
 sim-policy.workspace = true

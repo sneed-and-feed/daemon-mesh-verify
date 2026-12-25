@@ -1,0 +1,22 @@
+[package]
+name = "mesh-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "K-of-N Byzantine-tolerant peer-to-peer observation consensus (Chainlink for Agents) over Iroh QUIC"
+
+[features]
+default = []
+pq-mldsa = ["sim-core/pq-mldsa", "mesh-iroh/pq-mldsa"]
+
+[dependencies]
+sim-core.workspace = true
+mesh-iroh = { path = "../mesh-iroh" }
+
+iroh = "1.7.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+serde.workspace = true
+serde_bytes = "0.11"
+thiserror.workspace = true
+blake3.workspace = true
+tracing = "0.1"

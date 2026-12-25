@@ -11,15 +11,24 @@ path = "src/main.rs"
 
 [features]
 default = []
-pq-mldsa = ["sim-core/pq-mldsa", "mesh-iroh/pq-mldsa"]
+pq-mldsa = [
+    "sim-core/pq-mldsa",
+    "mesh-iroh/pq-mldsa",
+    "mesh-oracle/pq-mldsa",
+    "mesh-guard/pq-mldsa",
+    "mesh-radio/pq-mldsa",
+]
 
 [dependencies]
 mesh-iroh = { path = "../mesh-iroh" }
+mesh-oracle = { path = "../mesh-oracle" }
+mesh-guard = { path = "../mesh-guard" }
+mesh-radio = { path = "../mesh-radio" }
 mesh-codec.workspace = true
 sim-core.workspace = true
 sim-policy.workspace = true
 
 iroh = "1.7.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-std", "io-util"] }
 serde.workspace = true
 serde_json.workspace = true

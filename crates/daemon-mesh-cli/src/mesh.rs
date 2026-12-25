@@ -14,7 +14,7 @@ use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest, VerifiedTrustManifest};
 use mesh_iroh::transport::TransportMode;
 use mesh_iroh::witness::{Clock, StaticRangingSensor, SystemClock};
-use mesh_iroh::{DaemonNode, DaemonNodeConfig, GossipKeyMode, PqEnforcementPolicy};
+use mesh_iroh::{AuthPolicyMode, DaemonNode, DaemonNodeConfig, GossipKeyMode, PqEnforcementPolicy};
 use serde::{Deserialize, Serialize};
 use sim_core::{
     Cid, DEFAULT_RECOVERY_DELAY_EPOCHS, DEFAULT_VETO_COOLDOWN_EPOCHS, DOMAIN_EPOCH, DaemonKeypair,
@@ -593,12 +593,30 @@ pub struct SpawnOptions {
     pub clock: Arc<dyn Clock>,
 }
 
-/// Spawn a live `DaemonNode` in `GossipKeyMode::RatchetStrict`.
+/// Spawn a live `DaemonNode` in `GossipKeyMode::RatchetStrict` with the default `AuthPolicyMode`.
 pub async fn spawn_daemon_node(
     node_cfg: &NodeBootstrapConfig,
     ceremony: &MeshCeremonyConfig,
     manifest: VerifiedTrustManifest,
     opts: SpawnOptions,
+) -> Result<DaemonNode, String> {
+    spawn_daemon_node_with_policy_mode(
+        node_cfg,
+        ceremony,
+        manifest,
+        opts,
+        AuthPolicyMode::default(),
+    )
+    .await
+}
+
+/// Spawn a live `DaemonNode` in `GossipKeyMode::RatchetStrict` with an explicit [`AuthPolicyMode`].
+pub async fn spawn_daemon_node_with_policy_mode(
+    node_cfg: &NodeBootstrapConfig,
+    ceremony: &MeshCeremonyConfig,
+    manifest: VerifiedTrustManifest,
+    opts: SpawnOptions,
+    policy_mode: AuthPolicyMode,
 ) -> Result<DaemonNode, String> {
     let seed = hex_decode_32(&node_cfg.seed_hex)?;
     let (_, genesis_epoch) = build_genesis_epoch(ceremony.seed, ceremony.genesis_timestamp);
@@ -613,25 +631,28 @@ pub async fn spawn_daemon_node(
         Arc::new(StaticRangingSensor::new(cm)) as Arc<dyn mesh_iroh::witness::RangingSensor>
     });
 
-    DaemonNode::spawn(DaemonNodeConfig {
-        did: node_cfg.did,
-        secret_seed: seed,
-        trust_manifest: manifest,
-        initial_state,
-        transport_mode,
-        transport_hook: None,
-        clock: opts.clock,
-        gossip_bootstrap: opts.gossip_bootstrap,
-        policy_engine: None,
-        ranging_sensor,
-        max_bound_rtt_ns: None,
-        session_binding_verifier: None,
-        pq_policy: PqEnforcementPolicy::default(),
-        crypto_provider: None,
-        durable_dir: opts.durable_dir,
-        signer_backend: opts.signer_backend,
-        gossip_key_mode: GossipKeyMode::RatchetStrict,
-    })
+    DaemonNode::spawn_with_policy_mode(
+        DaemonNodeConfig {
+            did: node_cfg.did,
+            secret_seed: seed,
+            trust_manifest: manifest,
+            initial_state,
+            transport_mode,
+            transport_hook: None,
+            clock: opts.clock,
+            gossip_bootstrap: opts.gossip_bootstrap,
+            policy_engine: None,
+            ranging_sensor,
+            max_bound_rtt_ns: None,
+            session_binding_verifier: None,
+            pq_policy: PqEnforcementPolicy::default(),
+            crypto_provider: None,
+            durable_dir: opts.durable_dir,
+            signer_backend: opts.signer_backend,
+            gossip_key_mode: GossipKeyMode::RatchetStrict,
+        },
+        policy_mode,
+    )
     .await
     .map_err(|e| format!("failed to spawn DaemonNode '{}': {e}", node_cfg.name))
 }

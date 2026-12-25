@@ -487,6 +487,7 @@ proptest! {
             sensitive_tool_names: BTreeSet::new(),
             elevate_on_local_read_only: false,
             max_tracked_nonces: 64,
+            ..SessionBudgetPolicy::default()
         };
         let ledger = SessionLeaseLedger::new(policy.clone());
 
@@ -520,6 +521,7 @@ proptest! {
                         declassified_by_policy: declassified,
                         lease_nonce: nonce,
                         explicit_sensitivity: None,
+                        ..LeaseRequest::default()
                     };
                     let res = ledger.reserve(&req);
                     match res {
@@ -586,6 +588,7 @@ fn i4_durable_ledger_persists_consumed_nonces_budgets_and_sensitivity_across_res
             declassified_by_policy: false,
             lease_nonce: Some(nonce),
             explicit_sensitivity: None,
+            ..LeaseRequest::default()
         };
         let lease = ledger.reserve(&req).expect("first reserve succeeds");
         let snap = lease.snapshot();
@@ -612,6 +615,7 @@ fn i4_durable_ledger_persists_consumed_nonces_budgets_and_sensitivity_across_res
         declassified_by_policy: false,
         lease_nonce: Some(nonce),
         explicit_sensitivity: None,
+        ..LeaseRequest::default()
     };
     assert_eq!(
         reopened.reserve(&replay_req).unwrap_err(),
@@ -627,6 +631,7 @@ fn i4_durable_ledger_persists_consumed_nonces_budgets_and_sensitivity_across_res
         declassified_by_policy: false,
         lease_nonce: None,
         explicit_sensitivity: None,
+        ..LeaseRequest::default()
     };
     assert_eq!(
         reopened.reserve(&egress_req).unwrap_err(),

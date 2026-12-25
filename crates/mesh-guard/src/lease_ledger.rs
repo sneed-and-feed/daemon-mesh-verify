@@ -42,6 +42,10 @@ use sim_core::{
 use thiserror::Error;
 
 use crate::GuardError;
+use crate::continuity_guard::{
+    ContinuityVerdict, CyclicThrashDetector, DOMAIN_CONTINUITY_DEFAULT_ARGS, IntegerMorseSpendGate,
+    InvocationFingerprint, MorseSpendGateConfig, MorseSpendVerdict, tool_name_cid,
+};
 
 /// Domain separation prefix for causal receipt journal BLAKE3 chain hashes.
 pub const DOMAIN_GUARD_CAUSAL_CHAIN: &[u8] = b"daemon-mesh/v1/guard-causal-chain";
@@ -172,6 +176,15 @@ pub struct SessionBudgetPolicy {
     /// Maximum number of consumed at-most-once nonces retained in the bounded ring.
     #[serde(default = "default_max_tracked_nonces")]
     pub max_tracked_nonces: usize,
+    /// Optional Invariant I7 cyclic thrash repeat threshold (`None` preserves backward
+    /// compatibility; `Some(2)` quarantines after 2 consecutive zero-sink repeats of
+    /// any period `k in 1..=4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cyclic_thrash_repeats: Option<u8>,
+    /// Optional Invariant I7 pure-integer 3-point discrete Morse spend-spike deferral gate
+    /// (`None` disables spend-impulse deferral for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morse_spend_gate: Option<MorseSpendGateConfig>,
 }
 
 impl Default for SessionBudgetPolicy {
@@ -185,6 +198,8 @@ impl Default for SessionBudgetPolicy {
             sensitive_tool_names: BTreeSet::new(),
             elevate_on_local_read_only: false,
             max_tracked_nonces: DEFAULT_MAX_TRACKED_NONCES,
+            max_cyclic_thrash_repeats: None,
+            morse_spend_gate: None,
         }
     }
 }
@@ -234,6 +249,12 @@ pub struct LeaseRequest {
     pub lease_nonce: Option<Cid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_sensitivity: Option<SensitivityLabel>,
+    /// Optional canonical arguments digest used by Invariant I7 (`CyclicThrashDetector`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_cid: Option<Cid>,
+    /// Optional causal state-progress digest used by Invariant I7 (`CyclicThrashDetector`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_progress_digest: Option<Cid>,
 }
 
 const fn default_open_world_true() -> bool {
@@ -251,6 +272,8 @@ impl Default for LeaseRequest {
             declassified_by_policy: false,
             lease_nonce: None,
             explicit_sensitivity: None,
+            args_cid: None,
+            state_progress_digest: None,
         }
     }
 }
@@ -270,6 +293,17 @@ pub enum LeaseDenialReason {
     MaxSpendExceeded,
     #[error("information-flow confinement: open-world egress blocked for sensitive session")]
     SensitiveEgressBlocked,
+    #[error(
+        "invariant I7 cyclic thrash quarantined (period_k={period_k}, cycle_count={cycle_count})"
+    )]
+    CyclicThrashQuarantined { period_k: u8, cycle_count: u8 },
+    #[error(
+        "invariant I7 Morse spend impulse deferred pending confirmation (proposed={proposed_spend_cents}, baseline={baseline_spend_cents})"
+    )]
+    MorseSpendImpulseDeferred {
+        proposed_spend_cents: i64,
+        baseline_spend_cents: i64,
+    },
     #[error("durable lease state persistence failed (fail-closed)")]
     PersistenceError,
     #[error("session lease ledger lock poisoned (fail-closed)")]
@@ -293,6 +327,8 @@ impl LeaseDenialReason {
             Self::MaxOpenWorldCallsExceeded => "max-open-world-calls-exceeded",
             Self::MaxSpendExceeded => "max-spend-exceeded",
             Self::SensitiveEgressBlocked => "sensitive-egress-blocked",
+            Self::CyclicThrashQuarantined { .. } => "cyclic-thrash-quarantined",
+            Self::MorseSpendImpulseDeferred { .. } => "morse-spend-impulse-deferred",
             Self::PersistenceError => "lease-persistence-error",
             Self::LedgerLockPoisoned => "lease-ledger-lock-poisoned",
         }
@@ -447,9 +483,21 @@ struct LeaseLedgerState {
     next_lease_id: u64,
     consumed_nonces: BTreeSet<Cid>,
     nonce_ring: VecDeque<Cid>,
+    continuity_detector: Option<CyclicThrashDetector>,
+    morse_spend_gate: Option<IntegerMorseSpendGate>,
 }
 
 impl LeaseLedgerState {
+    fn new_for_policy(policy: &SessionBudgetPolicy) -> Self {
+        Self {
+            continuity_detector: policy
+                .max_cyclic_thrash_repeats
+                .map(CyclicThrashDetector::new),
+            morse_spend_gate: policy.morse_spend_gate.map(IntegerMorseSpendGate::new),
+            ..Self::default()
+        }
+    }
+
     fn snapshot(&self) -> LeaseSnapshot {
         LeaseSnapshot {
             total_calls: self.total_calls,
@@ -472,7 +520,10 @@ impl LeaseLedgerState {
         }
     }
 
-    fn from_persisted(persisted: PersistedLeaseState) -> Result<Self, GuardError> {
+    fn from_persisted(
+        persisted: PersistedLeaseState,
+        policy: &SessionBudgetPolicy,
+    ) -> Result<Self, GuardError> {
         if persisted.cumulative_spend_cents < 0 {
             return Err(GuardError::Protocol(
                 "persisted lease state contains negative cumulative_spend_cents".to_owned(),
@@ -497,6 +548,10 @@ impl LeaseLedgerState {
             next_lease_id: persisted.next_lease_id,
             consumed_nonces,
             nonce_ring,
+            continuity_detector: policy
+                .max_cyclic_thrash_repeats
+                .map(CyclicThrashDetector::new),
+            morse_spend_gate: policy.morse_spend_gate.map(IntegerMorseSpendGate::new),
         })
     }
 }
@@ -558,7 +613,8 @@ fn tmp_sibling_path(path: &Path) -> PathBuf {
 }
 
 /// Thread-safe affine session lease ledger enforcing pre-commit budgets,
-/// at-most-once nonce replay rejection, and monotonic information-flow confinement.
+/// at-most-once nonce replay rejection, monotonic information-flow confinement,
+/// and optional Invariant I7 behavioral continuity & Morse spend deferral.
 #[derive(Debug)]
 pub struct SessionLeaseLedger {
     policy: SessionBudgetPolicy,
@@ -570,9 +626,10 @@ impl SessionLeaseLedger {
     /// Construct a fresh in-memory [`SessionLeaseLedger`] governed by `policy`.
     #[must_use]
     pub fn new(policy: SessionBudgetPolicy) -> Self {
+        let state = LeaseLedgerState::new_for_policy(&policy);
         Self {
             policy,
-            state: Mutex::new(LeaseLedgerState::default()),
+            state: Mutex::new(state),
             state_path: None,
         }
     }
@@ -583,7 +640,7 @@ impl SessionLeaseLedger {
         policy: SessionBudgetPolicy,
         persisted: PersistedLeaseState,
     ) -> Result<Self, GuardError> {
-        let state = LeaseLedgerState::from_persisted(persisted)?;
+        let state = LeaseLedgerState::from_persisted(persisted, &policy)?;
         Ok(Self {
             policy,
             state: Mutex::new(state),
@@ -609,9 +666,9 @@ impl SessionLeaseLedger {
         }
         let inner = if path.exists() {
             let persisted = load_lease_state_verified(&path)?;
-            LeaseLedgerState::from_persisted(persisted)?
+            LeaseLedgerState::from_persisted(persisted, &policy)?
         } else {
-            LeaseLedgerState::default()
+            LeaseLedgerState::new_for_policy(&policy)
         };
         Ok(Self {
             policy,
@@ -735,6 +792,59 @@ impl SessionLeaseLedger {
             return Err(LeaseDenialReason::SensitiveEgressBlocked);
         }
 
+        // 7. Invariant I7: Behavioral continuity cyclic thrash quarantine (pure pre-check).
+        let continuity_fp = if let Some(ref detector) = guard.continuity_detector {
+            let tool_cid = tool_name_cid(&req.server_id, &req.tool_name);
+            let args_cid = req
+                .args_cid
+                .unwrap_or_else(|| blake3_cid(DOMAIN_CONTINUITY_DEFAULT_ARGS, tool_cid.as_bytes()));
+            let mutates_world = !req.read_only || req.spend_cents > 0;
+            let fp = InvocationFingerprint::with_progress(
+                tool_cid,
+                args_cid,
+                req.state_progress_digest,
+                mutates_world,
+            );
+            if let ContinuityVerdict::CyclicThrash {
+                period_k,
+                cycle_count,
+            } = detector.check(fp)
+            {
+                return Err(LeaseDenialReason::CyclicThrashQuarantined {
+                    period_k,
+                    cycle_count,
+                });
+            }
+            Some(fp)
+        } else {
+            None
+        };
+
+        // 8. Invariant I7: Pure-integer 3-point discrete Morse spend-impulse deferral.
+        let staged_morse_gate = if let Some(ref mut gate) = guard.morse_spend_gate
+            && (req.spend_cents > 0 || gate.is_pending())
+        {
+            let mut next_gate = gate.clone();
+            let verdict = next_gate.evaluate(req.spend_cents, req.declassified_by_policy);
+            if let MorseSpendVerdict::PendingImpulse {
+                proposed, baseline, ..
+            } = verdict
+                && next_gate.config().enforce_pending_hold
+            {
+                // Persist only the PendingImpulse deferral latch in memory so the follow-up
+                // call can resolve `I_Morse` (reject spike vs confirm step), leaving all
+                // budgets, nonces, and continuity history completely unchanged.
+                *gate = next_gate;
+                return Err(LeaseDenialReason::MorseSpendImpulseDeferred {
+                    proposed_spend_cents: proposed,
+                    baseline_spend_cents: baseline,
+                });
+            }
+            Some(next_gate)
+        } else {
+            None
+        };
+
         let lease_id = guard
             .next_lease_id
             .checked_add(1)
@@ -785,6 +895,12 @@ impl SessionLeaseLedger {
             }
             guard.consumed_nonces.insert(nonce);
             guard.nonce_ring.push_back(nonce);
+        }
+        if let (Some(detector), Some(fp)) = (&mut guard.continuity_detector, continuity_fp) {
+            detector.record(fp);
+        }
+        if let Some(next_gate) = staged_morse_gate {
+            guard.morse_spend_gate = Some(next_gate);
         }
 
         let snapshot = guard.snapshot();
@@ -1581,6 +1697,7 @@ mod tests {
             sensitive_tool_names: BTreeSet::new(),
             elevate_on_local_read_only: false,
             max_tracked_nonces: 64,
+            ..SessionBudgetPolicy::default()
         };
         let ledger = SessionLeaseLedger::new(policy);
 
@@ -2272,5 +2389,129 @@ mod tests {
         }
         let err = canonical_json_cid(&val).unwrap_err();
         assert!(matches!(err, GuardError::Protocol(_)));
+    }
+
+    #[test]
+    fn i7_cyclic_thrash_and_morse_spend_gate_in_lease_ledger() {
+        // 1. Default policy (`max_cyclic_thrash_repeats: None`, `morse_spend_gate: None`)
+        //    preserves 100% backward compatibility (repeated read-only calls & big spend jumps pass).
+        let legacy_ledger = SessionLeaseLedger::new(SessionBudgetPolicy::default());
+        let ro_req = LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "read_status".to_owned(),
+            open_world: false,
+            read_only: true,
+            args_cid: Some(blake3_cid(b"test", b"same")),
+            ..LeaseRequest::default()
+        };
+        for _ in 0..6 {
+            legacy_ledger
+                .reserve(&ro_req)
+                .expect("legacy policy allows repeats");
+        }
+
+        // 2. Enabling `max_cyclic_thrash_repeats: Some(2)` quarantines period-1 & period-2 loops
+        //    without mutating session counters, while mutating calls or changing args/progress pass.
+        let thrash_policy = SessionBudgetPolicy {
+            max_cyclic_thrash_repeats: Some(2),
+            ..SessionBudgetPolicy::default()
+        };
+        let ledger = SessionLeaseLedger::new(thrash_policy);
+        let req_a = LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "read_a".to_owned(),
+            open_world: false,
+            read_only: true,
+            args_cid: Some(blake3_cid(b"args", b"a")),
+            ..LeaseRequest::default()
+        };
+        let req_b = LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "read_b".to_owned(),
+            open_world: false,
+            read_only: true,
+            args_cid: Some(blake3_cid(b"args", b"b")),
+            ..LeaseRequest::default()
+        };
+        // A -> B -> A -> B -> A allowed; 6th call B completes 3rd cycle (2 repeats) -> quarantined.
+        for r in [&req_a, &req_b, &req_a, &req_b, &req_a] {
+            ledger.reserve(r).expect("below repeat cap");
+        }
+        let snap_before = ledger.snapshot();
+        assert_eq!(
+            ledger.reserve(&req_b).unwrap_err(),
+            LeaseDenialReason::CyclicThrashQuarantined {
+                period_k: 2,
+                cycle_count: 3,
+            }
+        );
+        // Denied call leaves counters completely unchanged.
+        assert_eq!(ledger.snapshot(), snap_before);
+
+        // Causal progress via state_progress_digest breaks the loop cleanly.
+        let mut progressing = req_b.clone();
+        progressing.state_progress_digest = Some(blake3_cid(b"progress", b"step-2"));
+        ledger
+            .reserve(&progressing)
+            .expect("progressing digest allowed");
+
+        // 3. Enabling `morse_spend_gate` defers sudden single-call spend spikes, rejects isolated
+        //    spikes on return to baseline, and permits sustained step maneuvers on confirmation.
+        let morse_policy = SessionBudgetPolicy {
+            morse_spend_gate: Some(MorseSpendGateConfig {
+                chi2_integer_ratio: 4,
+                min_baseline_delta: 100,
+                ewma_shift: 3,
+                enforce_pending_hold: true,
+                initial_baseline_spend: None,
+            }),
+            ..SessionBudgetPolicy::default()
+        };
+        let spend_ledger = SessionLeaseLedger::new(morse_policy);
+        let pay = |cents: i64, declassified: bool| LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "pay".to_owned(),
+            spend_cents: cents,
+            open_world: false,
+            read_only: false,
+            declassified_by_policy: declassified,
+            ..LeaseRequest::default()
+        };
+        spend_ledger.reserve(&pay(100, false)).expect("baseline");
+        spend_ledger.reserve(&pay(110, false)).expect("nominal");
+        let snap_pre_spike = spend_ledger.snapshot();
+        // Sudden jump to 50_000 is deferred without charging budget.
+        assert_eq!(
+            spend_ledger.reserve(&pay(50_000, false)).unwrap_err(),
+            LeaseDenialReason::MorseSpendImpulseDeferred {
+                proposed_spend_cents: 50_000,
+                baseline_spend_cents: 110,
+            }
+        );
+        assert_eq!(spend_ledger.snapshot(), snap_pre_spike);
+        // Return to 105 rejects the isolated spike and succeeds.
+        spend_ledger
+            .reserve(&pay(105, false))
+            .expect("spike rejected, nominal call permitted");
+        assert_eq!(spend_ledger.snapshot().cumulative_spend_cents, 315);
+
+        // Sustained step change: first 20_000 deferred, second 20_000 confirmed and charged once.
+        assert_eq!(
+            spend_ledger.reserve(&pay(20_000, false)).unwrap_err(),
+            LeaseDenialReason::MorseSpendImpulseDeferred {
+                proposed_spend_cents: 20_000,
+                baseline_spend_cents: 105,
+            }
+        );
+        spend_ledger
+            .reserve(&pay(20_000, false))
+            .expect("sustained step confirmed");
+        assert_eq!(spend_ledger.snapshot().cumulative_spend_cents, 20_315);
+
+        // Policy pre-authorized jump bypasses PendingImpulse hold immediately.
+        spend_ledger
+            .reserve(&pay(500_000, true))
+            .expect("pre-authorized jump allowed immediately");
+        assert_eq!(spend_ledger.snapshot().cumulative_spend_cents, 520_315);
     }
 }

@@ -13,7 +13,13 @@
 #![forbid(unsafe_code)]
 
 pub mod a2a_proxy;
+pub mod descriptor_pin;
+pub mod http_transport;
+pub mod lease_ledger;
 pub mod mcp;
+pub mod monitor;
+pub mod schema_guard;
+pub mod upstream_stdio;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,10 +38,51 @@ use thiserror::Error;
 use tracing::debug;
 
 pub use a2a_proxy::{A2aGuardProxy, A2aProxyOutcome};
+pub use descriptor_pin::{
+    AnnotationOverrides, DOMAIN_MCP_TOOL_DESCRIPTOR, DescriptorRegistry, EffectiveAnnotations,
+    LOCKFILE_SCHEMA_VERSION, MAX_SERVER_ID_LEN, MAX_TOOL_NAME_LEN, MULTI_SERVER_SEPARATOR,
+    McpLockfile, PinnedToolEntry, ReconcileReport, RegisteredTool, ToolAnnotations, ToolDescriptor,
+    ToolNamingMode, ToolPinState, canonicalize_json_value, validate_icon_uri, validate_server_id,
+    validate_tool_name,
+};
+pub use http_transport::{
+    DEFAULT_HTTP_ENDPOINT_PATH, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_HTTP_BODY_BYTES,
+    DEFAULT_MAX_HTTP_HEADER_BYTES, DEFAULT_MAX_HTTP_RESPONSE_BYTES, HeaderEquivalenceError,
+    HttpJsonRpcHandler, HttpSecurityConfig, HttpServerConfig, HttpSessionStore, HttpUpstreamConfig,
+    JSONRPC_ERR_HEADER_MISMATCH, JSONRPC_ERR_MISSING_CAPABILITY,
+    JSONRPC_ERR_UNSUPPORTED_PROTOCOL_VERSION, MAX_HTTP_HEADERS, UpstreamHttpClient,
+    bind_mcp_http_listener, decode_chunked_body, decode_mcp_header_value, encode_mcp_header_value,
+    encode_mirrored_headers, handle_http_connection, parse_sse_jsonrpc_events, serve_mcp_http,
+    serve_mcp_http_once, validate_http_header_equivalence,
+};
+pub use lease_ledger::{
+    CausalReceiptJournal, CausalReceiptRecord, CommittedReceipt, DEFAULT_MAX_OPEN_WORLD_CALLS,
+    DEFAULT_MAX_TOTAL_CALLS, DEFAULT_MAX_TRACKED_NONCES, DOMAIN_GUARD_CAUSAL_CHAIN,
+    DOMAIN_GUARD_LEASE_STATE, DOMAIN_GUARD_PAYLOAD_DIGEST, ExecutionLease,
+    JournalVerificationReport, LeaseDenialReason, LeaseRequest, LeaseSnapshot,
+    MAX_CANONICAL_JSON_DEPTH, MAX_RECEIPT_FRAME_BYTES, PendingReceipt, PersistedLeaseState,
+    RECEIPT_JOURNAL_MAGIC, ReceiptOutcomeKind, SensitivityLabel, SessionBudgetPolicy,
+    SessionLeaseLedger, canonical_json_cid,
+};
 pub use mcp::{
     AuthContextProvider, MAX_MCP_LINE_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
     MCP_SERVER_VERSION, McpGuardServer, McpInvokeMeta, McpMeshAuth, ResolvedAuthContext,
     StaticAuthContextProvider, param_schema_to_json_schema, serve_mcp_tcp, serve_mcp_tcp_once,
+};
+pub use monitor::{
+    BoxFuture, DEFAULT_DISCOVERY_TTL_MS, DOMAIN_MONITOR_LEASE_NONCE, EnforcementMode, ProtocolEra,
+    ReferenceMonitorConfig, ReferenceMonitorProxy, UpstreamBackend,
+};
+pub use schema_guard::{
+    ProjectedArgs, SchemaGuardError, SchemaLimits, canonicalize_path, project_arguments_for_policy,
+    try_project_arguments_for_policy, validate_json_against_schema,
+    validate_json_schema_definition,
+};
+pub use upstream_stdio::{
+    BASELINE_SAFE_ENV_KEYS, DEFAULT_STDIO_MAX_LINE_BYTES, DEFAULT_STDIO_REQUEST_TIMEOUT_MS,
+    DEFAULT_STDIO_SHUTDOWN_GRACE_MS, EnvPolicy, MAX_STDERR_CAPTURE_BYTES,
+    MCP_META_CLIENT_CAPABILITIES, MCP_META_CLIENT_INFO, MCP_META_PROTOCOL_VERSION,
+    ReverseCallPolicy, UpstreamStdioClient, UpstreamStdioConfig,
 };
 
 /// Domain separation prefix for deterministic BLAKE3 guardrail receipt CIDs.
@@ -195,24 +242,6 @@ const fn tier_rank(tier: Tier) -> u8 {
         Tier::Low => 0,
         Tier::Medium => 1,
         Tier::High => 2,
-    }
-}
-
-fn extract_amount_cents(args: &Value, key: Option<&str>) -> i64 {
-    let Some(param_key) = key else {
-        return 0;
-    };
-    let Some(val) = args.get(param_key) else {
-        return 0;
-    };
-    if let Some(n) = val.as_i64() {
-        n
-    } else if let Some(u) = val.as_u64() {
-        i64::try_from(u).unwrap_or(i64::MAX)
-    } else if let Some(f) = val.as_f64() {
-        if f.is_finite() { f.round() as i64 } else { 0 }
-    } else {
-        0
     }
 }
 
@@ -410,19 +439,25 @@ impl LocalToolGuardrail {
                 (String::new(), false, 0, 0)
             };
 
-        // 4. Project application attributes into `AppPolicyContext`.
-        let amount_cents = extract_amount_cents(args, spec.amount_param_key.as_deref());
+        // 4. Project application attributes and lossless structural arguments into `AppPolicyContext`
+        //    (failing closed if any Invariant I3 projection bound or path encoding check fails).
+        let projected = try_project_arguments_for_policy(
+            args,
+            spec.amount_param_key.as_deref(),
+            SchemaLimits::default(),
+        )?;
         let hour_utc = ((now % 86_400) / 3_600) as i64;
-        let app_ctx = AppPolicyContext {
+        let mut app_ctx = AppPolicyContext {
             tool_name: tool_name.to_owned(),
-            amount_cents,
             hour_utc,
             transport_medium: self.transport_medium.clone(),
             oracle_feed_id,
             oracle_verified,
             oracle_signer_count,
             oracle_value_i64,
+            ..AppPolicyContext::default()
         };
+        projected.apply_to_context(&mut app_ctx);
 
         // 5. Evaluate capability bundle + AppCedar policy via `DaemonNode::evaluate_local_bundle`.
         let (receipt_frame, channel_binding_mismatch, _permitted_epoch) =
@@ -944,6 +979,157 @@ when {
         assert_eq!(low_dec.deny_reason, Some(DenyReason::PolicyForbid));
         assert!(low_dec.tool_output.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        Arc::try_unwrap(node)
+            .expect("unique node")
+            .shutdown()
+            .await
+            .expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn guardrail_projects_structural_args_and_conservative_defaults_into_app_cedar() {
+        let fx = GuardTestHarness::new(0xA4);
+        let policy = r#"
+@id("permit-safe-payment-projection")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.toolName == "payments.transfer" &&
+  context.destructiveHint &&
+  context.openWorldHint &&
+  context.argKeys.contains("to") &&
+  context.argValues.contains("to=did:peer:9") &&
+  context.argMinInt >= 1 &&
+  context.argMaxInt <= 50000
+};
+
+@id("forbid-disallowed-recipient")
+forbid (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.argValues.contains("to=did:peer:blocked")
+};
+"#;
+        let node = fx.spawn_guard_node(Some(policy)).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let exec = ClosureToolExecutor::new(move |_tool, args| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "to": args["to"] }))
+        });
+        let guardrail = LocalToolGuardrail::new(Arc::new(exec))
+            .with_tool(GuardTestHarness::payment_tool_spec(None, None));
+        let bundle = fx.signed_bundle(7, 0xFF);
+        let binding = fx.presenter_binding();
+
+        let allowed = guardrail
+            .authorize_and_execute(
+                &node,
+                &binding,
+                &InvokeMeta::new(20, 1, Tier::Medium),
+                &bundle,
+                "payments.transfer",
+                &json!({ "to": "did:peer:9", "amountCents": 12_500 }),
+                None,
+            )
+            .expect("projected allowed call");
+        assert_eq!(allowed.decision, DecisionKind::Permit);
+        assert_eq!(
+            allowed.fired_policies,
+            vec!["permit-safe-payment-projection".to_owned()]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let blocked = guardrail
+            .authorize_and_execute(
+                &node,
+                &binding,
+                &InvokeMeta::new(21, 1, Tier::Medium),
+                &bundle,
+                "payments.transfer",
+                &json!({ "to": "did:peer:blocked", "amountCents": 12_500 }),
+                None,
+            )
+            .expect("projected blocked call returns Deny");
+        assert_eq!(blocked.decision, DecisionKind::Deny);
+        assert_eq!(
+            blocked.fired_policies,
+            vec!["forbid-disallowed-recipient".to_owned()]
+        );
+        assert!(blocked.tool_output.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        Arc::try_unwrap(node)
+            .expect("unique node")
+            .shutdown()
+            .await
+            .expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn guardrail_fails_closed_on_truncated_projection() {
+        let fx = GuardTestHarness::new(0xA5);
+        let policy = r#"
+@id("permit-all-payments")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.toolName == "payments.transfer"
+};
+"#;
+        let node = fx.spawn_guard_node(Some(policy)).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let exec = ClosureToolExecutor::new(move |_tool, _args| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        });
+        let guardrail = LocalToolGuardrail::new(Arc::new(exec))
+            .with_tool(GuardTestHarness::payment_tool_spec(None, None));
+        let bundle = fx.signed_bundle(7, 0xFF);
+        let binding = fx.presenter_binding();
+
+        // String value exceeding `SchemaLimits::default().max_string_value_bytes` (256)
+        // triggers fail-closed projection truncation BEFORE policy evaluation or tool execution.
+        let oversized_to = "a".repeat(300);
+        let err = guardrail
+            .authorize_and_execute(
+                &node,
+                &binding,
+                &InvokeMeta::new(30, 1, Tier::Medium),
+                &bundle,
+                "payments.transfer",
+                &json!({ "to": oversized_to, "amountCents": 100 }),
+                None,
+            )
+            .expect_err("truncated projection must fail closed");
+        assert!(matches!(err, GuardError::Protocol(ref msg) if msg.contains("truncated")));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Percent-encoded NUL byte in file:// URI also fails closed without calling executor.
+        let err_nul = guardrail
+            .authorize_and_execute(
+                &node,
+                &binding,
+                &InvokeMeta::new(31, 1, Tier::Medium),
+                &bundle,
+                "payments.transfer",
+                &json!({ "to": "file:///etc/passwd%00.txt", "amountCents": 100 }),
+                None,
+            )
+            .expect_err("NUL byte file:// URI must fail closed");
+        assert!(matches!(err_nul, GuardError::Protocol(ref msg) if msg.contains("truncated")));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         Arc::try_unwrap(node)
             .expect("unique node")

@@ -15,7 +15,10 @@ sim-policy.workspace = true
 mesh-iroh = { path = "../mesh-iroh" }
 mesh-oracle = { path = "../mesh-oracle" }
 
-tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "net", "process", "sync", "time", "macros", "rt-multi-thread"] }
+httparse = "1"
+base64 = "0.22"
+subtle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,3 +26,4 @@ tracing = "0.1"
 
 [dev-dependencies]
 blake3.workspace = true
+proptest.workspace = true

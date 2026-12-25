@@ -508,6 +508,16 @@ impl McpGuardServer {
     }
 }
 
+impl crate::http_transport::HttpJsonRpcHandler for McpGuardServer {
+    fn handle(&self, body: Value) -> crate::monitor::BoxFuture<'_, Option<Value>> {
+        let line = body.to_string();
+        let resp = self
+            .handle_request_line(&line)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        Box::pin(async move { resp })
+    }
+}
+
 /// Serve MCP JSON-RPC 2.0 continuously over a local `tokio::net::TcpListener`, spawning one
 /// task per accepted client stream.
 pub async fn serve_mcp_tcp(

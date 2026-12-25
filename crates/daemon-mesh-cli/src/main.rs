@@ -15,9 +15,11 @@ use std::process::ExitCode;
 use sim_core::{Did, Tier};
 
 use crate::commands::{
-    GuardArgs, InvokeArgs, OracleArgs, RadioArgs, RecoverMode, RevokeArgs, ServeArgs, WitnessArgs,
-    cmd_demo, cmd_enroll, cmd_guard, cmd_invoke, cmd_oracle, cmd_radio, cmd_recover, cmd_revoke,
-    cmd_serve, cmd_witness,
+    GuardArgs, GuardInitArgs, GuardInitClient, GuardPinArgs, GuardUpstreamSource,
+    GuardVerifyLogArgs, GuardWrapArgs, InvokeArgs, OracleArgs, RadioArgs, RecoverMode, RevokeArgs,
+    ServeArgs, WitnessArgs, cmd_demo, cmd_enroll, cmd_guard, cmd_guard_init, cmd_guard_pin,
+    cmd_guard_verify_log, cmd_guard_wrap, cmd_invoke, cmd_oracle, cmd_radio, cmd_recover,
+    cmd_revoke, cmd_serve, cmd_witness,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -123,15 +125,43 @@ OPTIONS:
 
 const GUARD_HELP: &str = "\
 USAGE:
+  daemon-mesh guard wrap [OPTIONS] (-- <cmd> [args...] | --upstream-http <url> | --servers-config <path.json>)
+  daemon-mesh guard pin [OPTIONS] (-- <cmd> [args...] | --upstream-http <url>)
+  daemon-mesh guard init --client <claude-desktop|cursor|claude-code|vscode|zed> --name <server-name> [OPTIONS] -- <cmd> [args...]
+  daemon-mesh guard verify-log --receipt-log <path>
   daemon-mesh guard --mesh-dir <dir> --node <name> [OPTIONS]
 
-OPTIONS:
+SUB-MODES:
+  wrap        Drop-in MCP reference monitor sidecar (stdio or loopback HTTP) enforcing
+              descriptor pinning, schema validation, Cedar policy, session leases, and receipts.
+  pin         Discover upstream MCP tools, validate schemas, write mcp-lock.json, and
+              optionally emit a schema-validated DaemonApp Cedar starter policy.
+  init        Emit ready-to-paste host JSON configuration with resolved binary path.
+  verify-log  Verify a DMR1 causal hash-chained receipt journal file.
+
+LEGACY GUARD OPTIONS:
   --mesh-dir <dir>      Mesh bootstrap directory created by `enroll`
   --node <name>         Node name backing the guardrail (e.g. hub)
   --app-policy <file>   Optional DaemonApp Cedar .cedar policy file
-  --mcp-stdio           Serve MCP JSON-RPC 2.0 over stdin/stdout
+  --mcp-stdio           Serve MCP JSON-RPC 2.0 over stdin/stdout (diagnostics on stderr)
   --listen <addr>       Serve MCP JSON-RPC 2.0 over local TCP (default: 127.0.0.1:0)
-  --duration-ms <ms>    Optional auto-stop duration in milliseconds (default: Ctrl-C)";
+  --duration-ms <ms>    Optional auto-stop duration in milliseconds (default: Ctrl-C)
+
+WRAP OPTIONS:
+  --mesh-dir <dir>        Optional mesh directory (omit for zero-ceremony ephemeral node)
+  --node <name>           Optional enrolled node name (paired with --mesh-dir)
+  --app-policy <file>     Optional DaemonApp Cedar .cedar policy file
+  --lock <file>           Optional mcp-lock.json descriptor lockfile (fail-closed)
+  --mode <enforce|audit>  Reference monitor enforcement mode (default: enforce)
+  --receipt-log <file>    Optional DMR1 causal receipt journal path
+  --lease-state <file>    Optional durable session lease ledger path
+  --http-listen <addr>    Serve Streamable HTTP on loopback addr instead of stdio
+  --bearer-token <tok>    Optional Bearer token for downstream HTTP authentication
+  --server-id <id>        Upstream server identifier (default: upstream)
+  --allow-env <VAR>       Allowlist host environment variable for stdio child (repeatable)
+  --max-calls <u64>       Maximum total tool invocations for the session
+  --max-spend-cents <i64> Maximum cumulative session spend in cents
+  --duration-ms <ms>      Optional auto-stop duration in milliseconds";
 
 const ORACLE_HELP: &str = "\
 USAGE:
@@ -224,7 +254,11 @@ async fn run() -> Result<(), String> {
     let subcmd = args[0].as_str();
     let rest = &args[1..];
 
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
+    let before_dash_dash = rest
+        .iter()
+        .position(|a| a == "--")
+        .map_or(rest, |pos| &rest[..pos]);
+    if before_dash_dash.iter().any(|a| a == "-h" || a == "--help") {
         let text = match subcmd {
             "enroll" => ENROLL_HELP,
             "serve" => SERVE_HELP,
@@ -507,6 +541,16 @@ async fn parse_and_run_recover(args: &[String]) -> Result<(), String> {
 }
 
 async fn parse_and_run_guard(args: &[String]) -> Result<(), String> {
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "wrap" => return Box::pin(parse_and_run_guard_wrap(&args[1..])).await,
+            "pin" => return Box::pin(parse_and_run_guard_pin(&args[1..])).await,
+            "init" => return parse_and_run_guard_init(&args[1..]),
+            "verify-log" => return parse_and_run_guard_verify_log(&args[1..]),
+            _ => {}
+        }
+    }
+
     let mut mesh_dir: Option<PathBuf> = None;
     let mut node: Option<String> = None;
     let mut app_policy: Option<PathBuf> = None;
@@ -549,6 +593,313 @@ async fn parse_and_run_guard(args: &[String]) -> Result<(), String> {
         duration_ms,
     })
     .await
+}
+
+fn parse_enforcement_mode(raw: &str) -> Result<mesh_guard::EnforcementMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "enforce" => Ok(mesh_guard::EnforcementMode::Enforce),
+        "audit" => Ok(mesh_guard::EnforcementMode::Audit),
+        _ => Err(format!(
+            "invalid --mode '{raw}' (expected enforce or audit)"
+        )),
+    }
+}
+
+async fn parse_and_run_guard_wrap(args: &[String]) -> Result<(), String> {
+    let mut mesh_dir: Option<PathBuf> = None;
+    let mut node: Option<String> = None;
+    let mut app_policy: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut mode = mesh_guard::EnforcementMode::Enforce;
+    let mut receipt_log: Option<PathBuf> = None;
+    let mut lease_state: Option<PathBuf> = None;
+    let mut http_listen: Option<String> = None;
+    let mut bearer_token: Option<String> = None;
+    let mut server_id = "upstream".to_owned();
+    let mut allow_env: Vec<String> = Vec::new();
+    let mut max_calls: Option<u64> = None;
+    let mut max_spend_cents: Option<i64> = None;
+    let mut duration_ms: Option<u64> = None;
+    let mut upstream_http: Option<String> = None;
+    let mut servers_config: Option<PathBuf> = None;
+    let mut stdio_cmd: Option<(String, Vec<String>)> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                let tail = &args[i + 1..];
+                let Some((cmd, rest)) = tail.split_first() else {
+                    return Err("missing command after `--` for `guard wrap`".to_owned());
+                };
+                stdio_cmd = Some((cmd.clone(), rest.to_vec()));
+                break;
+            }
+            "--mesh-dir" => mesh_dir = Some(PathBuf::from(next_value(args, &mut i, "--mesh-dir")?)),
+            "--node" => node = Some(next_value(args, &mut i, "--node")?.to_owned()),
+            "--app-policy" => {
+                app_policy = Some(PathBuf::from(next_value(args, &mut i, "--app-policy")?));
+            }
+            "--lock" => lock_path = Some(PathBuf::from(next_value(args, &mut i, "--lock")?)),
+            "--mode" => mode = parse_enforcement_mode(next_value(args, &mut i, "--mode")?)?,
+            "--receipt-log" => {
+                receipt_log = Some(PathBuf::from(next_value(args, &mut i, "--receipt-log")?));
+            }
+            "--lease-state" => {
+                lease_state = Some(PathBuf::from(next_value(args, &mut i, "--lease-state")?));
+            }
+            "--http-listen" => {
+                http_listen = Some(next_value(args, &mut i, "--http-listen")?.to_owned());
+            }
+            "--bearer-token" => {
+                bearer_token = Some(next_value(args, &mut i, "--bearer-token")?.to_owned());
+            }
+            "--server-id" => {
+                server_id = next_value(args, &mut i, "--server-id")?.to_owned();
+            }
+            "--allow-env" => {
+                allow_env.push(next_value(args, &mut i, "--allow-env")?.to_owned());
+            }
+            "--max-calls" => {
+                let raw = next_value(args, &mut i, "--max-calls")?;
+                max_calls = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --max-calls '{raw}': {e}"))?,
+                );
+            }
+            "--max-spend-cents" => {
+                let raw = next_value(args, &mut i, "--max-spend-cents")?;
+                max_spend_cents = Some(
+                    raw.parse::<i64>()
+                        .map_err(|e| format!("invalid --max-spend-cents '{raw}': {e}"))?,
+                );
+            }
+            "--duration-ms" => {
+                let raw = next_value(args, &mut i, "--duration-ms")?;
+                duration_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --duration-ms '{raw}': {e}"))?,
+                );
+            }
+            "--upstream-http" => {
+                upstream_http = Some(next_value(args, &mut i, "--upstream-http")?.to_owned());
+            }
+            "--servers-config" => {
+                servers_config = Some(PathBuf::from(next_value(args, &mut i, "--servers-config")?));
+            }
+            other => return Err(format!("unexpected argument '{other}' for `guard wrap`")),
+        }
+        i += 1;
+    }
+
+    if mesh_dir.is_some() != node.is_some() {
+        return Err(
+            "must specify both --mesh-dir and --node together (or omit both for zero-ceremony ephemeral mode)"
+                .to_owned(),
+        );
+    }
+
+    let source_count = usize::from(stdio_cmd.is_some())
+        + usize::from(upstream_http.is_some())
+        + usize::from(servers_config.is_some());
+    if source_count != 1 {
+        return Err(
+            "`guard wrap` requires exactly one upstream source: `-- <cmd> [args...]`, `--upstream-http <url>`, or `--servers-config <path.json>`"
+                .to_owned(),
+        );
+    }
+
+    let upstream = if let Some((command, cmd_args)) = stdio_cmd {
+        GuardUpstreamSource::Stdio {
+            command,
+            args: cmd_args,
+        }
+    } else if let Some(url) = upstream_http {
+        GuardUpstreamSource::Http { url }
+    } else {
+        GuardUpstreamSource::ServersConfig(servers_config.expect("checked source_count == 1"))
+    };
+
+    cmd_guard_wrap(GuardWrapArgs {
+        mesh_dir,
+        node,
+        app_policy,
+        lock_path,
+        mode,
+        receipt_log,
+        lease_state,
+        http_listen,
+        bearer_token,
+        server_id,
+        allow_env,
+        max_calls,
+        max_spend_cents,
+        duration_ms,
+        upstream,
+    })
+    .await
+}
+
+async fn parse_and_run_guard_pin(args: &[String]) -> Result<(), String> {
+    let mut lock_path = PathBuf::from("mcp-lock.json");
+    let mut policy_out: Option<PathBuf> = None;
+    let mut server_id = "upstream".to_owned();
+    let mut allow_env: Vec<String> = Vec::new();
+    let mut bearer_token: Option<String> = None;
+    let mut upstream_http: Option<String> = None;
+    let mut stdio_cmd: Option<(String, Vec<String>)> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                let tail = &args[i + 1..];
+                let Some((cmd, rest)) = tail.split_first() else {
+                    return Err("missing command after `--` for `guard pin`".to_owned());
+                };
+                stdio_cmd = Some((cmd.clone(), rest.to_vec()));
+                break;
+            }
+            "--lock" => lock_path = PathBuf::from(next_value(args, &mut i, "--lock")?),
+            "--policy-out" => {
+                policy_out = Some(PathBuf::from(next_value(args, &mut i, "--policy-out")?));
+            }
+            "--server-id" => {
+                server_id = next_value(args, &mut i, "--server-id")?.to_owned();
+            }
+            "--allow-env" => {
+                allow_env.push(next_value(args, &mut i, "--allow-env")?.to_owned());
+            }
+            "--bearer-token" => {
+                bearer_token = Some(next_value(args, &mut i, "--bearer-token")?.to_owned());
+            }
+            "--upstream-http" => {
+                upstream_http = Some(next_value(args, &mut i, "--upstream-http")?.to_owned());
+            }
+            other => return Err(format!("unexpected argument '{other}' for `guard pin`")),
+        }
+        i += 1;
+    }
+
+    let source_count = usize::from(stdio_cmd.is_some()) + usize::from(upstream_http.is_some());
+    if source_count != 1 {
+        return Err(
+            "`guard pin` requires exactly one upstream source: `-- <cmd> [args...]` or `--upstream-http <url>`"
+                .to_owned(),
+        );
+    }
+
+    let upstream = if let Some((command, cmd_args)) = stdio_cmd {
+        GuardUpstreamSource::Stdio {
+            command,
+            args: cmd_args,
+        }
+    } else {
+        GuardUpstreamSource::Http {
+            url: upstream_http.expect("checked source_count == 1"),
+        }
+    };
+
+    cmd_guard_pin(GuardPinArgs {
+        lock_path,
+        policy_out,
+        server_id,
+        allow_env,
+        bearer_token,
+        upstream,
+    })
+    .await
+}
+
+fn parse_and_run_guard_init(args: &[String]) -> Result<(), String> {
+    let mut client: Option<GuardInitClient> = None;
+    let mut name: Option<String> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut app_policy: Option<PathBuf> = None;
+    let mut mode: Option<mesh_guard::EnforcementMode> = None;
+    let mut allow_env: Vec<String> = Vec::new();
+    let mut stdio_cmd: Option<(String, Vec<String>)> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                let tail = &args[i + 1..];
+                let Some((cmd, rest)) = tail.split_first() else {
+                    return Err("missing command after `--` for `guard init`".to_owned());
+                };
+                stdio_cmd = Some((cmd.clone(), rest.to_vec()));
+                break;
+            }
+            "--client" => {
+                let raw = next_value(args, &mut i, "--client")?;
+                client = Some(match raw.to_ascii_lowercase().as_str() {
+                    "claude-desktop" => GuardInitClient::ClaudeDesktop,
+                    "cursor" => GuardInitClient::Cursor,
+                    "claude-code" => GuardInitClient::ClaudeCode,
+                    "vscode" => GuardInitClient::VsCode,
+                    "zed" => GuardInitClient::Zed,
+                    _ => {
+                        return Err(format!(
+                            "invalid --client '{raw}' (expected claude-desktop, cursor, claude-code, vscode, or zed)"
+                        ));
+                    }
+                });
+            }
+            "--name" => name = Some(next_value(args, &mut i, "--name")?.to_owned()),
+            "--lock" => lock_path = Some(PathBuf::from(next_value(args, &mut i, "--lock")?)),
+            "--app-policy" => {
+                app_policy = Some(PathBuf::from(next_value(args, &mut i, "--app-policy")?));
+            }
+            "--mode" => mode = Some(parse_enforcement_mode(next_value(args, &mut i, "--mode")?)?),
+            "--allow-env" => {
+                allow_env.push(next_value(args, &mut i, "--allow-env")?.to_owned());
+            }
+            other => return Err(format!("unexpected argument '{other}' for `guard init`")),
+        }
+        i += 1;
+    }
+
+    let (command, command_args) =
+        stdio_cmd.ok_or_else(|| "missing `-- <cmd> [args...]` for `guard init`".to_owned())?;
+
+    cmd_guard_init(GuardInitArgs {
+        client: client.ok_or_else(|| {
+            "missing required flag --client <claude-desktop|cursor|claude-code|vscode|zed>"
+                .to_owned()
+        })?,
+        name: name.ok_or_else(|| "missing required flag --name <server-name>".to_owned())?,
+        lock_path,
+        app_policy,
+        mode,
+        allow_env,
+        command,
+        command_args,
+    })
+}
+
+fn parse_and_run_guard_verify_log(args: &[String]) -> Result<(), String> {
+    let mut receipt_log: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--receipt-log" => {
+                receipt_log = Some(PathBuf::from(next_value(args, &mut i, "--receipt-log")?));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for `guard verify-log`"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    cmd_guard_verify_log(GuardVerifyLogArgs {
+        receipt_log: receipt_log
+            .ok_or_else(|| "missing required flag --receipt-log <path>".to_owned())?,
+    })
 }
 
 async fn parse_and_run_oracle(args: &[String]) -> Result<(), String> {

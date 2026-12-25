@@ -238,6 +238,7 @@ $crateRoots = @(
     "crates\mesh-iroh\src\lib.rs",
     "crates\mesh-oracle\src\lib.rs",
     "crates\mesh-guard\src\lib.rs",
+    "crates\mesh-guard\tests\reference_monitor_invariants.rs",
     "crates\mesh-radio\src\lib.rs",
     "crates\daemon-mesh-cli\src\main.rs",
     "crates\mesh-verus\src\lib.rs"
@@ -437,15 +438,17 @@ if ($resolvedCvc5) {
     $env:SIM_POLICY_REQUIRE_CVC5 = "1"
     try {
         Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-policy", "--features", "symcc", "--test", "symcc_invariants", "--", "--nocapture")
+        Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--features", "symcc", "--lib", "app_policy", "--", "--nocapture")
     } finally {
         $env:CVC5 = $prevCvc5
         $env:SIM_POLICY_REQUIRE_CVC5 = $prevRequire
     }
-    Write-Host "[PASS] Gate 5b: Cedar SymCC SMT policy invariants verified via cvc5." -ForegroundColor Green
+    Write-Host "[PASS] Gate 5b: Cedar SymCC SMT policy invariants (sim-policy + mesh-iroh app_policy) verified via cvc5." -ForegroundColor Green
 } else {
     Write-Host "[SKIP] Gate 5b: SKIP (cvc5 not found on PATH); verifying symcc feature compilation only." -ForegroundColor Yellow
     Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-policy", "--features", "symcc", "--test", "symcc_invariants", "--", "--nocapture")
-    Write-Host "[PASS] Gate 5b: symcc compilation & schema check passed (SMT solver skipped without cvc5)." -ForegroundColor Green
+    Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--features", "symcc", "--lib", "app_policy", "--", "--nocapture")
+    Write-Host "[PASS] Gate 5b: symcc compilation & schema check passed for sim-policy and mesh-iroh app_policy (SMT solver skipped without cvc5)." -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------------------
@@ -598,7 +601,9 @@ Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p",
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "-p", "mesh-iroh", "--all-targets", "--features", "pq-mldsa", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--", "--nocapture")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-iroh", "--features", "pq-mldsa", "--", "--nocapture")
-Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (51/51: 25 unit + 1 lan_mdns + 25 loopback_e2e), and pq-mldsa tests (58/58: 26 unit + 1 lan_mdns + 31 loopback_e2e) passed." -ForegroundColor Green
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-guard", "--test", "reference_monitor_invariants", "--", "--nocapture")
+Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "mesh-guard", "--features", "pq-mldsa", "--test", "reference_monitor_invariants", "--", "--nocapture")
+Write-Host "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), mesh-iroh tests (default + pq-mldsa), and mesh-guard reference_monitor_invariants (default + pq-mldsa) passed." -ForegroundColor Green
 
 Write-Host ""
 Write-Host "ALL GATES (0-9 + 4b-4e) PASSED." -ForegroundColor Green

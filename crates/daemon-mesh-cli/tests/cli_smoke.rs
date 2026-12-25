@@ -485,3 +485,328 @@ fn cli_live_serve_witness_invoke_and_revoke() {
     let _ = hub_child.wait();
     let _ = fs::remove_dir_all(&mesh_dir);
 }
+
+#[test]
+fn cli_guard_init_generates_host_configs_for_claude_vscode_and_zed() {
+    use std::path::Path;
+
+    let tmp = unique_temp_dir("guard-init");
+    let lock_path = tmp.join("mcp-lock.json");
+    let policy_path = tmp.join("policy.cedar");
+
+    for (client, top_key) in [
+        ("claude-desktop", "mcpServers"),
+        ("cursor", "mcpServers"),
+        ("claude-code", "mcpServers"),
+        ("vscode", "servers"),
+        ("zed", "context_servers"),
+    ] {
+        let out = Command::new(BIN)
+            .args([
+                "guard",
+                "init",
+                "--client",
+                client,
+                "--name",
+                "fs_local",
+                "--lock",
+                lock_path.to_str().expect("utf8 lock"),
+                "--app-policy",
+                policy_path.to_str().expect("utf8 policy"),
+                "--mode",
+                "enforce",
+                "--allow-env",
+                "WORKSPACE_ROOT",
+                "--",
+                "mcp-fs-server",
+                "--help",
+            ])
+            .output()
+            .expect("run guard init");
+        assert!(
+            out.status.success(),
+            "guard init ({client}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("guard init must output valid JSON");
+        let entry = &parsed[top_key]["fs_local"];
+        let cmd = entry["command"]
+            .as_str()
+            .expect("command string present in host config");
+        assert!(
+            Path::new(cmd).is_absolute(),
+            "resolved binary path must be absolute, got '{cmd}'"
+        );
+        let args: Vec<&str> = entry["args"]
+            .as_array()
+            .expect("args array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(args[0], "guard");
+        assert_eq!(args[1], "wrap");
+        assert!(args.contains(&"--allow-env"));
+        assert!(args.contains(&"WORKSPACE_ROOT"));
+        assert!(args.ends_with(&["--", "mcp-fs-server", "--help"]));
+
+        if client == "vscode" {
+            assert_eq!(entry["type"], "stdio");
+        }
+        if client == "zed" {
+            assert_eq!(entry["env"], serde_json::json!({}));
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_guard_pin_wrap_stdio_and_verify_log_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    use mesh_guard::{
+        BoxFuture, HttpJsonRpcHandler, HttpServerConfig, McpLockfile, bind_mcp_http_listener,
+        serve_mcp_http,
+    };
+    use mesh_iroh::AppCedarEngine;
+    use serde_json::{Value, json};
+
+    #[derive(Debug)]
+    struct MockLoopbackUpstream;
+    impl HttpJsonRpcHandler for MockLoopbackUpstream {
+        fn handle(&self, body: Value) -> BoxFuture<'_, Option<Value>> {
+            let id = body.get("id").cloned();
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let resp = match (id, method.as_str()) {
+                (None, _) => None,
+                (Some(id), "server/discover") => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resultType": "complete",
+                        "protocolVersion": "2026-07-28",
+                        "capabilities": { "tools": {} }
+                    }
+                })),
+                (Some(id), "tools/list") => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "read_file",
+                            "description": "Read a workspace document",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["path"],
+                                "properties": { "path": { "type": "string", "minLength": 1 } },
+                                "additionalProperties": false
+                            },
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "destructiveHint": false,
+                                "idempotentHint": true,
+                                "openWorldHint": false
+                            }
+                        }]
+                    }
+                })),
+                (Some(id), "tools/call") => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "hello-from-upstream" }],
+                        "isError": false
+                    }
+                })),
+                (Some(id), _) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "not found" }
+                })),
+            };
+            Box::pin(async move { resp })
+        }
+    }
+
+    let tmp = unique_temp_dir("guard-pin-wrap");
+    let lock_path = tmp.join("mcp-lock.json");
+    let policy_path = tmp.join("starter.cedar");
+    let receipt_log = tmp.join("receipts.dmr1");
+    let lease_state = tmp.join("lease.cbor");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (upstream_url, server_handle) = rt.block_on(async {
+        let cfg = HttpServerConfig::default();
+        let listener = bind_mcp_http_listener(&cfg)
+            .await
+            .expect("bind loopback mock upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(serve_mcp_http(
+            listener,
+            Arc::new(MockLoopbackUpstream),
+            cfg,
+        ));
+        (format!("http://{addr}/mcp"), handle)
+    });
+
+    // 1. `daemon-mesh guard pin` against live loopback HTTP upstream.
+    let pin_out = Command::new(BIN)
+        .args([
+            "guard",
+            "pin",
+            "--server-id",
+            "fs_http",
+            "--upstream-http",
+            &upstream_url,
+            "--lock",
+            lock_path.to_str().expect("utf8 lock"),
+            "--policy-out",
+            policy_path.to_str().expect("utf8 policy"),
+        ])
+        .output()
+        .expect("run guard pin");
+    assert!(
+        pin_out.status.success(),
+        "guard pin failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&pin_out.stdout),
+        String::from_utf8_lossy(&pin_out.stderr)
+    );
+    let pin_stdout = String::from_utf8_lossy(&pin_out.stdout);
+    assert!(pin_stdout.contains("pinned_tools:  1"));
+
+    let lockfile = McpLockfile::load_from_path(&lock_path).expect("load generated lockfile");
+    assert!(lockfile.get_entry("fs_http", "read_file").is_some());
+    let cedar_src = fs::read_to_string(&policy_path).expect("read generated starter.cedar");
+    AppCedarEngine::check_schema_valid(&cedar_src)
+        .expect("generated starter.cedar must pass strict schema validation");
+
+    // 2. `daemon-mesh guard wrap` in zero-ceremony stdio mode with strict stdout NDJSON hygiene!
+    let mut wrap_child = Command::new(BIN)
+        .args([
+            "guard",
+            "wrap",
+            "--server-id",
+            "fs_http",
+            "--upstream-http",
+            &upstream_url,
+            "--lock",
+            lock_path.to_str().expect("utf8 lock"),
+            "--app-policy",
+            policy_path.to_str().expect("utf8 policy"),
+            "--receipt-log",
+            receipt_log.to_str().expect("utf8 receipt_log"),
+            "--lease-state",
+            lease_state.to_str().expect("utf8 lease_state"),
+            "--max-calls",
+            "5",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn guard wrap");
+
+    {
+        let mut child_stdin = wrap_child.stdin.take().expect("child stdin");
+        let discover = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/README.md"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+        writeln!(child_stdin, "{discover}").expect("write discover");
+        writeln!(child_stdin, "{call}").expect("write call");
+        child_stdin.flush().expect("flush stdin");
+    }
+
+    let wrap_out = wrap_child
+        .wait_with_output()
+        .expect("wait guard wrap output");
+    assert!(
+        wrap_out.status.success(),
+        "guard wrap failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&wrap_out.stdout),
+        String::from_utf8_lossy(&wrap_out.stderr)
+    );
+
+    // Every single line on stdout MUST be valid NDJSON JSON-RPC 2.0 (zero banner pollution!).
+    let stdout_str = String::from_utf8_lossy(&wrap_out.stdout);
+    let lines: Vec<&str> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected exactly 2 pure JSON-RPC response lines on stdout, got:\n{stdout_str}"
+    );
+    let discover_resp: Value = serde_json::from_str(lines[0]).expect("line 0 valid JSON");
+    assert_eq!(discover_resp["id"], 1);
+    assert_eq!(discover_resp["result"]["resultType"], "complete");
+
+    let call_resp: Value = serde_json::from_str(lines[1]).expect("line 1 valid JSON");
+    assert_eq!(call_resp["id"], 2);
+    assert_eq!(call_resp["result"]["isError"], false);
+    assert_eq!(call_resp["result"]["resultType"], "complete");
+    assert_eq!(call_resp["result"]["_meta"]["outcome"], "permit");
+    assert_eq!(call_resp["result"]["_meta"]["receiptSeq"], 1);
+
+    let stderr_str = String::from_utf8_lossy(&wrap_out.stderr);
+    assert!(
+        stderr_str.contains("daemon-mesh guard wrap ready"),
+        "expected diagnostic banner on stderr, got:\n{stderr_str}"
+    );
+
+    // 3. `daemon-mesh guard verify-log` succeeds on intact DMR1 journal.
+    let verify_out = Command::new(BIN)
+        .args([
+            "guard",
+            "verify-log",
+            "--receipt-log",
+            receipt_log.to_str().expect("utf8 receipt_log"),
+        ])
+        .output()
+        .expect("run guard verify-log");
+    assert!(
+        verify_out.status.success(),
+        "guard verify-log failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(verify_stdout.contains("entries:                   1"));
+    assert!(verify_stdout.contains("tip_seq:                   1"));
+    assert!(verify_stdout.contains("status:                    VERIFIED"));
+
+    // 4. Flip a byte inside the committed DMR1 record and assert verify-log fails closed!
+    let mut raw_journal = fs::read(&receipt_log).expect("read journal bytes");
+    assert!(raw_journal.len() > 16);
+    raw_journal[12] ^= 0xFF;
+    fs::write(&receipt_log, &raw_journal).expect("write tampered journal");
+    let tampered_out = Command::new(BIN)
+        .args([
+            "guard",
+            "verify-log",
+            "--receipt-log",
+            receipt_log.to_str().expect("utf8 receipt_log"),
+        ])
+        .output()
+        .expect("run guard verify-log on tampered journal");
+    assert!(
+        !tampered_out.status.success(),
+        "verify-log must fail closed on tampered DMR1 journal"
+    );
+
+    server_handle.abort();
+    drop(rt);
+    let _ = fs::remove_dir_all(&tmp);
+}

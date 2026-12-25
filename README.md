@@ -278,6 +278,62 @@ MESH=./.mesh-demo
 ./crates/target/debug/daemon-mesh radio --mesh-dir "$MESH" --node hub --profile lora237 --duration-ms 2000
 ```
 
+### Horizon 1 — Drop-In MCP Reference Monitor Sidecar (`crates/mesh-guard` + `daemon-mesh guard`)
+
+Built on top of the frozen `v0.0.9` verified core with zero new external crates in `crates/Cargo.lock`, `#![forbid(unsafe_code)]`, and deterministic `BTreeMap`/`BTreeSet` structures, `mesh-guard` operates as a transparent, dual-era **MCP Reference Monitor Sidecar** mediating arbitrary upstream MCP servers over `stdio` or loopback Streamable HTTP under six formal invariants (**I1–I6**):
+
+- **I1 — Canonical Interface Commitment (`descriptor_pin.rs`):** Recursively canonicalizes each discovered tool descriptor (`name`, `title`, `description`, `inputSchema` including nested parameter descriptions, `outputSchema`, `annotations`, and `icons`) into RFC 8949 DAG-CBOR and computes a domain-separated BLAKE3 digest (`DOMAIN_MCP_TOOL_DESCRIPTOR`). `DescriptorRegistry` pins descriptors against `mcp-lock.json` (or TOFU session pins) and transitions any drifted, unpinned, or mid-session `notifications/tools/list_changed`-mutated descriptor into fail-closed `ToolPinState::Quarantined` (rejecting intra- and cross-server qualified name collisions pre-commit).
+- **I2 — Total Conservatism & Bounded Schema Soundness (`descriptor_pin.rs`, `schema_guard.rs`):** Omitted upstream `ToolAnnotations` hints resolve to the conservative top element of the effect lattice (`read_only = false`, `destructive = true`, `idempotent = false`, `open_world = true`), with optional local `AnnotationOverrides` taking precedence. A pure-Rust Draft-07 / JSON Schema `2020-12` validator enforces strict depth and node budgets, exact integer typing, fail-closed rejection of external/`$dynamicRef`/cyclic `$ref` targets, optional `outputSchema` checks on `structuredContent`, and SEP-1303 `isError: true` structured validation feedback.
+- **I3 — Lossless Structural Policy Projection & Optional SMT Narrowing (`schema_guard.rs`, `mesh-iroh/src/app_policy.rs`):** `AppPolicyContext` v2 projects `serverId`, `interfaceCid`, resolved effect hints, session counters/taint, canonical `argPaths` (with RFC-8089 `file://` percent-decoding and lexical `..` collapse), `argHosts`, `argKeys`, `argValues`, and `argMinInt`/`argMaxInt` into `AppCedarEngine` (failing closed via `SchemaGuardError::ProjectionTruncated` rather than silently dropping entries). Under `--features symcc`, `mesh_iroh::app_policy::symcc_refinement` checks whether candidate policy updates are monotonic narrowings (`MonotonicNarrowing` vs. `WideningDetected` via `cedar-policy-symcc`/`cvc5`, or `SolverUnavailable` when `cvc5` is absent).
+- **I4 — Affine Session Leases & Monotonic Information-Flow Confinement (`lease_ledger.rs`):** `SessionLeaseLedger` issues move-only `ExecutionLease` tokens via atomic pre-commit reservation before upstream I/O—enforcing total, per-tool, and `open_world` call caps, checked-addition non-negative cumulative spend limits, bounded FIFO `BTreeSet` at-most-once nonce replay rejection, BLAKE3-sealed atomic `.tmp -> sync_all -> rename` restart persistence, and a monotonic 2-point sensitivity lattice (`Public <= Sensitive`, whose `join` never downgrades) blocking `open_world` egress once `Sensitive` unless explicitly declassified by policy.
+- **I5 — Live Revocation Preemption (`monitor.rs`):** Every mediated `tools/call` evaluates against live `DaemonNode::evaluate_local_bundle`, immediately preempting revoked capabilities or peers received over offline `RatchetStrict` `iroh-gossip`.
+- **I6 — Complete Causal `DMR1` Receipt Journal (`lease_ledger.rs`):** Appends every mediated outcome (`Permit`, `Deny`, `Quarantined`, `SchemaInvalid`, `LeaseDenied`, `UpstreamError`, `Timeout`, `AuditWouldDeny`) to a crash-safe BLAKE3-chained `DMR1` journal (`[len: u32 BE][dag_cbor][chain_hash: 32 B]`, flushed with `sync_data()`, idempotent torn-tail recovery, and constant-time `ct_eq_bytes` fail-closed tamper detection).
+- **Dual-Era Wire Transducer (`monitor.rs`, `upstream_stdio.rs`, `http_transport.rs`):** Mediates both legacy/stateful MCP (`2024-11-05` / `2025-11-25` via `initialize`, `notifications/initialized`, `Mcp-Session-Id`, `DELETE`) and modern stateless MCP (`2026-07-28` via `server/discover`, `resultType: "complete"`, `cacheScope: "private"`, and SEP-2243 HTTP header–body equivalence for `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*` with `=?base64?...?=` sentinel and `-32020 HeaderMismatch`). `UpstreamStdioClient` scrubs child environments via `EnvPolicy::ScrubbedAllowlist` (`env_clear()` + minimal non-secret OS baseline + `--allow-env`), isolates child `stderr` with zero non-JSON-RPC `stdout` output, enforces fail-closed `ReverseCallPolicy::DenyAll` against unmediated `sampling/createMessage` / `roots/list` / `elicitation/create` and MRTR `input_required`, and auto-reconciles on `notifications/tools/list_changed`. The Streamable HTTP server binds `127.0.0.1` by default, rejects non-loopback `Origin` headers with HTTP `403 Forbidden` (DNS-rebinding defense), verifies Bearer tokens in constant time (`subtle::ConstantTimeEq`), and handles both `application/json` and chunked `text/event-stream` SSE (`:` keep-alive) payloads.
+
+#### Drop-In Sidecar CLI Quickstart (`guard pin`, `guard wrap`, `guard init`, `guard verify-log`)
+
+```bash
+# 1. Discover upstream tools, write canonical BLAKE3 lockfile, and emit a schema-validated starter Cedar policy
+./crates/target/debug/daemon-mesh guard pin \
+  --lock ./mcp-lock.json \
+  --policy-out ./mcp-policy.cedar \
+  -- npx -y @modelcontextprotocol/server-filesystem ./workspace
+
+# 2. Wrap a single stdio MCP server in 1 line (zero-ceremony ephemeral local node when --mesh-dir is omitted;
+#    use --mode audit for shadow logging or --mode enforce for fail-closed mediation)
+./crates/target/debug/daemon-mesh guard wrap \
+  --lock ./mcp-lock.json \
+  --app-policy ./mcp-policy.cedar \
+  --mode enforce \
+  --receipt-log ./mcp-receipts.dmr1 \
+  --lease-state ./mcp-leases.cbor \
+  --allow-env NODE_ENV \
+  -- npx -y @modelcontextprotocol/server-filesystem ./workspace
+
+# 3. Wrap an upstream Streamable HTTP MCP server or aggregate N servers via --servers-config
+./crates/target/debug/daemon-mesh guard wrap \
+  --upstream-http http://127.0.0.1:8788/mcp \
+  --lock ./mcp-lock.json \
+  --app-policy ./mcp-policy.cedar \
+  --http-listen 127.0.0.1:8787 \
+  --bearer-token local-dev-token
+
+# Multi-server aggregation (<server_id>__<tool_name> deterministic prefixing):
+# ./crates/target/debug/daemon-mesh guard wrap --servers-config ./servers.json --lock ./mcp-lock.json --app-policy ./mcp-policy.cedar
+
+# 4. Emit ready-to-paste host config with absolute binary path for Claude Desktop, Cursor, Claude Code, VS Code, or Zed
+./crates/target/debug/daemon-mesh guard init \
+  --client claude-desktop \
+  --name filesystem \
+  --lock ./mcp-lock.json \
+  --app-policy ./mcp-policy.cedar \
+  -- npx -y @modelcontextprotocol/server-filesystem ./workspace
+# Supported --client targets: claude-desktop | cursor | claude-code | vscode | zed
+
+# 5. Cryptographically verify the DMR1 hash-chained causal receipt journal offline
+./crates/target/debug/daemon-mesh guard verify-log --receipt-log ./mcp-receipts.dmr1
+```
+
 ---
 
 ## Verification Quickstart & Reproducibility

@@ -8,9 +8,11 @@ description = "Offline-first Iroh 1.7 + iroh-gossip + LAN mDNS transport shell o
 [features]
 default = []
 pq-mldsa = ["sim-core/pq-mldsa", "dep:ml-kem"]
+symcc = ["dep:cedar-policy-symcc"]
 
 [dependencies]
 cedar-policy.workspace = true
+cedar-policy-symcc = { workspace = true, optional = true }
 mesh-codec.workspace = true
 sim-core.workspace = true
 sim-policy.workspace = true

@@ -2610,13 +2610,17 @@ dependencies = [
 name = "mesh-guard"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "httparse",
  "mesh-iroh",
  "mesh-oracle",
+ "proptest",
  "serde",
  "serde_json",
  "sim-core",
  "sim-policy",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2629,6 +2633,7 @@ dependencies = [
  "blake3",
  "bytes",
  "cedar-policy",
+ "cedar-policy-symcc",
  "ed25519-dalek 2.2.0",
  "iroh",
  "iroh-gossip",

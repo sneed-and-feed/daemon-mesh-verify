@@ -211,6 +211,7 @@ for rel in \
     "crates/mesh-iroh/src/lib.rs" \
     "crates/mesh-oracle/src/lib.rs" \
     "crates/mesh-guard/src/lib.rs" \
+    "crates/mesh-guard/tests/reference_monitor_invariants.rs" \
     "crates/mesh-radio/src/lib.rs" \
     "crates/daemon-mesh-cli/src/main.rs" \
     "crates/mesh-verus/src/lib.rs"; do
@@ -314,11 +315,13 @@ CVC5_BIN="${CVC5:-$(command -v cvc5 2>/dev/null || true)}"
 if [ -n "${CVC5_BIN}" ] && [ -x "${CVC5_BIN}" ]; then
     echo "Detected cvc5 at ${CVC5_BIN} ($("${CVC5_BIN}" --version | head -n 1))"
     (cd "${CRATES_DIR}" && CVC5="${CVC5_BIN}" SIM_POLICY_REQUIRE_CVC5=1 cargo test -p sim-policy --features symcc --test symcc_invariants -- --nocapture)
-    echo "[PASS] Gate 5b: Cedar SymCC SMT policy invariants verified via cvc5."
+    (cd "${CRATES_DIR}" && CVC5="${CVC5_BIN}" cargo test -p mesh-iroh --features symcc --lib app_policy -- --nocapture)
+    echo "[PASS] Gate 5b: Cedar SymCC SMT policy invariants (sim-policy + mesh-iroh app_policy) verified via cvc5."
 else
     echo "[SKIP] Gate 5b: SKIP (cvc5 not found on PATH); verifying symcc feature compilation only."
     (cd "${CRATES_DIR}" && cargo test -p sim-policy --features symcc --test symcc_invariants -- --nocapture)
-    echo "[PASS] Gate 5b: symcc compilation & schema check passed (SMT solver skipped without cvc5)."
+    (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --features symcc --lib app_policy -- --nocapture)
+    echo "[PASS] Gate 5b: symcc compilation & schema check passed for sim-policy and mesh-iroh app_policy (SMT solver skipped without cvc5)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -461,7 +464,9 @@ done
 (cd "${CRATES_DIR}" && cargo clippy -p mesh-iroh --all-targets --features pq-mldsa -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh -- --nocapture)
 (cd "${CRATES_DIR}" && cargo test -p mesh-iroh --features pq-mldsa -- --nocapture)
-echo "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), default tests (51/51: 25 unit + 1 lan_mdns + 25 loopback_e2e), and pq-mldsa tests (58/58: 26 unit + 1 lan_mdns + 31 loopback_e2e) passed."
+(cd "${CRATES_DIR}" && cargo test -p mesh-guard --test reference_monitor_invariants -- --nocapture)
+(cd "${CRATES_DIR}" && cargo test -p mesh-guard --features pq-mldsa --test reference_monitor_invariants -- --nocapture)
+echo "[PASS] Gate 9: mesh-iroh offline posture, clippy (default + pq-mldsa), mesh-iroh tests (default + pq-mldsa), and mesh-guard reference_monitor_invariants (default + pq-mldsa) passed."
 
 echo ""
 echo "ALL GATES (0-9 + 4b-4e) PASSED."

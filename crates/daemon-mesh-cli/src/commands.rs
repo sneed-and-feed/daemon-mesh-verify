@@ -1,7 +1,7 @@
 //! Subcommand implementations for `daemon-mesh`:
 //! `enroll`, `serve`, `witness`, `invoke`, `revoke`, `recover`, `guard`, `oracle`, `radio`, and `demo`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -15,8 +15,13 @@ use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
 use iroh::protocol::Router;
 use mesh_guard::{
-    GuardedToolSpec, LocalToolGuardrail, McpGuardServer, ResolvedAuthContext,
-    StaticAuthContextProvider, StaticToolRegistry, serve_mcp_tcp,
+    AuthContextProvider, CausalReceiptJournal, EnforcementMode, EnvPolicy, GuardedToolSpec,
+    HttpSecurityConfig, HttpServerConfig, HttpUpstreamConfig, LocalToolGuardrail, McpGuardServer,
+    McpLockfile, ReferenceMonitorConfig, ReferenceMonitorProxy, ResolvedAuthContext, SchemaLimits,
+    SessionBudgetPolicy, SessionLeaseLedger, StaticAuthContextProvider, StaticToolRegistry,
+    ToolDescriptor, UpstreamBackend, UpstreamHttpClient, UpstreamStdioClient, UpstreamStdioConfig,
+    bind_mcp_http_listener, serve_mcp_http, serve_mcp_tcp, validate_json_schema_definition,
+    validate_server_id,
 };
 use mesh_iroh::cache::build_warm_cache_artifacts;
 use mesh_iroh::enrollment::{DeviceRole, RootTrustManifest, VerifiedTrustManifest};
@@ -28,14 +33,15 @@ use mesh_iroh::transport::{TransportMode, bind_offline_endpoint};
 use mesh_iroh::wire::{InvokeMeta, compute_intent_challenge_cid};
 use mesh_iroh::witness::{Clock, VirtualClock, WitnessChallenge, WitnessResponse};
 use mesh_iroh::{
-    AppCedarEngine, AuthPolicyMode, CELL_WARM_BYTES, DaemonNode, GossipKeyMode, JOURNAL_FILENAME,
-    QuicConnectionPool, SessionBinding,
+    AppCedarEngine, AuthPolicyMode, CELL_WARM_BYTES, DaemonNode, DaemonNodeConfig, GossipKeyMode,
+    JOURNAL_FILENAME, PqEnforcementPolicy, QuicConnectionPool, SessionBinding,
 };
 use mesh_oracle::{
     DAEMON_ORACLE_ALPN, ObservationValue, OracleHandler, OracleQuorumPolicy, OracleQuorumReport,
     StaticObservationProvider, collect_oracle_quorum,
 };
 use mesh_radio::{RadioBridgeOutcome, RadioMeshBridge, RadioMtuProfile, UdpRadioLink};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sim_core::{
     CapabilityBundle, Cid, CompactCborBundle, CryptoError, DaemonKeypair, DecisionKind,
@@ -1051,19 +1057,19 @@ pub async fn cmd_guard(args: GuardArgs) -> Result<(), String> {
     let server =
         Arc::new(McpGuardServer::new(Arc::clone(&node), guardrail).with_default_auth(default_auth));
 
-    println!("=== Daemon Mesh MCP Guardrail Serving ===");
-    println!("node:             {} (did={})", node_cfg.name, node_cfg.did);
-    println!(
-        "app_policy:       {}",
-        args.app_policy.as_ref().map_or_else(
-            || "none (FastKernel default)".to_owned(),
-            |p| p.display().to_string()
-        )
+    let policy_label = args.app_policy.as_ref().map_or_else(
+        || "none (FastKernel default)".to_owned(),
+        |p| p.display().to_string(),
     );
-    println!("tools:            status.ping, treasury.transfer");
 
     if args.mcp_stdio {
-        println!("transport:        mcp-stdio");
+        // Strict stdio hygiene: route all human diagnostic banners to stderr so stdout carries
+        // exclusively UTF-8 NDJSON JSON-RPC 2.0 frames.
+        eprintln!("=== Daemon Mesh MCP Guardrail Serving ===");
+        eprintln!("node:             {} (did={})", node_cfg.name, node_cfg.did);
+        eprintln!("app_policy:       {policy_label}");
+        eprintln!("tools:            status.ping, treasury.transfer");
+        eprintln!("transport:        mcp-stdio");
         let stdin = BufReader::new(tokio::io::stdin());
         let stdout = tokio::io::stdout();
         if let Some(ms) = args.duration_ms {
@@ -1083,6 +1089,10 @@ pub async fn cmd_guard(args: GuardArgs) -> Result<(), String> {
             }
         }
     } else {
+        println!("=== Daemon Mesh MCP Guardrail Serving ===");
+        println!("node:             {} (did={})", node_cfg.name, node_cfg.did);
+        println!("app_policy:       {policy_label}");
+        println!("tools:            status.ping, treasury.transfer");
         let listen_addr = args
             .listen
             .clone()
@@ -1119,7 +1129,873 @@ pub async fn cmd_guard(args: GuardArgs) -> Result<(), String> {
     if let Ok(owned_node) = Arc::try_unwrap(node) {
         let _ = owned_node.shutdown().await;
     }
-    println!("guard '{}' stopped cleanly.", node_cfg.name);
+    if args.mcp_stdio {
+        eprintln!("guard '{}' stopped cleanly.", node_cfg.name);
+    } else {
+        println!("guard '{}' stopped cleanly.", node_cfg.name);
+    }
+    Ok(())
+}
+
+/// Upstream MCP source selector for `daemon-mesh guard wrap` and `daemon-mesh guard pin`.
+#[derive(Debug, Clone)]
+pub enum GuardUpstreamSource {
+    Stdio { command: String, args: Vec<String> },
+    Http { url: String },
+    ServersConfig(PathBuf),
+}
+
+/// Options for `daemon-mesh guard wrap`.
+pub struct GuardWrapArgs {
+    pub mesh_dir: Option<PathBuf>,
+    pub node: Option<String>,
+    pub app_policy: Option<PathBuf>,
+    pub lock_path: Option<PathBuf>,
+    pub mode: EnforcementMode,
+    pub receipt_log: Option<PathBuf>,
+    pub lease_state: Option<PathBuf>,
+    pub http_listen: Option<String>,
+    pub bearer_token: Option<String>,
+    pub server_id: String,
+    pub allow_env: Vec<String>,
+    pub max_calls: Option<u64>,
+    pub max_spend_cents: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub upstream: GuardUpstreamSource,
+}
+
+/// Options for `daemon-mesh guard pin`.
+pub struct GuardPinArgs {
+    pub lock_path: PathBuf,
+    pub policy_out: Option<PathBuf>,
+    pub server_id: String,
+    pub allow_env: Vec<String>,
+    pub bearer_token: Option<String>,
+    pub upstream: GuardUpstreamSource,
+}
+
+/// Target MCP host application format for `daemon-mesh guard init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardInitClient {
+    ClaudeDesktop,
+    Cursor,
+    ClaudeCode,
+    VsCode,
+    Zed,
+}
+
+/// Options for `daemon-mesh guard init`.
+pub struct GuardInitArgs {
+    pub client: GuardInitClient,
+    pub name: String,
+    pub lock_path: Option<PathBuf>,
+    pub app_policy: Option<PathBuf>,
+    pub mode: Option<EnforcementMode>,
+    pub allow_env: Vec<String>,
+    pub command: String,
+    pub command_args: Vec<String>,
+}
+
+/// Options for `daemon-mesh guard verify-log`.
+pub struct GuardVerifyLogArgs {
+    pub receipt_log: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ServersConfigFile {
+    Wrapped {
+        servers: BTreeMap<String, UpstreamServerEntry>,
+    },
+    Flat(BTreeMap<String, UpstreamServerEntry>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpstreamServerEntry {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    allow_env: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    bearer_token: Option<String>,
+}
+
+fn parse_http_upstream_url(
+    server_id: &str,
+    raw_url: &str,
+    bearer_token: Option<String>,
+) -> Result<HttpUpstreamConfig, String> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("--upstream-http must begin with 'http://' (got '{raw_url}')"))?;
+    let (authority, endpoint_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/mcp"),
+    };
+    if authority.is_empty() {
+        return Err(format!("missing host in --upstream-http '{raw_url}'"));
+    }
+
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed
+            .find(']')
+            .ok_or_else(|| format!("unterminated IPv6 literal in '{raw_url}'"))?;
+        let host_inner = &bracketed[..close];
+        let after = &bracketed[close + 1..];
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|e| format!("invalid port in '{raw_url}': {e}"))?
+        } else if after.is_empty() {
+            80
+        } else {
+            return Err(format!("unexpected authority suffix in '{raw_url}'"));
+        };
+        (format!("[{host_inner}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|e| format!("invalid port in '{raw_url}': {e}"))?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), 80)
+    };
+
+    if host.is_empty() {
+        return Err(format!("empty host in --upstream-http '{raw_url}'"));
+    }
+
+    let mut cfg = HttpUpstreamConfig {
+        server_id: server_id.to_owned(),
+        host,
+        port,
+        endpoint_path: if endpoint_path.is_empty() {
+            "/mcp".to_owned()
+        } else {
+            endpoint_path.to_owned()
+        },
+        bearer_token,
+        ..HttpUpstreamConfig::from_loopback(
+            server_id,
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            "/mcp",
+        )
+    };
+    if cfg.endpoint_path.is_empty() {
+        cfg.endpoint_path = "/mcp".to_owned();
+    }
+    Ok(cfg)
+}
+
+async fn bootstrap_guard_node_and_auth(
+    mesh_dir: Option<&Path>,
+    node_name: Option<&str>,
+    policy_mode: AuthPolicyMode,
+) -> Result<(Arc<DaemonNode>, Arc<dyn AuthContextProvider>, String), String> {
+    let now = now_unix_secs();
+
+    if let (Some(dir), Some(name)) = (mesh_dir, node_name) {
+        let manifest = load_verified_manifest(dir)?;
+        let ceremony = load_ceremony(dir)?;
+        let node_cfg = load_node_config(dir, name)?;
+        let node_seed = hex_decode_32(&node_cfg.seed_hex)?;
+
+        let node = Arc::new(
+            Box::pin(spawn_daemon_node_with_policy_mode(
+                &node_cfg,
+                &ceremony,
+                manifest,
+                SpawnOptions {
+                    mdns: false,
+                    lookup: MemoryLookup::new(),
+                    uwb_cm: None,
+                    durable_dir: None,
+                    signer_backend: None,
+                    gossip_bootstrap: vec![],
+                    clock: system_clock(),
+                },
+                policy_mode,
+            ))
+            .await?,
+        );
+
+        let epoch_cid = Cid(hex_decode_32(&ceremony.genesis_epoch_cid_hex)?);
+        let kp_root =
+            DaemonKeypair::from_seed(ROOT_DID, hex_decode_32(&ceremony.root_seed_e0_hex)?);
+        let kp_self = DaemonKeypair::from_seed(node_cfg.did, node_seed);
+        let default_del = SignedDelegation::sign(
+            &kp_root,
+            DelegationBody {
+                issuer: ROOT_DID,
+                audience: node_cfg.did,
+                scope: vec![ScopeEntry {
+                    action: 1,
+                    resource_mask: u64::MAX,
+                }],
+                not_before: now.saturating_sub(60),
+                expiry: now.saturating_add(86_400),
+                parent_cid: None,
+            },
+        )
+        .map_err(|e| format!("failed to sign default guard delegation: {e}"))?;
+        let default_auth: Arc<dyn AuthContextProvider> =
+            Arc::new(StaticAuthContextProvider::new(ResolvedAuthContext {
+                binding: SessionBinding::Ed25519EndpointId(kp_self.public_key_bytes()),
+                meta: InvokeMeta::new(1, 1, Tier::Medium),
+                bundle: CapabilityBundle {
+                    chain: vec![default_del],
+                    witnesses: vec![],
+                    history_merkle_root: Some(epoch_cid),
+                    presence: None,
+                },
+                oracle_report: None,
+            }));
+        return Ok((
+            node,
+            default_auth,
+            format!("{} (did={})", node_cfg.name, node_cfg.did),
+        ));
+    }
+
+    // Zero-ceremony ephemeral local DaemonNode + StaticAuthContextProvider (no prior `enroll`).
+    let ephemeral_seed = now ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let sidecar_did: Did = 10;
+    let root_seed_e0 = derive_seed(ephemeral_seed, "ephemeral-root-e0");
+    let root_seed_e1 = derive_seed(ephemeral_seed, "ephemeral-root-e1");
+    let sidecar_seed = derive_seed(ephemeral_seed, "ephemeral-sidecar");
+    let gossip_key = derive_seed(ephemeral_seed, "ephemeral-gossip-key");
+
+    let kp_root = DaemonKeypair::from_seed(ROOT_DID, root_seed_e0);
+    let kp_next = DaemonKeypair::from_seed(ROOT_DID, root_seed_e1);
+    let kp_sidecar = DaemonKeypair::from_seed(sidecar_did, sidecar_seed);
+    let successor_commitment = compute_successor_commitment(&kp_next.public_key_bytes());
+
+    let mut manifest = RootTrustManifest::new(
+        &kp_root,
+        ROOT_TOPIC_TAG.to_vec(),
+        gossip_key,
+        successor_commitment,
+    );
+    manifest
+        .enroll(
+            &kp_root,
+            sidecar_did,
+            kp_sidecar.public_key_bytes(),
+            [DeviceRole::Presenter, DeviceRole::Actuator],
+            now.saturating_sub(60),
+        )
+        .map_err(|e| format!("failed to enroll ephemeral sidecar device: {e}"))?;
+    let verified = manifest
+        .verify()
+        .map_err(|e| format!("failed to verify ephemeral trust manifest: {e}"))?;
+
+    let (epoch_cid, epoch_header) = build_genesis_epoch(ephemeral_seed, now.saturating_sub(60));
+    let initial_state = build_initial_state(epoch_header, now);
+
+    let cfg = DaemonNodeConfig {
+        did: sidecar_did,
+        secret_seed: sidecar_seed,
+        trust_manifest: verified,
+        initial_state,
+        transport_mode: TransportMode::loopback(),
+        transport_hook: None,
+        clock: system_clock(),
+        gossip_bootstrap: vec![],
+        policy_engine: None,
+        ranging_sensor: None,
+        max_bound_rtt_ns: None,
+        session_binding_verifier: None,
+        pq_policy: PqEnforcementPolicy::default(),
+        crypto_provider: None,
+        durable_dir: None,
+        signer_backend: None,
+        gossip_key_mode: GossipKeyMode::RatchetStrict,
+    };
+
+    let node = Arc::new(
+        Box::pin(DaemonNode::spawn_with_policy_mode(cfg, policy_mode))
+            .await
+            .map_err(|e| format!("failed to spawn ephemeral DaemonNode: {e}"))?,
+    );
+
+    let default_del = SignedDelegation::sign(
+        &kp_root,
+        DelegationBody {
+            issuer: ROOT_DID,
+            audience: sidecar_did,
+            scope: vec![ScopeEntry {
+                action: 1,
+                resource_mask: u64::MAX,
+            }],
+            not_before: now.saturating_sub(60),
+            expiry: now.saturating_add(86_400),
+            parent_cid: None,
+        },
+    )
+    .map_err(|e| format!("failed to sign ephemeral guard delegation: {e}"))?;
+    let default_auth: Arc<dyn AuthContextProvider> =
+        Arc::new(StaticAuthContextProvider::new(ResolvedAuthContext {
+            binding: SessionBinding::Ed25519EndpointId(kp_sidecar.public_key_bytes()),
+            meta: InvokeMeta::new(1, 1, Tier::Medium),
+            bundle: CapabilityBundle {
+                chain: vec![default_del],
+                witnesses: vec![],
+                history_merkle_root: Some(epoch_cid),
+                presence: None,
+            },
+            oracle_report: None,
+        }));
+
+    Ok((
+        node,
+        default_auth,
+        format!("ephemeral-sidecar (did={sidecar_did})"),
+    ))
+}
+
+fn build_stdio_upstream_config(
+    server_id: &str,
+    command: String,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    allow_env: &[String],
+    explicit_env: BTreeMap<String, String>,
+) -> UpstreamStdioConfig {
+    let mut cfg = UpstreamStdioConfig::new(server_id, command);
+    cfg.args = args;
+    cfg.cwd = cwd;
+    cfg.env_policy = EnvPolicy::ScrubbedAllowlist {
+        pass_through_keys: allow_env.iter().cloned().collect::<BTreeSet<String>>(),
+        explicit_env,
+    };
+    cfg
+}
+
+/// `daemon-mesh guard wrap [OPTIONS] (-- <cmd> [args...] | --upstream-http <url> | --servers-config <path.json>)`
+#[allow(clippy::too_many_lines)]
+pub async fn cmd_guard_wrap(args: GuardWrapArgs) -> Result<(), String> {
+    let policy_mode = match &args.app_policy {
+        Some(path) => {
+            let engine = AppCedarEngine::from_file(path)
+                .map_err(|e| format!("failed to load --app-policy '{}': {e}", path.display()))?;
+            AuthPolicyMode::FastKernelWithAppCedar(Some(Arc::new(engine)))
+        }
+        None => AuthPolicyMode::default(),
+    };
+
+    let (node, default_auth, node_label) =
+        bootstrap_guard_node_and_auth(args.mesh_dir.as_deref(), args.node.as_deref(), policy_mode)
+            .await?;
+
+    let lockfile = match &args.lock_path {
+        Some(path) => Some(
+            McpLockfile::load_from_path(path)
+                .map_err(|e| format!("failed to load --lock '{}': {e}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    let mut budget_policy = SessionBudgetPolicy::default();
+    if let Some(max_calls) = args.max_calls {
+        budget_policy.max_total_calls = max_calls;
+    }
+    if let Some(max_spend) = args.max_spend_cents {
+        budget_policy.max_cumulative_spend_cents = max_spend;
+    }
+    let lease_ledger = match &args.lease_state {
+        Some(path) => Arc::new(
+            SessionLeaseLedger::open_durable(budget_policy, path)
+                .map_err(|e| format!("failed to open --lease-state '{}': {e}", path.display()))?,
+        ),
+        None => Arc::new(SessionLeaseLedger::new(budget_policy)),
+    };
+
+    let receipt_journal = match &args.receipt_log {
+        Some(path) => Arc::new(
+            CausalReceiptJournal::open(path)
+                .map_err(|e| format!("failed to open --receipt-log '{}': {e}", path.display()))?,
+        ),
+        None => Arc::new(CausalReceiptJournal::in_memory()),
+    };
+
+    let mut upstreams: BTreeMap<String, Arc<dyn UpstreamBackend>> = BTreeMap::new();
+    let mut stdio_watchers: Vec<(String, tokio::sync::watch::Receiver<u64>)> = Vec::new();
+
+    match args.upstream {
+        GuardUpstreamSource::Stdio {
+            command,
+            args: cmd_args,
+        } => {
+            validate_server_id(&args.server_id)
+                .map_err(|e| format!("invalid --server-id '{}': {e}", args.server_id))?;
+            let cfg = build_stdio_upstream_config(
+                &args.server_id,
+                command,
+                cmd_args,
+                None,
+                &args.allow_env,
+                BTreeMap::new(),
+            );
+            let client = Arc::new(
+                UpstreamStdioClient::spawn(cfg)
+                    .await
+                    .map_err(|e| format!("failed to spawn stdio upstream: {e}"))?,
+            );
+            stdio_watchers.push((args.server_id.clone(), client.tools_changed_rx()));
+            upstreams.insert(args.server_id.clone(), client);
+        }
+        GuardUpstreamSource::Http { url } => {
+            validate_server_id(&args.server_id)
+                .map_err(|e| format!("invalid --server-id '{}': {e}", args.server_id))?;
+            let cfg = parse_http_upstream_url(&args.server_id, &url, None)?;
+            let client = Arc::new(
+                UpstreamHttpClient::connect(cfg)
+                    .await
+                    .map_err(|e| format!("failed to connect HTTP upstream '{url}': {e}"))?,
+            );
+            upstreams.insert(args.server_id.clone(), client);
+        }
+        GuardUpstreamSource::ServersConfig(cfg_path) => {
+            let raw = fs::read_to_string(&cfg_path).map_err(|e| {
+                format!(
+                    "failed to read --servers-config '{}': {e}",
+                    cfg_path.display()
+                )
+            })?;
+            let parsed: ServersConfigFile = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "failed to parse --servers-config '{}': {e}",
+                    cfg_path.display()
+                )
+            })?;
+            let map = match parsed {
+                ServersConfigFile::Wrapped { servers } | ServersConfigFile::Flat(servers) => {
+                    servers
+                }
+            };
+            if map.is_empty() {
+                return Err(format!(
+                    "--servers-config '{}' defines zero upstream servers",
+                    cfg_path.display()
+                ));
+            }
+            for (sid, entry) in map {
+                validate_server_id(&sid)
+                    .map_err(|e| format!("invalid server_id '{sid}' in servers-config: {e}"))?;
+                match (entry.command, entry.url) {
+                    (Some(command), None) => {
+                        let mut merged_allow = args.allow_env.clone();
+                        merged_allow.extend(entry.allow_env);
+                        let cfg = build_stdio_upstream_config(
+                            &sid,
+                            command,
+                            entry.args,
+                            entry.cwd,
+                            &merged_allow,
+                            entry.env,
+                        );
+                        let client =
+                            Arc::new(UpstreamStdioClient::spawn(cfg).await.map_err(|e| {
+                                format!("failed to spawn stdio server '{sid}': {e}")
+                            })?);
+                        stdio_watchers.push((sid.clone(), client.tools_changed_rx()));
+                        upstreams.insert(sid, client);
+                    }
+                    (None, Some(url)) => {
+                        let cfg = parse_http_upstream_url(&sid, &url, entry.bearer_token)?;
+                        let client =
+                            Arc::new(UpstreamHttpClient::connect(cfg).await.map_err(|e| {
+                                format!("failed to connect HTTP server '{sid}': {e}")
+                            })?);
+                        upstreams.insert(sid, client);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "servers-config entry '{sid}' must specify exactly one of 'command' or 'url'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let is_stdio_downstream = args.http_listen.is_none();
+    let monitor_cfg = ReferenceMonitorConfig {
+        fail_closed_on_unpinned: lockfile.is_some(),
+        lockfile,
+        enforcement_mode: args.mode,
+        transport_medium: if is_stdio_downstream {
+            "mcp-stdio".to_owned()
+        } else {
+            "mcp-http".to_owned()
+        },
+        ..ReferenceMonitorConfig::default()
+    };
+
+    let proxy = Arc::new(
+        ReferenceMonitorProxy::new(
+            Arc::clone(&node),
+            upstreams,
+            lease_ledger,
+            receipt_journal,
+            Some(default_auth),
+            monitor_cfg,
+        )
+        .map_err(|e| format!("failed to construct ReferenceMonitorProxy: {e}"))?,
+    );
+
+    let reports = proxy
+        .reconcile_all()
+        .await
+        .map_err(|e| format!("initial upstream tool reconciliation failed: {e}"))?;
+    let verified_total: usize = reports.iter().map(|r| r.verified.len()).sum();
+    let quarantined_total: usize = reports.iter().map(|r| r.quarantined.len()).sum();
+
+    let mut watcher_handles = Vec::with_capacity(stdio_watchers.len());
+    for (sid, rx) in stdio_watchers {
+        watcher_handles.push(proxy.spawn_tools_changed_watcher(sid, rx));
+    }
+
+    if let Some(listen_raw) = args.http_listen {
+        let bind_addr: SocketAddr = listen_raw
+            .parse()
+            .map_err(|e| format!("invalid --http-listen '{listen_raw}': {e}"))?;
+        let http_cfg = HttpServerConfig {
+            bind_addr,
+            security: HttpSecurityConfig {
+                bearer_token: args.bearer_token,
+                ..HttpSecurityConfig::default()
+            },
+            ..HttpServerConfig::default()
+        };
+        let listener = bind_mcp_http_listener(&http_cfg)
+            .await
+            .map_err(|e| format!("failed to bind HTTP listener '{bind_addr}': {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read bound HTTP address: {e}"))?;
+
+        println!("=== Daemon Mesh Reference Monitor Sidecar (HTTP) ===");
+        println!("node:              {node_label}");
+        println!("mode:              {:?}", args.mode);
+        println!("listen_addr:       http://{local_addr}/mcp");
+        println!("tools_verified:    {verified_total}");
+        println!("tools_quarantined: {quarantined_total}");
+
+        if let Some(ms) = args.duration_ms {
+            tokio::select! {
+                res = serve_mcp_http(listener, Arc::clone(&proxy), http_cfg) => {
+                    res.map_err(|e| format!("MCP HTTP server error: {e}"))?;
+                }
+                _ = sleep(Duration::from_millis(ms)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        } else {
+            tokio::select! {
+                res = serve_mcp_http(listener, Arc::clone(&proxy), http_cfg) => {
+                    res.map_err(|e| format!("MCP HTTP server error: {e}"))?;
+                }
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+    } else {
+        // Strict stdio hygiene: ALL human diagnostics go strictly to stderr!
+        eprintln!(
+            "daemon-mesh guard wrap ready (node={node_label}, mode={:?}, verified={verified_total}, quarantined={quarantined_total})",
+            args.mode
+        );
+        let stdin = BufReader::new(tokio::io::stdin());
+        let stdout = tokio::io::stdout();
+        if let Some(ms) = args.duration_ms {
+            tokio::select! {
+                res = proxy.serve_io(stdin, stdout) => {
+                    res.map_err(|e| format!("MCP stdio monitor error: {e}"))?;
+                }
+                _ = sleep(Duration::from_millis(ms)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        } else {
+            tokio::select! {
+                res = proxy.serve_io(stdin, stdout) => {
+                    res.map_err(|e| format!("MCP stdio monitor error: {e}"))?;
+                }
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+    }
+
+    for handle in watcher_handles {
+        handle.abort();
+    }
+    let _ = proxy.shutdown_all().await;
+    drop(proxy);
+    if let Ok(owned_node) = Arc::try_unwrap(node) {
+        let _ = owned_node.shutdown().await;
+    }
+    Ok(())
+}
+
+fn escape_cedar_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn generate_starter_cedar_policy(
+    server_id: &str,
+    tools: &[ToolDescriptor],
+) -> Result<String, String> {
+    let mut sorted_tools: Vec<&ToolDescriptor> = tools.iter().collect();
+    sorted_tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let escaped_server = escape_cedar_str(server_id);
+    let mut src = String::from(
+        "// Auto-generated DaemonApp Cedar 4.15 starter policy pinning discovered MCP interfaces.\n",
+    );
+
+    for (idx, desc) in sorted_tools.iter().enumerate() {
+        let cid_hex = desc
+            .canonical_cid()
+            .map_err(|e| format!("failed to compute canonical CID for '{}': {e}", desc.name))?
+            .to_hex();
+        let escaped_tool = escape_cedar_str(&desc.name);
+        let safe_id: String = desc
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        src.push_str(&format!(
+            "\n@id(\"pin-{idx}-{safe_id}\")\npermit (\n  principal is DaemonApp::Agent,\n  action == DaemonApp::Action::\"Invoke\",\n  resource is DaemonApp::Tool\n)\nwhen {{\n  context.serverId == \"{escaped_server}\" &&\n  context.toolName == \"{escaped_tool}\" &&\n  context.interfaceCid == \"{cid_hex}\"\n}};\n"
+        ));
+    }
+
+    src.push_str(
+        "\n@id(\"forbid-tainted-open-world-confinement\")\nforbid (\n  principal is DaemonApp::Agent,\n  action == DaemonApp::Action::\"Invoke\",\n  resource is DaemonApp::Tool\n)\nwhen {\n  context.sessionTainted && context.openWorldHint\n};\n",
+    );
+
+    AppCedarEngine::check_schema_valid(&src)
+        .map_err(|e| format!("generated starter Cedar policy failed schema validation: {e}"))?;
+    Ok(src)
+}
+
+/// `daemon-mesh guard pin [OPTIONS] (-- <cmd> [args...] | --upstream-http <url>)`
+pub async fn cmd_guard_pin(args: GuardPinArgs) -> Result<(), String> {
+    validate_server_id(&args.server_id)
+        .map_err(|e| format!("invalid --server-id '{}': {e}", args.server_id))?;
+
+    let backend: Arc<dyn UpstreamBackend> = match args.upstream {
+        GuardUpstreamSource::Stdio {
+            command,
+            args: cmd_args,
+        } => {
+            let cfg = build_stdio_upstream_config(
+                &args.server_id,
+                command,
+                cmd_args,
+                None,
+                &args.allow_env,
+                BTreeMap::new(),
+            );
+            Arc::new(
+                UpstreamStdioClient::spawn(cfg)
+                    .await
+                    .map_err(|e| format!("failed to spawn stdio upstream for pin: {e}"))?,
+            )
+        }
+        GuardUpstreamSource::Http { url } => {
+            let cfg = parse_http_upstream_url(&args.server_id, &url, args.bearer_token)?;
+            Arc::new(
+                UpstreamHttpClient::connect(cfg)
+                    .await
+                    .map_err(|e| format!("failed to connect HTTP upstream '{url}' for pin: {e}"))?,
+            )
+        }
+        GuardUpstreamSource::ServersConfig(_) => {
+            return Err("`guard pin` accepts `-- <cmd>` or `--upstream-http <url>`".to_owned());
+        }
+    };
+
+    let tools = backend
+        .list_tools()
+        .await
+        .map_err(|e| format!("upstream tools/list failed: {e}"))?;
+    let _ = backend.shutdown().await;
+
+    let limits = SchemaLimits::default();
+    for desc in &tools {
+        desc.validate()
+            .map_err(|e| format!("invalid tool descriptor '{}': {e}", desc.name))?;
+        validate_json_schema_definition(&desc.input_schema, limits)
+            .map_err(|e| format!("invalid inputSchema for tool '{}': {e}", desc.name))?;
+        if let Some(ref out_schema) = desc.output_schema {
+            validate_json_schema_definition(out_schema, limits)
+                .map_err(|e| format!("invalid outputSchema for tool '{}': {e}", desc.name))?;
+        }
+    }
+
+    let lockfile = McpLockfile::from_discovered(&args.server_id, &tools)
+        .map_err(|e| format!("failed to build McpLockfile: {e}"))?;
+    lockfile.save_to_path(&args.lock_path).map_err(|e| {
+        format!(
+            "failed to save lockfile '{}': {e}",
+            args.lock_path.display()
+        )
+    })?;
+
+    if let Some(ref policy_path) = args.policy_out {
+        let cedar_src = generate_starter_cedar_policy(&args.server_id, &tools)?;
+        if let Some(parent) = policy_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create policy output directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        fs::write(policy_path, cedar_src).map_err(|e| {
+            format!(
+                "failed to write --policy-out '{}': {e}",
+                policy_path.display()
+            )
+        })?;
+    }
+
+    println!("=== Daemon Mesh MCP Interface Pin Complete ===");
+    println!("server_id:     {}", args.server_id);
+    println!("pinned_tools:  {}", tools.len());
+    println!("lockfile:      {}", args.lock_path.display());
+    if let Some(ref policy_path) = args.policy_out {
+        println!("policy_out:    {}", policy_path.display());
+    }
+    Ok(())
+}
+
+/// `daemon-mesh guard init --client <claude-desktop|cursor|claude-code|vscode|zed> --name <server-name> ... -- <cmd> [args...]`
+pub fn cmd_guard_init(args: GuardInitArgs) -> Result<(), String> {
+    validate_server_id(&args.name).map_err(|e| format!("invalid --name '{}': {e}", args.name))?;
+    if args.command.trim().is_empty() {
+        return Err("command after `--` must not be empty".to_owned());
+    }
+
+    let raw_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable path: {e}"))?;
+    let abs_exe = fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let exe_str = abs_exe.to_string_lossy().into_owned();
+
+    let mut wrap_args = vec![
+        "guard".to_owned(),
+        "wrap".to_owned(),
+        "--server-id".to_owned(),
+        args.name.clone(),
+    ];
+    if let Some(ref lock) = args.lock_path {
+        wrap_args.push("--lock".to_owned());
+        wrap_args.push(lock.to_string_lossy().into_owned());
+    }
+    if let Some(ref policy) = args.app_policy {
+        wrap_args.push("--app-policy".to_owned());
+        wrap_args.push(policy.to_string_lossy().into_owned());
+    }
+    if let Some(mode) = args.mode {
+        wrap_args.push("--mode".to_owned());
+        wrap_args.push(match mode {
+            EnforcementMode::Enforce => "enforce".to_owned(),
+            EnforcementMode::Audit => "audit".to_owned(),
+        });
+    }
+    for var in &args.allow_env {
+        wrap_args.push("--allow-env".to_owned());
+        wrap_args.push(var.clone());
+    }
+    wrap_args.push("--".to_owned());
+    wrap_args.push(args.command);
+    wrap_args.extend(args.command_args);
+
+    let config_json = match args.client {
+        GuardInitClient::ClaudeDesktop | GuardInitClient::Cursor | GuardInitClient::ClaudeCode => {
+            json!({
+                "mcpServers": {
+                    args.name: {
+                        "command": exe_str,
+                        "args": wrap_args
+                    }
+                }
+            })
+        }
+        GuardInitClient::VsCode => json!({
+            "servers": {
+                args.name: {
+                    "type": "stdio",
+                    "command": exe_str,
+                    "args": wrap_args
+                }
+            }
+        }),
+        GuardInitClient::Zed => json!({
+            "context_servers": {
+                args.name: {
+                    "command": exe_str,
+                    "args": wrap_args,
+                    "env": {}
+                }
+            }
+        }),
+    };
+
+    let formatted = serde_json::to_string_pretty(&config_json)
+        .map_err(|e| format!("failed to serialize host configuration JSON: {e}"))?;
+    println!("{formatted}");
+    Ok(())
+}
+
+/// `daemon-mesh guard verify-log --receipt-log <path>`
+pub fn cmd_guard_verify_log(args: GuardVerifyLogArgs) -> Result<(), String> {
+    if !args.receipt_log.is_file() {
+        return Err(format!(
+            "receipt journal file not found: '{}'",
+            args.receipt_log.display()
+        ));
+    }
+    let report = CausalReceiptJournal::verify_file(&args.receipt_log)
+        .map_err(|e| format!("receipt journal verification failed: {e}"))?;
+
+    println!("=== Daemon Mesh Causal Receipt Journal Verification ===");
+    println!("receipt_log:               {}", args.receipt_log.display());
+    println!("entries:                   {}", report.entry_count);
+    println!("tip_seq:                   {}", report.tip_seq);
+    println!(
+        "tip_chain_hash:            {}",
+        hex_encode(&report.tip_chain_hash)
+    );
+    println!("torn_tail_bytes_truncated: {}", report.torn_tail_bytes);
+    println!("status:                    VERIFIED");
     Ok(())
 }
 

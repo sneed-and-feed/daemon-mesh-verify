@@ -607,6 +607,10 @@ impl ReferenceMonitorProxy {
             Ok(nonce_opt) => nonce_opt,
             Err(msg) => return jsonrpc_err(id, -32602, msg),
         };
+        let state_progress_digest = match extract_state_progress_digest(caller_meta.as_ref()) {
+            Ok(digest_opt) => digest_opt,
+            Err(msg) => return jsonrpc_err(id, -32602, msg),
+        };
 
         let auth_ctx = match self.resolve_auth_context(inline_mesh_val, &qualified_name, &arguments)
         {
@@ -614,7 +618,18 @@ impl ReferenceMonitorProxy {
             Err(msg) => return jsonrpc_err(id, -32602, msg),
         };
 
-        // Compute canonical request digest for causal receipt binding (Invariant I6).
+        // Compute canonical request and arguments digests for causal receipt binding (I6)
+        // and Invariant I7 behavioral continuity fingerprinting.
+        let args_cid = match canonical_json_cid(&arguments) {
+            Ok(cid) => cid,
+            Err(err) => {
+                return jsonrpc_err(
+                    id,
+                    -32602,
+                    format!("failed to canonicalize tools/call arguments payload: {err}"),
+                );
+            }
+        };
         let request_envelope = json!({
             "name": qualified_name,
             "arguments": arguments
@@ -1007,6 +1022,8 @@ impl ReferenceMonitorProxy {
             declassified_by_policy,
             lease_nonce,
             explicit_sensitivity: None,
+            args_cid: Some(args_cid),
+            state_progress_digest,
         };
 
         let active_lease = match self.lease_ledger.reserve(&lease_req) {
@@ -1614,6 +1631,18 @@ fn extract_explicit_lease_nonce(meta: Option<&Value>) -> Result<Option<Cid>, Str
     Ok(Some(Cid(bytes)))
 }
 
+fn extract_state_progress_digest(meta: Option<&Value>) -> Result<Option<Cid>, String> {
+    let Some(hex_str) = meta
+        .and_then(|m| m.get("daemonMesh/stateProgressDigestHex"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let bytes = decode_hex_32(hex_str)
+        .map_err(|e| format!("invalid _meta['daemonMesh/stateProgressDigestHex']: {e}"))?;
+    Ok(Some(Cid(bytes)))
+}
+
 fn derive_lease_nonce(server_id: &str, tool_name: &str, request_id: u64) -> Cid {
     let mut preimage = Vec::with_capacity(server_id.len() + tool_name.len() + 16);
     preimage.extend_from_slice(&(server_id.len() as u32).to_be_bytes());
@@ -1629,6 +1658,7 @@ fn sanitize_forward_meta(meta: Option<Value>) -> Option<Value> {
     if let Some(obj) = val.as_object_mut() {
         obj.remove("_mesh");
         obj.remove("daemonMesh/leaseNonceHex");
+        obj.remove("daemonMesh/stateProgressDigestHex");
         if obj.is_empty() {
             return None;
         }
@@ -3445,6 +3475,246 @@ when {
         drop(proxy_strict);
         drop(proxy_opt_in);
         srv_task.abort();
+        Arc::try_unwrap(node)
+            .expect("unique node")
+            .shutdown()
+            .await
+            .expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_reference_monitor_enforces_i7_cyclic_thrash_and_morse_spend_with_dmr1_journal() {
+        use crate::continuity_guard::MorseSpendGateConfig;
+
+        let fx = GuardTestHarness::new(0xC7);
+        let node = fx.spawn_guard_node(None).await;
+
+        let read_a = ToolDescriptor {
+            name: "read_a".to_owned(),
+            title: None,
+            description: "Read A".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"]
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                title: None,
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            },
+            icons: Vec::new(),
+        };
+        let read_b = ToolDescriptor {
+            name: "read_b".to_owned(),
+            title: None,
+            description: "Read B".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"]
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                title: None,
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            },
+            icons: Vec::new(),
+        };
+        let pay_item = ToolDescriptor {
+            name: "pay_item".to_owned(),
+            title: None,
+            description: "Pay Item".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "amountCents": { "type": "integer", "minimum": 0 } },
+                "required": ["amountCents"]
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                title: None,
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(false),
+                open_world_hint: Some(false),
+            },
+            icons: Vec::new(),
+        };
+
+        let upstream = Arc::new(MockUpstream::new(
+            "i7_srv",
+            ProtocolEra::Stateful2025_11_25,
+            vec![read_a, read_b, pay_item],
+        ));
+        let mut upstreams: BTreeMap<String, Arc<dyn UpstreamBackend>> = BTreeMap::new();
+        upstreams.insert("i7_srv".to_owned(), upstream.clone());
+
+        let policy = SessionBudgetPolicy {
+            max_cyclic_thrash_repeats: Some(2),
+            morse_spend_gate: Some(MorseSpendGateConfig {
+                chi2_integer_ratio: 4,
+                min_baseline_delta: 100,
+                ewma_shift: 3,
+                enforce_pending_hold: true,
+                initial_baseline_spend: None,
+            }),
+            ..SessionBudgetPolicy::default()
+        };
+        let ledger = Arc::new(SessionLeaseLedger::new(policy));
+
+        let journal_path = std::env::temp_dir().join(format!(
+            "mesh_guard_i7_e2e_{}_{}.dmr1",
+            std::process::id(),
+            fx.salt
+        ));
+        let _ = std::fs::remove_file(&journal_path);
+        let journal = Arc::new(CausalReceiptJournal::open(&journal_path).expect("open dmr1"));
+
+        let mut cfg = ReferenceMonitorConfig::default();
+        cfg.amount_param_keys
+            .insert("pay_item".to_owned(), "amountCents".to_owned());
+
+        let proxy = ReferenceMonitorProxy::new(
+            Arc::clone(&node),
+            upstreams,
+            Arc::clone(&ledger),
+            Arc::clone(&journal),
+            Some(default_auth_provider(&fx)),
+            cfg,
+        )
+        .expect("construct monitor");
+        proxy.reconcile_all().await.expect("reconcile");
+
+        // 1) Drive a period-2 read-only thrash loop: A -> B -> A -> B -> A -> B.
+        let seq = [
+            ("read_a", "k1"),
+            ("read_b", "k2"),
+            ("read_a", "k1"),
+            ("read_b", "k2"),
+            ("read_a", "k1"),
+        ];
+        for (idx, (tool, key)) in seq.iter().enumerate() {
+            let resp = proxy
+                .handle_jsonrpc_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": { "key": key } }
+                }))
+                .await
+                .expect("jsonrpc resp");
+            assert_eq!(resp["result"]["_meta"]["outcome"], "permit");
+        }
+        assert_eq!(upstream.calls(), 5);
+
+        // 6th call completes 3rd consecutive (A, B) zero-sink cycle -> quarantined BEFORE upstream!
+        let blocked = proxy
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "read_b", "arguments": { "key": "k2" } }
+            }))
+            .await
+            .expect("blocked thrash resp");
+        assert_eq!(blocked["result"]["isError"], true);
+        assert_eq!(blocked["result"]["_meta"]["outcome"], "lease-denied");
+        let err_text = blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            err_text.contains("cyclic-thrash-quarantined"),
+            "expected cyclic-thrash-quarantined diagnostic, got: {err_text}"
+        );
+        assert_eq!(
+            upstream.calls(),
+            5,
+            "quarantined thrash call must never reach upstream"
+        );
+
+        // 2) Supplying a progressing stateProgressDigestHex breaks the cycle cleanly.
+        let progress_cid = blake3_cid(b"i7-test-progress", b"cursor-2");
+        let resumed = proxy
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_b",
+                    "arguments": { "key": "k2" },
+                    "_meta": { "daemonMesh/stateProgressDigestHex": progress_cid.to_hex() }
+                }
+            }))
+            .await
+            .expect("progressing resp");
+        assert_eq!(resumed["result"]["_meta"]["outcome"], "permit");
+        assert_eq!(upstream.calls(), 6);
+
+        // 3) IntegerMorseSpendGate defers sudden spend jump and allows sustained step confirmation.
+        for (id, cents) in [(8, 100), (9, 105)] {
+            let r = proxy
+                .handle_jsonrpc_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "pay_item", "arguments": { "amountCents": cents } }
+                }))
+                .await
+                .expect("nominal pay");
+            assert_eq!(r["result"]["_meta"]["outcome"], "permit");
+        }
+        assert_eq!(upstream.calls(), 8);
+
+        let deferred = proxy
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "pay_item", "arguments": { "amountCents": 40_000 } }
+            }))
+            .await
+            .expect("deferred spike");
+        assert_eq!(deferred["result"]["isError"], true);
+        assert_eq!(deferred["result"]["_meta"]["outcome"], "lease-denied");
+        let defer_text = deferred["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            defer_text.contains("morse-spend-impulse-deferred"),
+            "expected morse-spend-impulse-deferred diagnostic, got: {defer_text}"
+        );
+        assert_eq!(upstream.calls(), 8);
+
+        // Follow-up at 110 rejects the isolated 40_000 spike and executes cleanly.
+        let recovered = proxy
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "pay_item", "arguments": { "amountCents": 110 } }
+            }))
+            .await
+            .expect("recovered pay");
+        assert_eq!(recovered["result"]["_meta"]["outcome"], "permit");
+        assert_eq!(upstream.calls(), 9);
+
+        // 4) Verify on-disk DMR1 CausalReceiptJournal hash chain integrity and LeaseDenied records.
+        let records = journal.read_all().expect("read journal");
+        assert_eq!(records.len(), 11);
+        assert_eq!(records[5].record.outcome, ReceiptOutcomeKind::LeaseDenied);
+        assert_eq!(records[9].record.outcome, ReceiptOutcomeKind::LeaseDenied);
+
+        let report = CausalReceiptJournal::verify_file(&journal_path).expect("verify dmr1 file");
+        assert_eq!(report.entry_count, 11);
+
+        let _ = std::fs::remove_file(&journal_path);
+        drop(proxy);
         Arc::try_unwrap(node)
             .expect("unique node")
             .shutdown()

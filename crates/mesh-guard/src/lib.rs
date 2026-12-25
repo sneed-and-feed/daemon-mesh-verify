@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod a2a_proxy;
+pub mod continuity_guard;
 pub mod descriptor_pin;
 pub mod http_transport;
 pub mod lease_ledger;
@@ -38,6 +39,13 @@ use thiserror::Error;
 use tracing::debug;
 
 pub use a2a_proxy::{A2aGuardProxy, A2aProxyOutcome};
+pub use continuity_guard::{
+    CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector,
+    DEFAULT_MORSE_CHI2_INTEGER_RATIO, DEFAULT_MORSE_EWMA_SHIFT, DEFAULT_MORSE_MIN_BASELINE_DELTA,
+    DOMAIN_CONTINUITY_DEFAULT_ARGS, DOMAIN_CONTINUITY_TOOL_ID, IntegerMorseSpendGate,
+    InvocationFingerprint, MAX_THRASH_PERIOD_K, MorseSpendGateConfig, MorseSpendStatus,
+    MorseSpendVerdict, discrete_morse_product_i128, is_strict_morse_extremum, tool_name_cid,
+};
 pub use descriptor_pin::{
     AnnotationOverrides, DOMAIN_MCP_TOOL_DESCRIPTOR, DescriptorRegistry, EffectiveAnnotations,
     LOCKFILE_SCHEMA_VERSION, MAX_SERVER_ID_LEN, MAX_TOOL_NAME_LEN, MULTI_SERVER_SEPARATOR,

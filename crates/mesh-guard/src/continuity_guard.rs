@@ -507,6 +507,13 @@ impl IntegerMorseSpendGate {
             return MorseSpendVerdict::PreAuthorized { value: spend_units };
         }
 
+        let effective_ewma = i128::from(
+            self.ewma_abs_delta
+                .max(self.config.min_baseline_delta.max(1)),
+        );
+        let ratio = i128::from(self.config.chi2_integer_ratio.max(1));
+        let threshold_delta = ratio.saturating_mul(effective_ewma);
+
         if let Some(pending_v) = self.pending_value.take() {
             let s_prev = self.last_accepted;
             let s_curr = pending_v;
@@ -519,8 +526,11 @@ impl IntegerMorseSpendGate {
             let same_dir =
                 (i128::from(s_next) - i128::from(s_prev)).saturating_mul(delta_minus) > 0;
 
-            if i_morse > 0 && (!same_dir || return_diff < step_diff) {
-                // Strict local extremum returning toward or past pre-impulse baseline.
+            if i_morse > 0
+                && return_diff <= threshold_delta
+                && (!same_dir || return_diff < step_diff)
+            {
+                // Strict local extremum returning within threshold of pre-impulse baseline.
                 self.status = MorseSpendStatus::ImpulseRejected;
                 self.total_rejected_impulses = self.total_rejected_impulses.saturating_add(1);
                 self.last_accepted = s_next;
@@ -532,8 +542,8 @@ impl IntegerMorseSpendGate {
                 };
             }
 
-            if same_dir && step_diff <= return_diff {
-                // Sustained step plateau or monotone continuation in impulse direction.
+            if same_dir && step_diff <= threshold_delta && step_diff <= return_diff {
+                // Sustained step plateau or bounded confirmation in the impulse direction.
                 self.status = MorseSpendStatus::StepConfirmed;
                 self.total_confirmed_steps = self.total_confirmed_steps.saturating_add(1);
                 self.last_accepted = s_next;
@@ -544,7 +554,19 @@ impl IntegerMorseSpendGate {
                 };
             }
 
-            // Degenerate neutral fallback.
+            if return_diff > threshold_delta {
+                // Unconfirmed bipolar flip or escalating jump: re-arm PendingImpulse on `s_next`
+                // while holding `last_accepted = s_prev` unchanged.
+                self.pending_value = Some(s_next);
+                self.status = MorseSpendStatus::PendingImpulse;
+                return MorseSpendVerdict::PendingImpulse {
+                    proposed: s_next,
+                    baseline: s_prev,
+                    threshold_delta,
+                };
+            }
+
+            // Within nominal threshold of `s_prev`.
             self.status = MorseSpendStatus::Nominal;
             self.last_accepted = s_next;
             self.update_ewma(return_diff);
@@ -555,12 +577,6 @@ impl IntegerMorseSpendGate {
         }
 
         let abs_delta = (i128::from(spend_units) - i128::from(self.last_accepted)).abs();
-        let effective_ewma = i128::from(
-            self.ewma_abs_delta
-                .max(self.config.min_baseline_delta.max(1)),
-        );
-        let ratio = i128::from(self.config.chi2_integer_ratio.max(1));
-        let threshold_delta = ratio.saturating_mul(effective_ewma);
 
         if abs_delta > threshold_delta {
             self.pending_value = Some(spend_units);
@@ -887,12 +903,98 @@ mod tests {
                 ..
             }
         ));
-        // Return to i64::MIN -> ImpulseRejected, no overflow.
+        // Bipolar flip to i64::MIN exceeds threshold from baseline 0 -> re-arms PendingImpulse, no overflow.
         assert!(matches!(
             gate.evaluate(i64::MIN, false),
+            MorseSpendVerdict::PendingImpulse {
+                proposed: i64::MIN,
+                baseline: 0,
+                ..
+            }
+        ));
+        assert_eq!(gate.last_accepted(), Some(0));
+        // Returning to baseline 0 resolves ImpulseRejected cleanly with no overflow.
+        assert!(matches!(
+            gate.evaluate(0, false),
             MorseSpendVerdict::ImpulseRejected {
-                rejected_value: i64::MAX,
-                recovered_value: i64::MIN,
+                rejected_value: i64::MIN,
+                recovered_value: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn morse_spend_gate_blocks_bipolar_and_prime_then_mega_spike_bypasses() {
+        // Repro A (bipolar glitch): baseline 1_000 (threshold = 400) -> 100 -> 1_000_000.
+        let mut gate_bipolar = IntegerMorseSpendGate::new(MorseSpendGateConfig {
+            chi2_integer_ratio: 4,
+            min_baseline_delta: 100,
+            ewma_shift: 3,
+            enforce_pending_hold: true,
+            initial_baseline_spend: Some(1_000),
+        });
+        assert!(matches!(
+            gate_bipolar.evaluate(100, false),
+            MorseSpendVerdict::PendingImpulse {
+                proposed: 100,
+                baseline: 1_000,
+                ..
+            }
+        ));
+        // Opposite-direction mega-spike MUST NOT resolve as ImpulseRejected; must re-arm PendingImpulse.
+        assert!(matches!(
+            gate_bipolar.evaluate(1_000_000, false),
+            MorseSpendVerdict::PendingImpulse {
+                proposed: 1_000_000,
+                baseline: 1_000,
+                ..
+            }
+        ));
+        assert_eq!(gate_bipolar.last_accepted(), Some(1_000));
+        assert_eq!(gate_bipolar.pending_value(), Some(1_000_000));
+        // Returning within threshold of baseline 1_000 rejects the unconfirmed 1_000_000 impulse.
+        assert!(matches!(
+            gate_bipolar.evaluate(1_050, false),
+            MorseSpendVerdict::ImpulseRejected {
+                rejected_value: 1_000_000,
+                recovered_value: 1_050,
+                ..
+            }
+        ));
+
+        // Repro B (prime-then-mega-spike): baseline 100 (threshold = 400) -> 600 -> 1_000_000.
+        let mut gate_escalate = IntegerMorseSpendGate::new(MorseSpendGateConfig {
+            chi2_integer_ratio: 4,
+            min_baseline_delta: 100,
+            ewma_shift: 3,
+            enforce_pending_hold: true,
+            initial_baseline_spend: Some(100),
+        });
+        assert!(matches!(
+            gate_escalate.evaluate(600, false),
+            MorseSpendVerdict::PendingImpulse {
+                proposed: 600,
+                baseline: 100,
+                ..
+            }
+        ));
+        // Escalating jump (`step_diff = 999_400 > 400`) MUST NOT confirm StepConfirmed; must re-arm.
+        assert!(matches!(
+            gate_escalate.evaluate(1_000_000, false),
+            MorseSpendVerdict::PendingImpulse {
+                proposed: 1_000_000,
+                baseline: 100,
+                ..
+            }
+        ));
+        assert_eq!(gate_escalate.last_accepted(), Some(100));
+        assert_eq!(gate_escalate.pending_value(), Some(1_000_000));
+        // Only a second call within threshold of 1_000_000 confirms the sustained step.
+        assert!(matches!(
+            gate_escalate.evaluate(1_000_000, false),
+            MorseSpendVerdict::StepConfirmed {
+                confirmed_value: 1_000_000,
                 ..
             }
         ));

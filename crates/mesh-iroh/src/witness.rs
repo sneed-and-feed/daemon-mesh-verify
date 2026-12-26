@@ -207,6 +207,13 @@ pub const DEFAULT_MORSE_RANGE_DT_MS: u64 = 100;
 /// Default upper cap on inter-arrival `dt_ms` scaling (`500 ms`).
 pub const DEFAULT_MORSE_RANGE_MAX_DT_MS: u64 = 500;
 
+/// Default maximum number of distinct peer `EndpointId`s retained in [`MorseFilteredRangingSensor`].
+pub const DEFAULT_MORSE_RANGE_MAX_TRACKED_PEERS: usize = 256;
+
+const fn default_morse_range_max_tracked_peers() -> usize {
+    DEFAULT_MORSE_RANGE_MAX_TRACKED_PEERS
+}
+
 /// Pure-integer 3-point discrete Morse product `I_Morse = (d_curr - d_prev) * (d_curr - d_next)`
 /// over `u32` centimeter samples evaluated in `i128` intermediates (mathematically overflow-free).
 #[must_use]
@@ -233,6 +240,10 @@ pub struct IntegerMorseRangeConfig {
     /// When `true` (strict 2-sample confirmation mode), a `PendingImpulse` sample fails closed
     /// with `WitnessError::Unavailable("morse-pending-impulse-confirmation")`.
     pub strict_confirmation: bool,
+    /// Maximum number of distinct `EndpointId`s tracked simultaneously (clamped `>= 1`;
+    /// evicts least-recently-updated peer deterministically when full).
+    #[serde(default = "default_morse_range_max_tracked_peers")]
+    pub max_tracked_peers: usize,
 }
 
 impl Default for IntegerMorseRangeConfig {
@@ -243,6 +254,7 @@ impl Default for IntegerMorseRangeConfig {
             default_dt_ms: DEFAULT_MORSE_RANGE_DT_MS,
             max_dt_ms: DEFAULT_MORSE_RANGE_MAX_DT_MS,
             strict_confirmation: false,
+            max_tracked_peers: DEFAULT_MORSE_RANGE_MAX_TRACKED_PEERS,
         }
     }
 }
@@ -275,7 +287,7 @@ pub enum MorseRangeRegime {
     /// Follow-up sample confirmed a sustained physical approach/departure step maneuver.
     StepManeuver,
     /// 3-point discrete Morse product `(d_t - d_{t-1}) * (d_t - d_{t+1}) > 0` rejected an
-    /// isolated 1-shot NLOS multipath spike returning toward the prior baseline.
+    /// isolated 1-shot NLOS multipath spike returning within threshold of the prior baseline.
     GlintRejected,
 }
 
@@ -312,6 +324,9 @@ impl IntegerMorseRangeState {
             return Ok((sample_cm, MorseRangeRegime::Nominal));
         }
 
+        let threshold = config.scaled_threshold_cm(dt_ms);
+        let threshold_i128 = i128::from(threshold);
+
         if let Some(d_t) = self.pending_cm.take() {
             let d_tm1 = self.validated_cm;
             let d_tp1 = sample_cm;
@@ -324,18 +339,35 @@ impl IntegerMorseRangeState {
             let step_diff = (i128::from(d_tp1) - i128::from(d_t)).abs();
             let same_dir = (i128::from(d_tp1) - i128::from(d_tm1)) * delta_minus > 0;
 
-            if i_morse > 0 && (!same_dir || return_diff < step_diff) {
+            if i_morse > 0
+                && return_diff <= threshold_i128
+                && (!same_dir || return_diff < step_diff)
+            {
                 self.regime = MorseRangeRegime::GlintRejected;
                 self.total_glints_rejected = self.total_glints_rejected.saturating_add(1);
                 self.validated_cm = d_tp1;
                 return Ok((d_tp1, MorseRangeRegime::GlintRejected));
             }
 
-            if same_dir && step_diff <= return_diff {
+            if same_dir && step_diff <= threshold_i128 && step_diff <= return_diff {
                 self.regime = MorseRangeRegime::StepManeuver;
                 self.total_step_maneuvers = self.total_step_maneuvers.saturating_add(1);
                 self.validated_cm = d_tp1;
                 return Ok((d_tp1, MorseRangeRegime::StepManeuver));
+            }
+
+            if return_diff > threshold_i128 {
+                // Unconfirmed bipolar glitch or escalating jump: re-arm PendingImpulse on `d_tp1`
+                // while holding `validated_cm = d_tm1` unchanged.
+                self.pending_cm = Some(d_tp1);
+                self.pending_dt_ms = dt_ms;
+                self.regime = MorseRangeRegime::PendingImpulse;
+                if config.strict_confirmation {
+                    return Err(WitnessError::Unavailable(
+                        "morse-pending-impulse-confirmation".to_owned(),
+                    ));
+                }
+                return Ok((self.validated_cm, MorseRangeRegime::PendingImpulse));
             }
 
             self.regime = MorseRangeRegime::Nominal;
@@ -344,7 +376,6 @@ impl IntegerMorseRangeState {
         }
 
         let abs_delta = u64::from(sample_cm.abs_diff(self.validated_cm));
-        let threshold = config.scaled_threshold_cm(dt_ms);
 
         if abs_delta > threshold {
             self.pending_cm = Some(sample_cm);
@@ -364,19 +395,106 @@ impl IntegerMorseRangeState {
     }
 }
 
+#[derive(Debug, Default)]
+struct MorseRangePeerTable {
+    states: BTreeMap<EndpointId, (u64, IntegerMorseRangeState)>,
+    lru_order: BTreeMap<u64, EndpointId>,
+    next_seq: u64,
+}
+
+impl MorseRangePeerTable {
+    const fn new() -> Self {
+        Self {
+            states: BTreeMap::new(),
+            lru_order: BTreeMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        if self.next_seq == u64::MAX {
+            // Compact sequence numbers deterministically in LRU order to prevent wraparound.
+            let ordered_peers: Vec<EndpointId> = self.lru_order.values().copied().collect();
+            self.lru_order.clear();
+            let mut next = 0u64;
+            for peer in ordered_peers {
+                if let Some((slot_seq, _)) = self.states.get_mut(&peer) {
+                    *slot_seq = next;
+                    self.lru_order.insert(next, peer);
+                    next += 1;
+                }
+            }
+            self.next_seq = next;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn touch_or_insert_mut(
+        &mut self,
+        peer: EndpointId,
+        max_peers: usize,
+    ) -> &mut IntegerMorseRangeState {
+        let cap = max_peers.max(1);
+        let new_seq = self.alloc_seq();
+
+        if let Some((old_seq, _)) = self.states.get(&peer).copied() {
+            self.lru_order.remove(&old_seq);
+            self.lru_order.insert(new_seq, peer);
+            let entry = self
+                .states
+                .get_mut(&peer)
+                .expect("peer verified present in states map");
+            entry.0 = new_seq;
+            return &mut entry.1;
+        }
+
+        while self.states.len() >= cap {
+            if let Some((_, oldest_peer)) = self.lru_order.pop_first() {
+                self.states.remove(&oldest_peer);
+            } else {
+                break;
+            }
+        }
+
+        self.lru_order.insert(new_seq, peer);
+        let entry = self
+            .states
+            .entry(peer)
+            .or_insert((new_seq, IntegerMorseRangeState::default()));
+        &mut entry.1
+    }
+
+    fn get(&self, peer: &EndpointId) -> Option<IntegerMorseRangeState> {
+        self.states.get(peer).map(|(_, st)| *st)
+    }
+
+    fn remove(&mut self, peer: &EndpointId) {
+        if let Some((seq, _)) = self.states.remove(peer) {
+            self.lru_order.remove(&seq);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.states.len()
+    }
+}
+
 /// Pure-integer `#![forbid(unsafe_code)]` [`RangingSensor`] decorator implementing 3-sample
 /// discrete Morse extremum quarantine `(d_t - d_{t-1}) * (d_t - d_{t+1}) > 0` per peer
-/// `EndpointId` (backed strictly by `BTreeMap`).
+/// `EndpointId` (backed strictly by bounded `BTreeMap` LRU storage).
 ///
-/// Rejects isolated 1-shot NLOS multipath spikes (`+80..260 cm`) by holding the prior
-/// validated distance across 1-sample `PendingImpulse` deferral (or returning
-/// `WitnessError::Unavailable("morse-pending-impulse-confirmation")` in strict confirmation
-/// mode), while passing sustained physical approach/departure (`StepManeuver`).
+/// Rejects isolated 1-shot NLOS multipath spikes (`+80..260 cm`) and unconfirmed bipolar/
+/// escalating glitches by holding the prior validated distance across `PendingImpulse`
+/// deferral (or returning `WitnessError::Unavailable("morse-pending-impulse-confirmation")`
+/// in strict confirmation mode), while passing sustained physical approach/departure
+/// (`StepManeuver`).
 #[derive(Debug)]
 pub struct MorseFilteredRangingSensor<S: RangingSensor> {
     inner: S,
     config: IntegerMorseRangeConfig,
-    states: Mutex<BTreeMap<EndpointId, IntegerMorseRangeState>>,
+    peers: Mutex<MorseRangePeerTable>,
 }
 
 impl<S: RangingSensor> MorseFilteredRangingSensor<S> {
@@ -386,7 +504,7 @@ impl<S: RangingSensor> MorseFilteredRangingSensor<S> {
         Self {
             inner,
             config,
-            states: Mutex::new(BTreeMap::new()),
+            peers: Mutex::new(MorseRangePeerTable::new()),
         }
     }
 
@@ -408,19 +526,22 @@ impl<S: RangingSensor> MorseFilteredRangingSensor<S> {
         self.config
     }
 
-    /// Inspect a snapshot of the per-peer [`IntegerMorseRangeState`], if initialized.
+    /// Current number of peers tracked in the bounded LRU table (`<= max_tracked_peers.max(1)`).
+    #[must_use]
+    pub fn tracked_peer_count(&self) -> usize {
+        self.peers.lock().map(|t| t.len()).unwrap_or(0)
+    }
+
+    /// Inspect a snapshot of the per-peer [`IntegerMorseRangeState`], if currently tracked.
     #[must_use]
     pub fn peer_state(&self, peer: &EndpointId) -> Option<IntegerMorseRangeState> {
-        self.states
-            .lock()
-            .ok()
-            .and_then(|map| map.get(peer).copied())
+        self.peers.lock().ok().and_then(|table| table.get(peer))
     }
 
     /// Clear tracked Morse state for `peer`.
     pub fn reset_peer(&self, peer: &EndpointId) {
-        if let Ok(mut map) = self.states.lock() {
-            map.remove(peer);
+        if let Ok(mut table) = self.peers.lock() {
+            table.remove(peer);
         }
     }
 
@@ -432,10 +553,10 @@ impl<S: RangingSensor> MorseFilteredRangingSensor<S> {
         dt_ms: u64,
     ) -> Result<u32, WitnessError> {
         let raw_cm = self.inner.measure_distance_cm(peer)?;
-        let mut states = self.states.lock().map_err(|_| {
+        let mut table = self.peers.lock().map_err(|_| {
             WitnessError::Unavailable("morse-ranging-state-lock-poisoned".to_owned())
         })?;
-        let entry = states.entry(peer).or_default();
+        let entry = table.touch_or_insert_mut(peer, self.config.max_tracked_peers);
         let (filtered_cm, _regime) = entry.step(raw_cm, dt_ms, &self.config)?;
         Ok(filtered_cm)
     }
@@ -1710,5 +1831,137 @@ mod tests {
         assert!(discrete_morse_range_product_i128(0, u32::MAX, 0) > 0);
         assert!(discrete_morse_range_product_i128(u32::MAX, 0, u32::MAX) > 0);
         assert_eq!(discrete_morse_range_product_i128(0, 100, 200), -10_000);
+    }
+
+    #[test]
+    fn morse_ranging_blocks_bipolar_glitch_and_escalating_jump() {
+        // Repro [500, 700, 50] in hold-prior mode: neither 700 nor 50 may leak on first sight.
+        let peer_hold = test_endpoint_id(0x66);
+        let raw_hold = SequenceRangingSensor::new(vec![(peer_hold, vec![500, 700, 50, 505])]);
+        let sensor_hold = MorseFilteredRangingSensor::with_default_config(raw_hold);
+
+        assert_eq!(sensor_hold.measure_distance_cm(peer_hold).expect("s0"), 500);
+        // Upward spike 700 -> PendingImpulse holding 500.
+        assert_eq!(sensor_hold.measure_distance_cm(peer_hold).expect("s1"), 500);
+        assert_eq!(
+            sensor_hold.peer_state(&peer_hold).expect("st").pending_cm,
+            Some(700)
+        );
+        // Bipolar opposite glitch 50 (`return_diff = 450 > 60`) MUST re-arm PendingImpulse holding 500!
+        assert_eq!(sensor_hold.measure_distance_cm(peer_hold).expect("s2"), 500);
+        let st2 = sensor_hold.peer_state(&peer_hold).expect("st2");
+        assert_eq!(st2.regime, MorseRangeRegime::PendingImpulse);
+        assert_eq!(st2.validated_cm, 500);
+        assert_eq!(st2.pending_cm, Some(50));
+        // Return to 505 (`return_diff = 5 <= 60`) resolves GlintRejected cleanly.
+        assert_eq!(sensor_hold.measure_distance_cm(peer_hold).expect("s3"), 505);
+        assert_eq!(
+            sensor_hold.peer_state(&peer_hold).expect("st3").regime,
+            MorseRangeRegime::GlintRejected
+        );
+
+        // Same repro [500, 700, 50, 52] in strict confirmation mode: fails closed on both 700 and 50,
+        // then confirms 52 only on sustained 2nd sample within threshold of 50.
+        let peer_strict = test_endpoint_id(0x67);
+        let raw_strict = SequenceRangingSensor::new(vec![(peer_strict, vec![500, 700, 50, 52])]);
+        let sensor_strict = MorseFilteredRangingSensor::new(
+            raw_strict,
+            IntegerMorseRangeConfig {
+                strict_confirmation: true,
+                ..IntegerMorseRangeConfig::default()
+            },
+        );
+        assert_eq!(
+            sensor_strict.measure_distance_cm(peer_strict).expect("s0"),
+            500
+        );
+        assert!(matches!(
+            sensor_strict.measure_distance_cm(peer_strict),
+            Err(WitnessError::Unavailable(ref m)) if m == "morse-pending-impulse-confirmation"
+        ));
+        assert!(matches!(
+            sensor_strict.measure_distance_cm(peer_strict),
+            Err(WitnessError::Unavailable(ref m)) if m == "morse-pending-impulse-confirmation"
+        ));
+        assert_eq!(
+            sensor_strict.measure_distance_cm(peer_strict).expect("s3"),
+            52
+        );
+        assert_eq!(
+            sensor_strict.peer_state(&peer_strict).expect("st3").regime,
+            MorseRangeRegime::StepManeuver
+        );
+
+        // Escalating same-direction jump [100, 240, 400, 410]: 400 (`step_diff = 160 > 60`) must re-arm.
+        let peer_esc = test_endpoint_id(0x68);
+        let raw_esc = SequenceRangingSensor::new(vec![(peer_esc, vec![100, 240, 400, 410])]);
+        let sensor_esc = MorseFilteredRangingSensor::with_default_config(raw_esc);
+        assert_eq!(sensor_esc.measure_distance_cm(peer_esc).expect("e0"), 100);
+        assert_eq!(sensor_esc.measure_distance_cm(peer_esc).expect("e1"), 100);
+        assert_eq!(sensor_esc.measure_distance_cm(peer_esc).expect("e2"), 100);
+        assert_eq!(
+            sensor_esc.peer_state(&peer_esc).expect("e2 st").pending_cm,
+            Some(400)
+        );
+        assert_eq!(sensor_esc.measure_distance_cm(peer_esc).expect("e3"), 410);
+        assert_eq!(
+            sensor_esc.peer_state(&peer_esc).expect("e3 st").regime,
+            MorseRangeRegime::StepManeuver
+        );
+    }
+
+    #[test]
+    fn morse_ranging_enforces_bounded_lru_peer_eviction() {
+        let p1 = test_endpoint_id(0x71);
+        let p2 = test_endpoint_id(0x72);
+        let p3 = test_endpoint_id(0x73);
+        let p4 = test_endpoint_id(0x74);
+
+        let raw = SequenceRangingSensor::new(vec![
+            (p1, vec![100, 105, 110]),
+            (p2, vec![200]),
+            (p3, vec![300]),
+            (p4, vec![400]),
+        ]);
+        let cfg = IntegerMorseRangeConfig {
+            max_tracked_peers: 2,
+            ..IntegerMorseRangeConfig::default()
+        };
+        let sensor = MorseFilteredRangingSensor::new(raw, cfg);
+
+        assert_eq!(sensor.measure_distance_cm(p1).expect("p1"), 100);
+        assert_eq!(sensor.measure_distance_cm(p2).expect("p2"), 200);
+        assert_eq!(sensor.tracked_peer_count(), 2);
+
+        // Touch p1 so p2 becomes least-recently-used.
+        assert_eq!(sensor.measure_distance_cm(p1).expect("p1 touch"), 105);
+        // Inserting p3 MUST evict p2 (LRU) while retaining p1 and p3, staying strictly <= 2.
+        assert_eq!(sensor.measure_distance_cm(p3).expect("p3"), 300);
+        assert_eq!(sensor.tracked_peer_count(), 2);
+        assert!(sensor.peer_state(&p1).is_some());
+        assert!(sensor.peer_state(&p2).is_none());
+        assert!(sensor.peer_state(&p3).is_some());
+
+        // Inserting p4 evicts p1 (now LRU), retaining p3 and p4.
+        assert_eq!(sensor.measure_distance_cm(p4).expect("p4"), 400);
+        assert_eq!(sensor.tracked_peer_count(), 2);
+        assert!(sensor.peer_state(&p1).is_none());
+        assert!(sensor.peer_state(&p3).is_some());
+        assert!(sensor.peer_state(&p4).is_some());
+
+        // Even max_tracked_peers == 0 clamps safely to 1 without panic.
+        let raw_cap0 = SequenceRangingSensor::new(vec![(p1, vec![10]), (p2, vec![20])]);
+        let sensor_cap0 = MorseFilteredRangingSensor::new(
+            raw_cap0,
+            IntegerMorseRangeConfig {
+                max_tracked_peers: 0,
+                ..IntegerMorseRangeConfig::default()
+            },
+        );
+        assert_eq!(sensor_cap0.measure_distance_cm(p1).expect("cap0 p1"), 10);
+        assert_eq!(sensor_cap0.measure_distance_cm(p2).expect("cap0 p2"), 20);
+        assert_eq!(sensor_cap0.tracked_peer_count(), 1);
+        assert!(sensor_cap0.peer_state(&p1).is_none());
+        assert!(sensor_cap0.peer_state(&p2).is_some());
     }
 }

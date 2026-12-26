@@ -392,9 +392,11 @@ pub(crate) fn exact_median_i64(sorted: &[i64]) -> i64 {
     debug_assert!(!sorted.is_empty());
     let n = sorted.len();
     if n.is_multiple_of(2) {
-        let a = i128::from(sorted[n / 2 - 1]);
-        let b = i128::from(sorted[n / 2]);
-        ((a + b) / 2) as i64
+        let lo = sorted[n / 2 - 1];
+        let hi = sorted[n / 2];
+        // Overflow-free bit-twiddling floor midpoint `floor((lo + hi) / 2)`,
+        // verified across `[i64::MIN, i64::MAX]` in `crates/mesh-verus-v2/src/oracle_proofs.rs`.
+        (lo & hi) + ((lo ^ hi) >> 1)
     } else {
         sorted[n / 2]
     }
@@ -1018,5 +1020,58 @@ mod tests {
             .verify(&registry, &state, NOW + 100, &policy)
             .expect_err("stale report must fail verify");
         assert!(matches!(stale_err, OracleError::StaleObservation { .. }));
+    }
+
+    #[test]
+    fn negative_even_length_floor_median_matches_verus_proofs() {
+        assert_eq!(exact_median_i64(&[-2, -1]), -2);
+        assert_eq!(exact_median_i64(&[i64::MIN, i64::MAX]), -1);
+        assert_eq!(exact_median_i64(&[i64::MIN, i64::MIN]), i64::MIN);
+        assert_eq!(exact_median_i64(&[i64::MAX, i64::MAX]), i64::MAX);
+
+        let (kps, registry, state) = setup_oracles(&[601, 602, 603, 604]);
+        let obs = vec![
+            sign_obs(
+                &kps[0],
+                "ofi-purified-i64",
+                1,
+                NOW - 1,
+                ObservationValue::ScaledInt(-2),
+            ),
+            sign_obs(
+                &kps[1],
+                "ofi-purified-i64",
+                1,
+                NOW - 1,
+                ObservationValue::ScaledInt(-1),
+            ),
+            sign_obs(
+                &kps[2],
+                "ofi-purified-i64",
+                1,
+                NOW - 1,
+                ObservationValue::ScaledInt(0),
+            ),
+            sign_obs(
+                &kps[3],
+                "ofi-purified-i64",
+                1,
+                NOW - 1,
+                ObservationValue::ScaledInt(100),
+            ),
+        ];
+        let policy = OracleQuorumPolicy {
+            quorum_k: 2,
+            max_age_sec: 30,
+            max_dispersion: 1,
+        };
+        let out =
+            aggregate_quorum_report("ofi-purified-i64", 1, &obs, &registry, &state, NOW, &policy)
+                .expect("aggregate negative floor median");
+        let report = out.report.expect("quorum met");
+        assert_eq!(report.scaled_int_value(), Some(-2));
+        report
+            .verify(&registry, &state, NOW, &policy)
+            .expect("report verifies under floor median");
     }
 }

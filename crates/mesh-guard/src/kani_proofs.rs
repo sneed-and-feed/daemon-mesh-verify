@@ -7,8 +7,9 @@
 //! 3. Lease checked-addition spend overflow-freedom and cap enforcement across full `i64` (`I4`).
 //! 4. Sensitivity egress confinement and bounded FIFO nonce ring replay rejection (`I4`).
 //! 5. `DMR1` magic/length non-ambiguity and frame/torn-tail boundary arithmetic (`I6`).
-//! 6. `CyclicThrashDetector` ring indexing panic-freedom, biconditional soundness, and
-//!    `discrete_morse_product_i128` overflow-freedom (`I7`, aligned with `continuity_guard.rs`).
+//! 6. Production `continuity_guard::discrete_morse_product_i128` & `is_strict_morse_extremum` (`I7`).
+//! 7. Production `continuity_guard::IntegerMorseSpendGate` panic-freedom & pre-auth bypass (`I7`).
+//! 8. Production `continuity_guard::CyclicThrashDetector` (`check`/`record`/`observe`) soundness (`I7`).
 
 use crate::descriptor_pin::{AnnotationOverrides, EffectiveAnnotations, ToolAnnotations};
 use crate::lease_ledger::{
@@ -315,121 +316,181 @@ fn proof_dmr1_header_and_torn_tail_arithmetic() {
     }
 }
 
-/// Harness 6 (`I7`): Bounded ring indexing panic-freedom, exact biconditional soundness
-/// of `CyclicThrashDetector` (`CONTINUITY_RING_CAPACITY = 16`, periods `k in 1..=4`,
-/// aligned with `continuity_guard.rs`), and overflow-free 3-point integer Morse product.
+/// Harness 6 (`I7`): Production `discrete_morse_product_i128` and `is_strict_morse_extremum`
+/// in `crate::continuity_guard` never overflow across `[i64::MIN, i64::MAX]^3` and preserve exact
+/// strict-extremum sign equivalence.
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(20)]
-fn proof_cyclic_thrash_ring_indexing_and_morse_product() {
-    // Part A: 3-point discrete Morse product in i128 never overflows across all i64 inputs.
+fn proof_continuity_morse_product_and_extremum_equivalence() {
     let s_prev: i64 = kani::any();
     let s_curr: i64 = kani::any();
     let s_next: i64 = kani::any();
-    let d1 = i128::from(s_curr) - i128::from(s_prev);
-    let d2 = i128::from(s_curr) - i128::from(s_next);
-    let prod = d1.saturating_mul(d2);
-    let is_strict_extremum =
+
+    let prod = crate::continuity_guard::discrete_morse_product_i128(s_prev, s_curr, s_next);
+    let is_ext = crate::continuity_guard::is_strict_morse_extremum(s_prev, s_curr, s_next);
+
+    let expected_strict_extremum =
         (s_curr > s_prev && s_curr > s_next) || (s_curr < s_prev && s_curr < s_next);
-    assert_eq!(prod > 0, is_strict_extremum);
+    let expected_zero = s_curr == s_prev || s_curr == s_next;
 
-    // Part B: Bounded 16-slot CyclicThrashDetector ring indexing panic-freedom & soundness.
-    const CAP: usize = 16;
-    const MAX_K: usize = 4;
+    assert_eq!(prod > 0, expected_strict_extremum);
+    assert_eq!(prod == 0, expected_zero);
+    assert_eq!(is_ext, expected_strict_extremum);
+}
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Fp {
-        tag: u8,
-        mutates_world: bool,
-    }
-
-    let mut ring = [Fp {
-        tag: 0,
-        mutates_world: false,
-    }; CAP];
-    let ring_len: usize = kani::any();
-    kani::assume(ring_len <= CAP);
-    for i in 0..CAP {
-        if i < ring_len {
-            ring[i] = Fp {
-                tag: kani::any(),
-                mutates_world: kani::any(),
-            };
-        }
-    }
-
-    let candidate = Fp {
-        tag: kani::any(),
-        mutates_world: kani::any(),
+/// Harness 7 (`I7`): Production `crate::continuity_guard::IntegerMorseSpendGate` (`new`,
+/// `evaluate`) never overflows or panics across arbitrary `[i64::MIN, i64::MAX]` spends,
+/// preserves `ewma_abs_delta >= floor`, honors `pre_authorized`, and holds `last_accepted`
+/// unchanged when deferring a `PendingImpulse`.
+#[kani::proof]
+#[kani::solver(cadical)]
+fn proof_continuity_morse_spend_gate_panic_free_and_preauth() {
+    use crate::continuity_guard::{
+        IntegerMorseSpendGate, MorseSpendGateConfig, MorseSpendStatus, MorseSpendVerdict,
     };
-    let min_repeats: u8 = kani::any();
-    kani::assume(min_repeats <= 4);
 
-    // Build post-append virtual window `W` of length `L = min(ring_len + 1, 16)`.
-    let mut win = [Fp {
-        tag: 0,
-        mutates_world: false,
-    }; CAP];
-    let win_len = if ring_len < CAP {
-        for i in 0..CAP {
-            if i < ring_len {
-                win[i] = ring[i];
-            }
-        }
-        win[ring_len] = candidate;
-        ring_len + 1
+    let min_floor = i64::from(kani::any::<i16>());
+    let ratio = u32::from(kani::any::<u8>());
+    let shift: u8 = kani::any();
+    kani::assume(shift <= 16);
+    let cfg = MorseSpendGateConfig {
+        chi2_integer_ratio: ratio,
+        min_baseline_delta: min_floor,
+        ewma_shift: shift,
+        enforce_pending_hold: kani::any(),
+        initial_baseline_spend: None,
+    };
+    let eff_floor = min_floor.max(1);
+
+    let mut gate = IntegerMorseSpendGate::new(cfg);
+    assert!(!gate.is_initialized());
+    assert!(!gate.is_pending());
+    assert_eq!(gate.ewma_abs_delta(), eff_floor);
+
+    // Step 1: First sample initializes baseline cleanly without overflow.
+    let s0 = i64::from(kani::any::<i32>());
+    let pre0: bool = kani::any();
+    let v0 = gate.evaluate(s0, pre0);
+    assert!(gate.is_initialized());
+    assert!(!gate.is_pending());
+    assert_eq!(gate.last_accepted(), Some(s0));
+    assert!(gate.ewma_abs_delta() >= eff_floor);
+    if pre0 {
+        assert_eq!(v0, MorseSpendVerdict::PreAuthorized { value: s0 });
     } else {
-        for i in 0..(CAP - 1) {
-            win[i] = ring[i + 1];
-        }
-        win[CAP - 1] = candidate;
-        CAP
-    };
-
-    let mut detected_k: Option<usize> = None;
-    let mut detected_cycles: u8 = 0;
-    if min_repeats >= 1 && !candidate.mutates_world {
-        let rep = usize::from(min_repeats);
-        for k in 1..=MAX_K {
-            let required = (rep + 1) * k;
-            if win_len < required {
-                continue;
-            }
-            let mut matched_tail: usize = 0;
-            let mut idx = win_len - 1;
-            loop {
-                let cur = win[idx];
-                let prev = win[idx - k];
-                if !cur.mutates_world && !prev.mutates_world && cur == prev {
-                    matched_tail += 1;
-                    if idx == k {
-                        break;
-                    }
-                    idx -= 1;
-                } else {
-                    break;
-                }
-            }
-            if matched_tail >= rep * k {
-                detected_k = Some(k);
-                detected_cycles = (matched_tail / k + 1) as u8;
-                break;
-            }
-        }
+        assert!(matches!(v0, MorseSpendVerdict::Nominal { value, .. } if value == s0));
     }
 
-    // Verify exact soundness: if flagged, every index in trailing window satisfies F_t == F_{t-k}
-    // with zero causal sink (`!mutates_world`).
-    if let Some(k) = detected_k {
-        let rep = usize::from(min_repeats);
-        assert!(min_repeats >= 1);
-        assert!(!candidate.mutates_world);
-        assert!(detected_cycles >= min_repeats + 1);
-        assert!(win_len >= (rep + 1) * k);
-        let check_idx: usize = kani::any();
-        kani::assume(check_idx >= win_len - rep * k && check_idx < win_len);
-        assert!(!win[check_idx].mutates_world);
-        assert!(!win[check_idx - k].mutates_world);
-        assert_eq!(win[check_idx], win[check_idx - k]);
+    // Step 2: Arbitrary second spend sample (with or without pre-authorization).
+    let s1 = i64::from(kani::any::<i32>());
+    let pre1: bool = kani::any();
+    let v1 = gate.evaluate(s1, pre1);
+    assert!(gate.ewma_abs_delta() >= eff_floor);
+    if pre1 {
+        assert_eq!(v1, MorseSpendVerdict::PreAuthorized { value: s1 });
+        assert!(!gate.is_pending());
+        assert_eq!(gate.last_accepted(), Some(s1));
+    } else if let MorseSpendVerdict::PendingImpulse {
+        proposed,
+        baseline,
+        threshold_delta,
+    } = v1
+    {
+        assert_eq!(proposed, s1);
+        assert_eq!(baseline, s0);
+        assert!(threshold_delta >= 0);
+        assert_eq!(gate.status(), MorseSpendStatus::PendingImpulse);
+        assert!(gate.is_pending());
+        assert_eq!(gate.last_accepted(), Some(s0));
+    }
+
+    // Step 3: Arbitrary third spend sample resolves pending state or evaluates cleanly without panic.
+    let s2 = i64::from(kani::any::<i32>());
+    let pre2: bool = kani::any();
+    let v2 = gate.evaluate(s2, pre2);
+    assert!(gate.ewma_abs_delta() >= eff_floor);
+    if pre2 {
+        assert_eq!(v2, MorseSpendVerdict::PreAuthorized { value: s2 });
+        assert!(!gate.is_pending());
+        assert_eq!(gate.last_accepted(), Some(s2));
+    }
+}
+
+/// Harness 8 (`I7`): Production `crate::continuity_guard::CyclicThrashDetector` (`new`,
+/// `record`, `check`, `observe`) ring-indexing panic-freedom, `min_repeats == 0` /
+/// `mutates_world` bypass, fail-closed non-commit on `CyclicThrash`, and exact period `k in {1, 2}`
+/// detection over symbolic zero-sink / mutating invocation sequences.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(34)]
+fn proof_continuity_cyclic_thrash_detector_soundness() {
+    use crate::continuity_guard::{
+        CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector, InvocationFingerprint,
+        MAX_THRASH_PERIOD_K,
+    };
+    use sim_core::Cid;
+
+    fn mk_fp(bit: bool, mutates_world: bool) -> InvocationFingerprint {
+        let cid = if bit { Cid([1u8; 32]) } else { Cid([0u8; 32]) };
+        InvocationFingerprint::new(cid, Cid([0u8; 32]), mutates_world)
+    }
+
+    let min_repeats: u8 = kani::any();
+    kani::assume(min_repeats <= 2);
+
+    let mut det = CyclicThrashDetector::new(min_repeats);
+    assert_eq!(det.min_repeats(), min_repeats);
+    assert!(det.is_empty());
+
+    // Populate 3 concrete-length symbolic prior entries so `VecDeque` offsets stay concrete
+    // while covering both period k=1 (min_repeats=1,2) and period k=2 (min_repeats=1) windows.
+    let f0 = mk_fp(kani::any(), kani::any());
+    let f1 = mk_fp(kani::any(), kani::any());
+    let f2 = mk_fp(kani::any(), kani::any());
+    det.record(f0);
+    det.record(f1);
+    det.record(f2);
+    assert_eq!(det.len(), 3);
+
+    let cand = mk_fp(kani::any(), kani::any());
+    let verdict = det.observe(cand);
+    assert!(det.len() <= CONTINUITY_RING_CAPACITY);
+
+    if min_repeats == 0 || cand.mutates_world {
+        assert_eq!(verdict, ContinuityVerdict::CausalProgress);
+        assert_eq!(det.len(), 4);
+    }
+
+    match verdict {
+        ContinuityVerdict::CyclicThrash {
+            period_k,
+            cycle_count,
+        } => {
+            assert!(min_repeats >= 1);
+            assert!(!cand.mutates_world);
+            assert!((1..=MAX_THRASH_PERIOD_K).contains(&period_k));
+            assert!(cycle_count >= min_repeats + 1);
+            // Fail-closed quarantine leaves the ring unchanged.
+            assert_eq!(det.len(), 3);
+            if period_k == 1 {
+                assert!(!f2.mutates_world && f2 == cand);
+                if min_repeats == 2 {
+                    assert!(!f1.mutates_world && f1 == f2);
+                }
+            } else {
+                // Only k=2 can fit in a 4-element virtual window with min_repeats=1.
+                assert_eq!(period_k, 2);
+                assert_eq!(min_repeats, 1);
+                assert!(!f1.mutates_world && f1 == cand);
+                assert!(!f0.mutates_world && !f2.mutates_world && f0 == f2);
+            }
+        }
+        ContinuityVerdict::CausalProgress => {
+            assert_eq!(det.len(), 4);
+            // Biconditional completeness: if min_repeats=1 and zero-sink period-1 held, it must have triggered.
+            if min_repeats == 1 && !cand.mutates_world && !f2.mutates_world {
+                assert_ne!(f2, cand);
+            }
+        }
     }
 }

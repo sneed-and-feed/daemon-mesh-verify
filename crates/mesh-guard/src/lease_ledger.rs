@@ -822,7 +822,7 @@ impl SessionLeaseLedger {
 
         // 8. Invariant I7: Pure-integer 3-point discrete Morse spend-impulse deferral.
         let staged_morse_gate = if let Some(ref mut gate) = guard.morse_spend_gate
-            && (req.spend_cents > 0 || gate.is_pending())
+            && req.spend_cents > 0
         {
             let mut next_gate = gate.clone();
             let verdict = next_gate.evaluate(req.spend_cents, req.declassified_by_policy);
@@ -2513,5 +2513,62 @@ mod tests {
             .reserve(&pay(500_000, true))
             .expect("pre-authorized jump allowed immediately");
         assert_eq!(spend_ledger.snapshot().cumulative_spend_cents, 520_315);
+    }
+
+    #[test]
+    fn i7_zero_spend_calls_do_not_clobber_pending_morse_spend_gate() {
+        let policy = SessionBudgetPolicy {
+            morse_spend_gate: Some(MorseSpendGateConfig {
+                chi2_integer_ratio: 4,
+                min_baseline_delta: 100,
+                ewma_shift: 3,
+                enforce_pending_hold: true,
+                initial_baseline_spend: None,
+            }),
+            ..SessionBudgetPolicy::default()
+        };
+        let ledger = SessionLeaseLedger::new(policy);
+
+        let pay = |cents: i64| LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "pay".to_owned(),
+            spend_cents: cents,
+            open_world: false,
+            read_only: false,
+            ..LeaseRequest::default()
+        };
+        let read_only_zero = LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "read_status".to_owned(),
+            spend_cents: 0,
+            open_world: false,
+            read_only: true,
+            ..LeaseRequest::default()
+        };
+
+        // Establish 10_000 cent baseline.
+        ledger.reserve(&pay(10_000)).expect("baseline 10_000");
+        // Trigger PendingImpulse on sudden jump to 500_000.
+        assert_eq!(
+            ledger.reserve(&pay(500_000)).unwrap_err(),
+            LeaseDenialReason::MorseSpendImpulseDeferred {
+                proposed_spend_cents: 500_000,
+                baseline_spend_cents: 10_000,
+            }
+        );
+
+        // Interleaved zero-spend read-only calls must succeed AND leave Morse baseline/pending intact.
+        ledger
+            .reserve(&read_only_zero)
+            .expect("zero-spend call passes");
+        ledger
+            .reserve(&read_only_zero)
+            .expect("second zero-spend call passes");
+
+        // Returning to baseline 10_000 resolves the pending 500_000 spike cleanly without false denial!
+        ledger
+            .reserve(&pay(10_000))
+            .expect("baseline 10_000 must not be falsely denied after zero-spend calls");
+        assert_eq!(ledger.snapshot().cumulative_spend_cents, 20_000);
     }
 }

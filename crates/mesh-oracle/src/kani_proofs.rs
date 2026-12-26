@@ -33,6 +33,7 @@ fn proof_integer_midpoint_bit_twiddling_exact_floor() {
     let lo = a.min(b);
     let hi = a.max(b);
     assert!(lo <= mid && mid <= hi);
+    assert_eq!(exact_median_i64(&[lo, hi]), mid);
 }
 
 /// Harness 2: Production `exact_median_i64` never overflows and always lies within

@@ -163,6 +163,11 @@ jobs:
         run: |
           cargo kani -p mesh-codec --output-format terse
 
+      - name: Verify v2 pillars (mesh-guard, mesh-oracle, mesh-radio) with Kani (19/19 harnesses)
+        run: |
+          chmod +x scripts/run_kani_v2.sh
+          bash scripts/run_kani_v2.sh
+
   tamarin-protocol-verify:
     name: Gate 4d Tamarin Concurrent Protocol Verification (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -220,7 +225,12 @@ jobs:
           echo "${HOME}/.local/verus/verus-x86-linux" >> "${GITHUB_PATH}"
           "${HOME}/.local/verus/verus-x86-linux/verus" --version
 
-      - name: Verify unbounded Rust refinement proofs (253 verified, 0 errors) and compiled vector parity (632 golden + 28 protocol)
+      - name: Verify core unbounded Rust refinement proofs (253 verified, 0 errors) and compiled vector parity (632 golden + 28 protocol)
         run: |
           chmod +x scripts/run_verus.sh
           bash scripts/run_verus.sh
+
+      - name: Verify v2 unbounded Rust refinement proofs (231 verified, 0 errors) and compiled golden parity (72 vectors)
+        run: |
+          chmod +x scripts/run_verus_v2.sh
+          bash scripts/run_verus_v2.sh

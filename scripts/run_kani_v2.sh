@@ -12,6 +12,7 @@ fi
 
 echo "==> Kani CBMC v2 Verification Suite (${KANI_VER})"
 TOTAL_PASS=0
+ESC="$(printf '\033')"
 
 for pkg in mesh-guard mesh-oracle mesh-radio; do
     echo ""
@@ -25,7 +26,8 @@ for pkg in mesh-guard mesh-oracle mesh-radio; do
         echo "ERROR: cargo kani -p ${pkg} failed with exit code ${STATUS}" >&2
         exit "${STATUS}"
     fi
-    PKG_PASS="$(printf '%s\n' "${OUT}" | grep -Eo 'Complete - [0-9]+ successfully verified harnesses, 0 failures' | grep -Eo '[0-9]+' | head -n 1 || true)"
+    CLEAN_OUT="$(printf '%s\n' "${OUT}" | sed -E "s/${ESC}\[[0-9;]*m//g")"
+    PKG_PASS="$(printf '%s\n' "${CLEAN_OUT}" | grep -Eo 'Complete - [0-9]+ successfully verified harnesses, 0 failures' | grep -Eo '[0-9]+' | head -n 1 || true)"
     if [ -z "${PKG_PASS}" ] || [ "${PKG_PASS}" -eq 0 ]; then
         echo "ERROR: Expected non-zero verified harnesses with 0 failures for ${pkg}" >&2
         exit 1

@@ -214,7 +214,8 @@ for rel in \
     "crates/mesh-guard/tests/reference_monitor_invariants.rs" \
     "crates/mesh-radio/src/lib.rs" \
     "crates/daemon-mesh-cli/src/main.rs" \
-    "crates/mesh-verus/src/lib.rs"; do
+    "crates/mesh-verus/src/lib.rs" \
+    "crates/mesh-verus-v2/src/lib.rs"; do
     if ! grep -Fq '#![forbid(unsafe_code)]' "${REPO_ROOT}/${rel}"; then
         echo "Gate 4a FAILED: missing #![forbid(unsafe_code)] in ${rel}" >&2
         exit 1
@@ -225,7 +226,7 @@ done
 (cd "${CRATES_DIR}" && cargo clippy --workspace --all-targets --features sim-core/pq-mldsa,mesh-iroh/pq-mldsa,mesh-oracle/pq-mldsa,mesh-guard/pq-mldsa,mesh-radio/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa -- -D warnings)
 (cd "${CRATES_DIR}" && cargo test --workspace)
 (cd "${CRATES_DIR}" && cargo test -p sim-core --features pq-mldsa)
-echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. mesh-oracle, mesh-guard, mesh-radio, sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (11 crates), workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
+echo "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. mesh-oracle, mesh-guard, mesh-radio, sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (12 crates), workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed."
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)
@@ -248,18 +249,19 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Gate 4c: Kani Bit-Vector Codec & Automata Verification (Auto)
+# Gate 4c: Kani Bit-Vector Verification (mesh-codec + v2 mesh-{guard,oracle,radio})
 # ---------------------------------------------------------------------------
-gate_header "Gate 4c: Kani Bit-Vector Codec & Automata Verification (mesh-codec)"
+gate_header "Gate 4c: Kani Bit-Vector Verification (mesh-codec + mesh-{guard,oracle,radio})"
 if KANI_VER="$(cargo kani --version 2>/dev/null)"; then
     echo "Detected Kani: ${KANI_VER}"
     (cd "${CRATES_DIR}" && cargo kani -p mesh-codec --output-format terse)
-    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (15/15) verified for mesh-codec."
+    bash "${REPO_ROOT}/scripts/run_kani_v2.sh"
+    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (34/34: 15 mesh-codec + 19 mesh-{guard,oracle,radio}) verified."
 elif [ "${CI_REQUIRE_KANI:-0}" = "1" ]; then
     echo "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available." >&2
     exit 1
 else
-    echo "[SKIP] Gate 4c: cargo kani not available on host."
+    echo "[SKIP] Gate 4c: cargo kani not available on host (enforced in CI job kani-codec-verify)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -282,9 +284,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Gate 4e: Verus Unbounded Rust Refinement Verification (Auto)
+# Gate 4e: Verus Unbounded Rust Refinement Verification (mesh-verus + mesh-verus-v2)
 # ---------------------------------------------------------------------------
-gate_header "Gate 4e: Verus Unbounded Rust Refinement Verification (crates/mesh-verus)"
+gate_header "Gate 4e: Verus Unbounded Rust Refinement Verification (mesh-verus + mesh-verus-v2)"
 VERUS_BIN="${VERUS_BIN:-$(command -v verus 2>/dev/null || true)}"
 if [ -z "${VERUS_BIN}" ] && [ -x "${HOME}/.local/verus/verus-x86-linux/verus" ]; then
     VERUS_BIN="${HOME}/.local/verus/verus-x86-linux/verus"
@@ -292,7 +294,8 @@ fi
 if [ -n "${VERUS_BIN}" ] && [ -x "${VERUS_BIN}" ]; then
     echo "Detected Verus: ${VERUS_BIN}"
     PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus.sh"
-    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (253 verified, 0 errors; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery vectors)."
+    VERUS_BIN="${VERUS_BIN}" PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus_v2.sh"
+    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (484 verified, 0 errors: 253 core + 231 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 72 v2 vectors)."
 elif [ "${CI_REQUIRE_VERUS:-0}" = "1" ]; then
     echo "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available." >&2
     exit 1
@@ -390,14 +393,21 @@ CI_YML="${REPO_ROOT}/.github/workflows/ci.yml"
 CI_SH="${REPO_ROOT}/scripts/ci_gate.sh"
 CI_PS="${REPO_ROOT}/scripts/ci_gate.ps1"
 
-for req_file in "${CI_YML}" "${CI_SH}" "${CI_PS}"; do
+for req_file in \
+    "${CI_YML}" \
+    "${CI_SH}" \
+    "${CI_PS}" \
+    "${REPO_ROOT}/scripts/run_tamarin.sh" \
+    "${REPO_ROOT}/scripts/run_verus.sh" \
+    "${REPO_ROOT}/scripts/run_verus_v2.sh" \
+    "${REPO_ROOT}/scripts/run_kani_v2.sh"; do
     if [ ! -f "${req_file}" ]; then
         echo "Gate 8 FAILED: missing required CI artifact ${req_file}" >&2
         exit 1
     fi
 done
 
-for needle in "ubuntu-latest" "macos-latest" "windows-latest" "leanprover/lean4:v4.36.0" "cvc5" "miri" "kani" "tamarin" "verus" "ci_gate.sh" "ci_gate.ps1"; do
+for needle in "ubuntu-latest" "macos-latest" "windows-latest" "leanprover/lean4:v4.36.0" "cvc5" "miri" "kani" "tamarin" "verus" "ci_gate.sh" "ci_gate.ps1" "run_tamarin.sh" "run_verus.sh" "run_verus_v2.sh" "run_kani_v2.sh"; do
     if ! grep -Fq "${needle}" "${CI_YML}"; then
         echo "Gate 8 FAILED: .github/workflows/ci.yml missing required entry '${needle}'." >&2
         exit 1
@@ -411,6 +421,19 @@ for gate_marker in "Gate 0:" "Gate 1:" "Gate 2:" "Gate 3:" "Gate 4a:" "Gate 4b:"
     fi
     if ! grep -Fq "${gate_marker}" "${CI_PS}"; then
         echo "Gate 8 FAILED: scripts/ci_gate.ps1 missing '${gate_marker}'." >&2
+        exit 1
+    fi
+done
+
+for sh_v2 in "run_kani_v2.sh" "run_verus_v2.sh"; do
+    if ! grep -Fq "${sh_v2}" "${CI_SH}"; then
+        echo "Gate 8 FAILED: scripts/ci_gate.sh missing v2 enforcement reference '${sh_v2}'." >&2
+        exit 1
+    fi
+done
+for ps_v2 in "mesh-verus-v2" "parity_check_v2.rs" "mesh-guard" "mesh-oracle" "mesh-radio"; do
+    if ! grep -Fq "${ps_v2}" "${CI_PS}"; then
+        echo "Gate 8 FAILED: scripts/ci_gate.ps1 missing v2 enforcement reference '${ps_v2}'." >&2
         exit 1
     fi
 done

@@ -163,15 +163,15 @@ $DM radio  --mesh-dir ./.mesh --node hub --profile lora237 --duration-ms 2000
 **Prerequisites:** [`elan`](https://github.com/leanprover/elan) (`leanprover/lean4:v4.36.0`), Rust stable (edition `2024`). Optional full-engine tools: Rust `nightly` (`miri`, `rust-src`), `kani-verifier`, `tamarin-prover 1.12.0` + `maude`, `verus 0.2026.12.20` + Rust `1.100.1`, and `cvc5 1.3.1`.
 
 ```bash
-# Full CI gate (Gates 0-9 + auto-detected 4b-4e; add --skip-bench for fast runs)
+# Full CI gate (Gates 0-9 + auto-detected 4b-4e incl. Kani & Verus v2; add --skip-bench for fast runs)
 CVC5="$(command -v cvc5)" SIM_POLICY_REQUIRE_CVC5=1 bash scripts/ci_gate.sh --skip-bench
 # Windows PowerShell: powershell -ExecutionPolicy Bypass -File scripts\ci_gate.ps1 -SkipBench
 
-# Standalone formal suites (core + v0.2.0 pillars)
-bash scripts/run_tamarin.sh   # Tamarin 1.12 (23 verified + 4 controls falsified)
-bash scripts/run_verus.sh     # Verus core (253 verified + compiled parity)
-bash scripts/run_verus_v2.sh  # Verus v2 (231 verified + 72/72 compiled parity)
-bash scripts/run_kani_v2.sh   # Kani v2 (19/19 harnesses across guard/oracle/radio)
+# Targeted single-engine formal suites (also enforced by Gate 4c/4d/4e & GitHub Actions)
+bash scripts/run_tamarin.sh   # Gate 4d: Tamarin 1.12 (23 verified + 4 controls falsified)
+bash scripts/run_verus.sh     # Gate 4e: Verus core (253 verified + compiled parity)
+bash scripts/run_verus_v2.sh  # Gate 4e: Verus v2 (231 verified + 72/72 compiled parity)
+bash scripts/run_kani_v2.sh   # Gate 4c: Kani v2 (19/19 harnesses across guard/oracle/radio)
 
 # Full crate test suite with SymCC + post-quantum ML-DSA-44 / ML-KEM-768
 (cd crates && CVC5="$(command -v cvc5)" SIM_POLICY_REQUIRE_CVC5=1 \

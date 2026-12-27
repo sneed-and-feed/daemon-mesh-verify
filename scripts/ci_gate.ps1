@@ -241,7 +241,8 @@ $crateRoots = @(
     "crates\mesh-guard\tests\reference_monitor_invariants.rs",
     "crates\mesh-radio\src\lib.rs",
     "crates\daemon-mesh-cli\src\main.rs",
-    "crates\mesh-verus\src\lib.rs"
+    "crates\mesh-verus\src\lib.rs",
+    "crates\mesh-verus-v2\src\lib.rs"
 )
 foreach ($rel in $crateRoots) {
     $full = Join-Path $RepoRoot $rel
@@ -255,7 +256,7 @@ Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--wo
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--features", "sim-core/pq-mldsa,mesh-iroh/pq-mldsa,mesh-oracle/pq-mldsa,mesh-guard/pq-mldsa,mesh-radio/pq-mldsa,sim-eval/pq-mldsa,daemon-mesh-cli/pq-mldsa", "--", "-D", "warnings")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "--workspace")
 Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("test", "-p", "sim-core", "--features", "pq-mldsa")
-Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. mesh-oracle, mesh-guard, mesh-radio, sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (11 crates), workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
+Write-Host "[PASS] Gate 4a: Rust formatting, clippy (-D warnings, default + pq-mldsa incl. mesh-oracle, mesh-guard, mesh-radio, sim-eval & daemon-mesh-cli), #![forbid(unsafe_code)] (12 crates), workspace tests, pq-mldsa sim-core tests, proptest, and Cedar truth-table passed." -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Gate 4b: Miri Memory-Safety & Strict-Isolation Determinism Check (Auto)
@@ -296,9 +297,9 @@ if ($miriAvailable) {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 4c: Kani Bit-Vector Codec & Automata Verification (Auto)
+# Gate 4c: Kani Bit-Vector Verification (mesh-codec + v2 mesh-{guard,oracle,radio})
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 4c: Kani Bit-Vector Codec & Automata Verification (mesh-codec)"
+Write-GateHeader "Gate 4c: Kani Bit-Vector Verification (mesh-codec + mesh-{guard,oracle,radio})"
 $kaniAvailable = $false
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -314,11 +315,24 @@ try {
 
 if ($kaniAvailable) {
     Invoke-Checked -WorkDir $CratesDir -Command "cargo" -Arguments @("kani", "-p", "mesh-codec", "--output-format", "terse")
-    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (15/15) verified for mesh-codec." -ForegroundColor Green
+    $ansiRegex = "$([char]27)\[[0-9;]*m"
+    $v2KaniTotal = 0
+    foreach ($kaniPkg in @("mesh-guard", "mesh-oracle", "mesh-radio")) {
+        $kaniOut = Invoke-Captured -WorkDir $CratesDir -Command "cargo" -Arguments @("kani", "-p", $kaniPkg, "--output-format", "terse")
+        $cleanKaniOut = [regex]::Replace($kaniOut, $ansiRegex, "")
+        $kaniMatch = [regex]::Match($cleanKaniOut, "Complete - ([0-9]+) successfully verified harnesses, 0 failures")
+        if (-not $kaniMatch.Success -or [int]$kaniMatch.Groups[1].Value -le 0) {
+            throw "Gate 4c FAILED: expected non-zero verified Kani harnesses with 0 failures for $kaniPkg."
+        }
+        $pkgPass = [int]$kaniMatch.Groups[1].Value
+        Write-Host "[PASS] ${kaniPkg}: ${pkgPass}/${pkgPass} Kani CBMC harnesses verified (0 failures)." -ForegroundColor Green
+        $v2KaniTotal += $pkgPass
+    }
+    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (34/34: 15 mesh-codec + ${v2KaniTotal} mesh-{guard,oracle,radio}) verified." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_KANI -eq "1") {
     throw "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available."
 } else {
-    Write-Host "[SKIP] Gate 4c: cargo kani not available on host." -ForegroundColor Yellow
+    Write-Host "[SKIP] Gate 4c: cargo kani not available on host (enforced in CI job kani-codec-verify)." -ForegroundColor Yellow
 }
 
 # ---------------------------------------------------------------------------
@@ -339,17 +353,21 @@ if ($tamarinCmd -and $maudeCmd -and $bashCmd) {
 }
 
 # ---------------------------------------------------------------------------
-# Gate 4e: Verus Unbounded Rust Refinement Verification (Auto)
+# Gate 4e: Verus Unbounded Rust Refinement Verification (mesh-verus + mesh-verus-v2)
 # ---------------------------------------------------------------------------
-Write-GateHeader "Gate 4e: Verus Unbounded Rust Refinement Verification (crates/mesh-verus)"
-$verusCmd = Get-Command "verus" -ErrorAction SilentlyContinue
-$verusExe = if ($verusCmd) { $verusCmd.Source } else { $null }
-if ($verusExe) {
-    Write-Host "Detected Verus at $verusExe"
-    $verusDir = Split-Path -Parent $verusExe
-    $verusCrateDir = Join-Path $CratesDir "mesh-verus"
+Write-GateHeader "Gate 4e: Verus Unbounded Rust Refinement Verification (mesh-verus + mesh-verus-v2)"
+function Invoke-VerusSuite {
+    param(
+        [string]$VerusExe,
+        [string]$CrateFolder,
+        [string]$CrateName,
+        [string]$ParityFileName,
+        [string[]]$ParityArgs
+    )
+    $verusDir = Split-Path -Parent $VerusExe
+    $verusCrateDir = Join-Path $CratesDir $CrateFolder
     $verusSrcDir = Join-Path $verusCrateDir "src"
-    $verusParitySrc = Join-Path $verusCrateDir "parity_check.rs"
+    $verusParitySrc = Join-Path $verusCrateDir $ParityFileName
     $verusFiles = @(Get-ChildItem -Path $verusSrcDir -Recurse -File -Filter "*.rs")
     if (Test-Path $verusParitySrc) {
         $verusFiles += Get-Item $verusParitySrc
@@ -369,15 +387,16 @@ if ($verusExe) {
     $tmpVerusDir = Join-Path ([System.IO.Path]::GetTempPath()) ("daemon-mesh-verus-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tmpVerusDir -Force | Out-Null
     try {
-        $verusOut = Invoke-Captured -WorkDir $RepoRoot -Command $verusExe -Arguments @("--compile", "--crate-type=lib", "--crate-name", "mesh_verus", "crates\mesh-verus\src\lib.rs", "--out-dir", $tmpVerusDir)
+        $libRelPath = "crates\$CrateFolder\src\lib.rs"
+        $verusOut = Invoke-Captured -WorkDir $RepoRoot -Command $VerusExe -Arguments @("--compile", "--crate-type=lib", "--crate-name", $CrateName, $libRelPath, "--out-dir", $tmpVerusDir)
         if ($verusOut -notmatch "verification results:: [0-9]+ verified, 0 errors") {
-            throw "Gate 4e FAILED: expected 'verification results:: <N> verified, 0 errors' in Verus output."
+            throw "Gate 4e FAILED: expected 'verification results:: <N> verified, 0 errors' in Verus output for $CrateFolder."
         }
-        $rlibPath = Join-Path $tmpVerusDir "libmesh_verus.rlib"
+        $rlibPath = Join-Path $tmpVerusDir "lib${CrateName}.rlib"
         if (-not (Test-Path $rlibPath)) {
             throw "Gate 4e FAILED: expected compiled artifact $rlibPath not found."
         }
-        $parityExe = Join-Path $tmpVerusDir "parity_check.exe"
+        $parityExe = Join-Path $tmpVerusDir ([System.IO.Path]::GetFileNameWithoutExtension($ParityFileName) + ".exe")
         $verusVersionJson = Join-Path $verusDir "version.json"
         $prevToolchain = $env:RUSTUP_TOOLCHAIN
         try {
@@ -394,16 +413,24 @@ if ($verusExe) {
                     $env:RUSTUP_TOOLCHAIN = ($rawToolchain.Trim() -split '\s+')[0]
                 }
             }
-            Invoke-Checked -WorkDir $RepoRoot -Command "rustc" -Arguments @("--edition=2021", "-D", "warnings", $verusParitySrc, "--extern", "mesh_verus=$rlibPath", "-L", "dependency=$verusDir", "-L", $tmpVerusDir, "-o", $parityExe)
+            Invoke-Checked -WorkDir $RepoRoot -Command "rustc" -Arguments @("--edition=2021", "-D", "warnings", $verusParitySrc, "--extern", "${CrateName}=$rlibPath", "-L", "dependency=$verusDir", "-L", $tmpVerusDir, "-o", $parityExe)
         } finally {
             $env:RUSTUP_TOOLCHAIN = $prevToolchain
         }
-        $protoVectorsFile = Join-Path $RepoRoot "vectors\v006_protocol_vectors.json"
-        Invoke-Checked -WorkDir $RepoRoot -Command $parityExe -Arguments @($VectorsFile, $protoVectorsFile)
+        Invoke-Checked -WorkDir $RepoRoot -Command $parityExe -Arguments $ParityArgs
     } finally {
         Remove-Item -Path $tmpVerusDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (253 verified, 0 errors; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery vectors)." -ForegroundColor Green
+}
+
+$verusCmd = Get-Command "verus" -ErrorAction SilentlyContinue
+$verusExe = if ($verusCmd) { $verusCmd.Source } else { $null }
+if ($verusExe) {
+    Write-Host "Detected Verus at $verusExe"
+    $protoVectorsFile = Join-Path $RepoRoot "vectors\v006_protocol_vectors.json"
+    Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus" -CrateName "mesh_verus" -ParityFileName "parity_check.rs" -ParityArgs @($VectorsFile, $protoVectorsFile)
+    Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus-v2" -CrateName "mesh_verus_v2" -ParityFileName "parity_check_v2.rs" -ParityArgs @()
+    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (484 verified, 0 errors: 253 core + 231 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 72 v2 vectors)." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_VERUS -eq "1") {
     throw "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available."
 } else {
@@ -517,14 +544,23 @@ $ciYml = Join-Path $RepoRoot ".github\workflows\ci.yml"
 $ciSh = Join-Path $RepoRoot "scripts\ci_gate.sh"
 $ciPs = Join-Path $RepoRoot "scripts\ci_gate.ps1"
 
-foreach ($reqFile in @($ciYml, $ciSh, $ciPs)) {
+$requiredCiFiles = @(
+    $ciYml,
+    $ciSh,
+    $ciPs,
+    (Join-Path $RepoRoot "scripts\run_tamarin.sh"),
+    (Join-Path $RepoRoot "scripts\run_verus.sh"),
+    (Join-Path $RepoRoot "scripts\run_verus_v2.sh"),
+    (Join-Path $RepoRoot "scripts\run_kani_v2.sh")
+)
+foreach ($reqFile in $requiredCiFiles) {
     if (-not (Test-Path $reqFile)) {
         throw "Gate 8 FAILED: missing required CI artifact $reqFile"
     }
 }
 
 $ymlText = Get-Content $ciYml -Raw
-foreach ($needle in @("ubuntu-latest", "macos-latest", "windows-latest", "leanprover/lean4:v4.36.0", "cvc5", "miri", "kani", "tamarin", "verus", "ci_gate.sh", "ci_gate.ps1")) {
+foreach ($needle in @("ubuntu-latest", "macos-latest", "windows-latest", "leanprover/lean4:v4.36.0", "cvc5", "miri", "kani", "tamarin", "verus", "ci_gate.sh", "ci_gate.ps1", "run_tamarin.sh", "run_verus.sh", "run_verus_v2.sh", "run_kani_v2.sh")) {
     if ($ymlText -notmatch [regex]::Escape($needle)) {
         throw "Gate 8 FAILED: .github/workflows/ci.yml missing required entry '$needle'."
     }
@@ -538,6 +574,17 @@ foreach ($gateMarker in @("Gate 0:", "Gate 1:", "Gate 2:", "Gate 3:", "Gate 4a:"
     }
     if ($psText -notmatch [regex]::Escape($gateMarker)) {
         throw "Gate 8 FAILED: scripts/ci_gate.ps1 missing '$gateMarker'."
+    }
+}
+
+foreach ($shV2 in @("run_kani_v2.sh", "run_verus_v2.sh")) {
+    if ($shText -notmatch [regex]::Escape($shV2)) {
+        throw "Gate 8 FAILED: scripts/ci_gate.sh missing v2 enforcement reference '$shV2'."
+    }
+}
+foreach ($psV2 in @("mesh-verus-v2", "parity_check_v2.rs", "mesh-guard", "mesh-oracle", "mesh-radio")) {
+    if ($psText -notmatch [regex]::Escape($psV2)) {
+        throw "Gate 8 FAILED: scripts/ci_gate.ps1 missing v2 enforcement reference '$psV2'."
     }
 }
 

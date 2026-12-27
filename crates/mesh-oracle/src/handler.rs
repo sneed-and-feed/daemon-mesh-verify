@@ -353,21 +353,14 @@ async fn poll_all_concurrent<'a, T>(futures: Vec<BoxedPeerFuture<'a, T>>) -> Vec
     results.into_iter().flatten().collect()
 }
 
-/// Concurrently query all `peers` over `pool` (`DAEMON_ORACLE_ALPN`) and aggregate their
-/// signed observations into a verified K-of-N [`AggregationOutcome`].
-#[allow(clippy::too_many_arguments)]
-pub async fn collect_oracle_quorum(
+async fn fetch_oracle_observations(
     endpoint: &Endpoint,
     pool: &QuicConnectionPool,
     peers: &[EndpointAddr],
     feed_id: &str,
     round: u64,
     rpc_timeout: Duration,
-    registry: &KeyRegistry,
-    state: &NodeState,
-    now: Timestamp,
-    policy: &OracleQuorumPolicy,
-) -> Result<AggregationOutcome, OracleError> {
+) -> (Vec<SignedOracleObservation>, usize) {
     let futures: Vec<BoxedPeerFuture<'_, Result<SignedOracleObservation, OracleError>>> = peers
         .iter()
         .cloned()
@@ -397,6 +390,56 @@ pub async fn collect_oracle_quorum(
         }
     }
 
+    (collected, rpc_failures)
+}
+
+/// Concurrently query all `peers` over `pool` (`DAEMON_ORACLE_ALPN`) and aggregate their
+/// signed observations into a verified K-of-N [`AggregationOutcome`].
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_oracle_quorum(
+    endpoint: &Endpoint,
+    pool: &QuicConnectionPool,
+    peers: &[EndpointAddr],
+    feed_id: &str,
+    round: u64,
+    rpc_timeout: Duration,
+    registry: &KeyRegistry,
+    state: &NodeState,
+    now: Timestamp,
+    policy: &OracleQuorumPolicy,
+) -> Result<AggregationOutcome, OracleError> {
+    let (collected, rpc_failures) =
+        fetch_oracle_observations(endpoint, pool, peers, feed_id, round, rpc_timeout).await;
+
+    let mut outcome =
+        aggregate_quorum_report(feed_id, round, &collected, registry, state, now, policy)?;
+    outcome.rejected_count = outcome.rejected_count.saturating_add(rpc_failures);
+    Ok(outcome)
+}
+
+/// Concurrently query all `peers` over `pool` (`DAEMON_ORACLE_ALPN`), then sample `clock`
+/// **after** all peer RPCs finish before aggregating into a verified K-of-N
+/// [`AggregationOutcome`].
+///
+/// Sampling `now` post-RPC prevents false future-timestamp rejections when a live wall clock
+/// crosses a 1-second boundary between request dispatch and peer observation signing.
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_oracle_quorum_with_clock(
+    endpoint: &Endpoint,
+    pool: &QuicConnectionPool,
+    peers: &[EndpointAddr],
+    feed_id: &str,
+    round: u64,
+    rpc_timeout: Duration,
+    registry: &KeyRegistry,
+    state: &NodeState,
+    clock: &dyn Clock,
+    policy: &OracleQuorumPolicy,
+) -> Result<AggregationOutcome, OracleError> {
+    let (collected, rpc_failures) =
+        fetch_oracle_observations(endpoint, pool, peers, feed_id, round, rpc_timeout).await;
+    let now = clock.now_unix_secs();
+
     let mut outcome =
         aggregate_quorum_report(feed_id, round, &collected, registry, state, now, policy)?;
     outcome.rejected_count = outcome.rejected_count.saturating_add(rpc_failures);
@@ -423,10 +466,11 @@ mod tests {
         *blake3::hash(&input).as_bytes()
     }
 
-    async fn spawn_oracle_router(
+    async fn spawn_oracle_router_with_clock(
         did: Did,
         value: ObservationValue,
         lookup: &MemoryLookup,
+        clock: Arc<dyn Clock>,
     ) -> (DaemonKeypair, Router) {
         let seed = oracle_seed(did);
         let kp = DaemonKeypair::from_seed(did, seed);
@@ -441,15 +485,19 @@ mod tests {
 
         let mut provider = StaticObservationProvider::new();
         provider.insert("btc-usd-cents", value);
-        let handler = OracleHandler::new(
-            kp.clone(),
-            Arc::new(VirtualClock::new(NOW)),
-            Arc::new(provider),
-        );
+        let handler = OracleHandler::new(kp.clone(), clock, Arc::new(provider));
         let router = Router::builder(bound.endpoint)
             .accept(DAEMON_ORACLE_ALPN, handler)
             .spawn();
         (kp, router)
+    }
+
+    async fn spawn_oracle_router(
+        did: Did,
+        value: ObservationValue,
+        lookup: &MemoryLookup,
+    ) -> (DaemonKeypair, Router) {
+        spawn_oracle_router_with_clock(did, value, lookup, Arc::new(VirtualClock::new(NOW))).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -569,5 +617,119 @@ mod tests {
         })
         .await
         .expect("loopback oracle quorum test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_oracle_quorum_with_clock_handles_wall_clock_tick_during_rpc() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Debug)]
+        struct TickingClock(AtomicU64);
+
+        impl Clock for TickingClock {
+            fn now_unix_secs(&self) -> Timestamp {
+                self.0.fetch_add(1, Ordering::SeqCst)
+            }
+        }
+
+        timeout(TEST_TIMEOUT, async {
+            let lookup = MemoryLookup::new();
+            let clock: Arc<dyn Clock> = Arc::new(TickingClock(AtomicU64::new(NOW)));
+
+            let (kp1, r1) = spawn_oracle_router_with_clock(
+                711,
+                ObservationValue::ScaledInt(1000),
+                &lookup,
+                Arc::clone(&clock),
+            )
+            .await;
+            let (kp2, r2) = spawn_oracle_router_with_clock(
+                712,
+                ObservationValue::ScaledInt(1005),
+                &lookup,
+                Arc::clone(&clock),
+            )
+            .await;
+
+            let mut registry = KeyRegistry::new();
+            registry.register(kp1.did(), kp1.verifying_key());
+            registry.register(kp2.did(), kp2.verifying_key());
+            let state = NodeState {
+                local_clock: NOW,
+                revoked_cids: Vec::new(),
+                revoked_dids: Vec::new(),
+                trusted_witnesses: Vec::new(),
+                trusted_authenticators: Vec::new(),
+                known_epochs: Vec::new(),
+                equivocators: Vec::new(),
+                quorum_k: 2,
+                max_chain_depth: 4,
+                radius_cm: 200,
+                max_witness_age_sec: 30,
+                max_presence_age_sec: 30,
+                active_root_epoch: 0,
+                active_manifest_hash: sim_core::Hash::ZERO,
+                active_successor_commitment: sim_core::Hash::ZERO,
+                root_equivocated: false,
+                recovery_pending: false,
+                recovery_start_epoch: 0,
+                recovery_delay_epochs: sim_core::DEFAULT_RECOVERY_DELAY_EPOCHS,
+                current_checkpoint_epoch: 0,
+                last_veto_epoch: None,
+                veto_cooldown_epochs: sim_core::DEFAULT_VETO_COOLDOWN_EPOCHS,
+                known_root_manifests: Vec::new(),
+            };
+
+            let client_bound = bind_offline_endpoint(
+                SecretKey::from_bytes(&oracle_seed(798)),
+                TransportMode::loopback_with(lookup.clone()),
+                None,
+            )
+            .await
+            .expect("bind client");
+            lookup.add_endpoint_info(client_bound.endpoint.addr());
+            let client = Router::builder(client_bound.endpoint).spawn();
+
+            let pool = QuicConnectionPool::new();
+            let policy = OracleQuorumPolicy {
+                quorum_k: 2,
+                max_age_sec: 60,
+                max_dispersion: 50,
+            };
+
+            // Pre-RPC timestamp is NOW; peers will sign at NOW+1 and NOW+2 as the clock ticks.
+            let pre_rpc_now = clock.now_unix_secs();
+            assert_eq!(pre_rpc_now, NOW);
+
+            let out = collect_oracle_quorum_with_clock(
+                client.endpoint(),
+                &pool,
+                &[r1.endpoint().addr(), r2.endpoint().addr()],
+                "btc-usd-cents",
+                1,
+                Duration::from_secs(3),
+                &registry,
+                &state,
+                clock.as_ref(),
+                &policy,
+            )
+            .await
+            .expect("quorum with ticking clock");
+            assert_eq!(out.rejected_count, 0);
+            let rep = out
+                .report
+                .expect("post-RPC clock sampling must accept observations across second boundary");
+            assert_eq!(rep.scaled_int_value(), Some(1002));
+            let verified_at = clock.now_unix_secs();
+            rep.verify(&registry, &state, verified_at, &policy)
+                .expect("verify report at post-RPC timestamp");
+
+            pool.close_all(0, b"done");
+            client.shutdown().await.expect("shutdown client");
+            r1.shutdown().await.expect("shutdown r1");
+            r2.shutdown().await.expect("shutdown r2");
+        })
+        .await
+        .expect("ticking clock oracle test timed out");
     }
 }

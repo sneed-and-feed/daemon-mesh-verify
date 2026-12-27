@@ -38,7 +38,7 @@ use mesh_iroh::{
 };
 use mesh_oracle::{
     DAEMON_ORACLE_ALPN, ObservationValue, OracleHandler, OracleQuorumPolicy, OracleQuorumReport,
-    StaticObservationProvider, collect_oracle_quorum,
+    StaticObservationProvider, collect_oracle_quorum_with_clock,
 };
 use mesh_radio::{RadioBridgeOutcome, RadioMeshBridge, RadioMtuProfile, UdpRadioLink};
 use serde::Deserialize;
@@ -2085,11 +2085,10 @@ async fn run_oracle_consensus_round(
 
     let registry = req.manifest.build_key_registry();
     let (_, genesis_epoch) = build_genesis_epoch(req.ceremony.seed, req.ceremony.genesis_timestamp);
-    let now = req.clock.now_unix_secs();
-    let state = build_initial_state(genesis_epoch, now);
+    let state = build_initial_state(genesis_epoch, req.clock.now_unix_secs());
     let pool = QuicConnectionPool::new();
 
-    let outcome = collect_oracle_quorum(
+    let outcome = collect_oracle_quorum_with_clock(
         client_router.endpoint(),
         &pool,
         &peer_addrs,
@@ -2098,11 +2097,11 @@ async fn run_oracle_consensus_round(
         Duration::from_secs(5),
         &registry,
         &state,
-        now,
+        req.clock.as_ref(),
         req.policy,
     )
     .await
-    .map_err(|e| format!("collect_oracle_quorum failed: {e}"))?;
+    .map_err(|e| format!("collect_oracle_quorum_with_clock failed: {e}"))?;
 
     let connects = pool.connect_count();
     let reuses = pool.reuse_count();
@@ -2115,8 +2114,9 @@ async fn run_oracle_consensus_round(
     let report = outcome
         .report
         .ok_or_else(|| format!("oracle quorum not reached for feed '{}'", req.feed_id))?;
+    let verified_at = req.clock.now_unix_secs();
     report
-        .verify(&registry, &state, now, req.policy)
+        .verify(&registry, &state, verified_at, req.policy)
         .map_err(|e| format!("OracleQuorumReport verification failed: {e}"))?;
     let cbor_bytes = report
         .encode_dag_cbor()

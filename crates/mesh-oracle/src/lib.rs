@@ -14,7 +14,7 @@ pub use crate::consensus::{
 pub use crate::handler::{
     DAEMON_ORACLE_ALPN, MAX_ORACLE_FRAME_BYTES, ObservationProvider, OracleHandler, OracleRequest,
     OracleResponse, StaticObservationProvider, TAG_ORACLE_REQUEST, TAG_ORACLE_RESPONSE,
-    collect_oracle_quorum, request_oracle_observation,
+    collect_oracle_quorum, collect_oracle_quorum_with_clock, request_oracle_observation,
 };
 
 #[cfg(kani)]

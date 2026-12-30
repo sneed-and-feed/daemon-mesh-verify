@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 //! Unbounded Verus proofs for the 64-byte-aligned 8-shell Littlewood-Paley
 //! chiral dyadic cascade (`ChiralDyadicCell64`), branchless hardware-constant-time
-//! signed division (`ct_sdiv_q32`), rational Cayley `SO(2)` rotor (`cayley_so2_q12`),
+//! signed division (`ct_sdiv_q32`), single-octave Newton-Raphson reciprocal
+//! (`ct_recip_octave_q54`), rational Cayley `SO(2)` Q30 rotor (`cayley_so2_q12`),
 //! discrete Besov `B^s_{infty,1}` Banach viscous decay (`viscous_damp` / `step`),
 //! and 4-regular twisted-torus topology (`helical_torus_neighbors`).
 //!
 //! Proves directly on executable Rust with zero proof bypasses:
 //! 1. `ct_sdiv_q32(num, denom)` has zero arithmetic overflow and computes the exact
 //!    truncating signed quotient `num / denom` for `denom in [16_777_216, 33_554_432]`
-//!    and `|num| < denom * 2^32`.
+//!    and `|num| < denom * 2^32`; `ct_recip_octave_q54(d)` computes exact
+//!    `floor(2^54 / d)` with 0 ULP error across all `d in [2^24, 2^25]`.
 //! 2. `cayley_so2_q12(x, y, w_q12)` has zero `i64`/`i32` overflow across ALL
 //!    `(x, y, w_q12): (i32, i32, i32)`, satisfies the exact integer ring identity
-//!    `(s2 - w^2)^2 + (8192*w)^2 == (s2 + w^2)^2`, and preserves unbounded `L^2`
+//!    `(s2 - w^2)^2 + (8192*w)^2 == (s2 + w^2)^2`, keeps the Q30 rotor strictly
+//!    inside the unit disk `c_q30^2 + s_q30^2 <= 2^60`, and preserves unbounded `L^2`
 //!    energy `(nx as int)^2 + (ny as int)^2 <= (x as int)^2 + (y as int)^2`.
 //! 3. `viscous_damp(nu_q12)` with `nu_q12 > 0` strictly decreases `besov_peak_norm(0)`
 //!    whenever `besov_peak_norm(0) > 0` (and stays `0` at `0`), and full `step()`
@@ -582,6 +585,339 @@ proof fn lemma_trunc_div_sq_le(a: int, d: int, q: int)
     }
 }
 
+/// Bit-vector equivalence of unsigned `v >> 24` with exact floor division `v / 2^24`.
+proof fn lemma_u64_shr24(v: u64)
+    ensures
+        0int <= (v as int) - ((v >> 24u64) as int) * 16_777_216int < 16_777_216int,
+        ((v >> 24u64) as int) == (v as int) / 16_777_216int,
+{
+    let q: u64 = v >> 24u64;
+    assert(
+        ((q as u128) << 24u128) <= (v as u128)
+            && (v as u128) - ((q as u128) << 24u128) < 16_777_216u128
+            && ((q as u128) << 24u128) == (q as u128) * 16_777_216u128
+    ) by (bit_vector)
+        requires
+            q == (v >> 24u64),
+    ;
+    assert((q as int) == (v as int) / 16_777_216int) by (nonlinear_arith)
+        requires
+            0int <= (v as int) - (q as int) * 16_777_216int < 16_777_216int,
+    ;
+}
+
+/// Bit-vector equivalence of unsigned `v >> 30` with exact floor division `v / 2^30`.
+proof fn lemma_u64_shr30(v: u64)
+    ensures
+        0int <= (v as int) - ((v >> 30u64) as int) * 1_073_741_824int < 1_073_741_824int,
+        ((v >> 30u64) as int) == (v as int) / 1_073_741_824int,
+{
+    let q: u64 = v >> 30u64;
+    assert(
+        ((q as u128) << 30u128) <= (v as u128)
+            && (v as u128) - ((q as u128) << 30u128) < 1_073_741_824u128
+            && ((q as u128) << 30u128) == (q as u128) * 1_073_741_824u128
+    ) by (bit_vector)
+        requires
+            q == (v >> 30u64),
+    ;
+    assert((q as int) == (v as int) / 1_073_741_824int) by (nonlinear_arith)
+        requires
+            0int <= (v as int) - (q as int) * 1_073_741_824int < 1_073_741_824int,
+    ;
+}
+
+/// Branchless truncating-toward-zero division by `2^24` across ALL `v: i64`.
+proof fn lemma_ct_trunc_shr24_bound(v: i64)
+    ensures
+        ({
+            let bias: i64 = (v >> 63i64) & 0x00FF_FFFFi64;
+            let q: i64 = v.wrapping_add(bias) >> 24i64;
+            (v >= 0i64 ==> (0int <= (v as int) - (q as int) * 16_777_216int
+                && (v as int) - (q as int) * 16_777_216int < 16_777_216int))
+                && (v < 0i64 ==> (-16_777_216int < (v as int) - (q as int) * 16_777_216int
+                    && (v as int) - (q as int) * 16_777_216int <= 0int))
+        }),
+{
+    let bias: i64 = (v >> 63i64) & 0x00FF_FFFFi64;
+    let sum: i64 = v.wrapping_add(bias);
+    let q: i64 = sum >> 24i64;
+    assert(
+        ((i64::MIN as i128) <= (v as i128) + (bias as i128)
+            && (v as i128) + (bias as i128) <= (i64::MAX as i128))
+            && ((sum as i128) == (v as i128) + (bias as i128))
+            && (v >= 0i64 ==> (0i128 <= (v as i128) - ((q as i128) << 24i128)
+                && (v as i128) - ((q as i128) << 24i128) < 16_777_216i128))
+            && (v < 0i64 ==> (-16_777_216i128 < (v as i128) - ((q as i128) << 24i128)
+                && (v as i128) - ((q as i128) << 24i128) <= 0i128))
+            && (((q as i128) << 24i128) == (q as i128) * 16_777_216i128)
+    ) by (bit_vector)
+        requires
+            bias == ((v >> 63i64) & 0x00FF_FFFFi64),
+            sum == v.wrapping_add(bias),
+            q == (sum >> 24i64),
+    ;
+}
+
+/// Branchless truncating-toward-zero division by `2^30` across ALL `v: i64`.
+proof fn lemma_ct_trunc_shr30_bound(v: i64)
+    ensures
+        ({
+            let bias: i64 = (v >> 63i64) & 0x3FFF_FFFFi64;
+            let q: i64 = v.wrapping_add(bias) >> 30i64;
+            (v >= 0i64 ==> (0int <= (v as int) - (q as int) * 1_073_741_824int
+                && (v as int) - (q as int) * 1_073_741_824int < 1_073_741_824int))
+                && (v < 0i64 ==> (-1_073_741_824int < (v as int) - (q as int) * 1_073_741_824int
+                    && (v as int) - (q as int) * 1_073_741_824int <= 0int))
+        }),
+{
+    let bias: i64 = (v >> 63i64) & 0x3FFF_FFFFi64;
+    let sum: i64 = v.wrapping_add(bias);
+    let q: i64 = sum >> 30i64;
+    assert(
+        ((i64::MIN as i128) <= (v as i128) + (bias as i128)
+            && (v as i128) + (bias as i128) <= (i64::MAX as i128))
+            && ((sum as i128) == (v as i128) + (bias as i128))
+            && (v >= 0i64 ==> (0i128 <= (v as i128) - ((q as i128) << 30i128)
+                && (v as i128) - ((q as i128) << 30i128) < 1_073_741_824i128))
+            && (v < 0i64 ==> (-1_073_741_824i128 < (v as i128) - ((q as i128) << 30i128)
+                && (v as i128) - ((q as i128) << 30i128) <= 0i128))
+            && (((q as i128) << 30i128) == (q as i128) * 1_073_741_824i128)
+    ) by (bit_vector)
+        requires
+            bias == ((v >> 63i64) & 0x3FFF_FFFFi64),
+            sum == v.wrapping_add(bias),
+            q == (sum >> 30i64),
+    ;
+}
+
+/// Quadratic Newton-Raphson step invariant: ceiling-rounded `p = ceil(d * r / 2^24)`
+/// ensures `p * (2^31 - p) == 2^60 - (p - 2^30)^2 <= 2^60`, so `d * r_out <= 2^54`,
+/// `r_out <= 2^30`, and the residual contracts quadratically.
+proof fn lemma_nr_step_q54_underestimates(d: int, r: int, p: int, q: int, r_out: int)
+    requires
+        16_777_216int <= d <= 33_554_432int,
+        0int <= r <= 1_073_741_824int,
+        0int <= (d * r + 16_777_215int) - p * 16_777_216int < 16_777_216int,
+        q == 2_147_483_648int - p,
+        0int <= r * q - r_out * 1_073_741_824int < 1_073_741_824int,
+    ensures
+        0int <= p <= 2_147_483_648int,
+        0int <= q <= 2_147_483_648int,
+        0int <= r_out <= 1_073_741_824int,
+        d * r_out <= 18_014_398_509_481_984int,
+        (18_014_398_509_481_984int - d * r_out) * 1_073_741_824int
+            <= 16_777_216int * (p - 1_073_741_824int) * (p - 1_073_741_824int)
+                + 16_777_215int * q + d * 1_073_741_823int,
+{
+    assert(0int <= p <= 2_147_483_648int && 0int <= q <= 2_147_483_648int) by (nonlinear_arith)
+        requires
+            16_777_216int <= d <= 33_554_432int,
+            0int <= r <= 1_073_741_824int,
+            0int <= (d * r + 16_777_215int) - p * 16_777_216int < 16_777_216int,
+            q == 2_147_483_648int - p,
+    ;
+    let diff: int = p - 1_073_741_824int;
+    assert(p * q == 1_152_921_504_606_846_976int - diff * diff && diff * diff >= 0int)
+        by (nonlinear_arith)
+        requires
+            q == 2_147_483_648int - p,
+            diff == p - 1_073_741_824int,
+    ;
+    assert(d * r <= p * 16_777_216int && p * 16_777_216int - 16_777_215int <= d * r);
+    assert(d * r_out * 1_073_741_824int <= 18_014_398_509_481_984int * 1_073_741_824int)
+        by (nonlinear_arith)
+        requires
+            d >= 16_777_216int,
+            q >= 0int,
+            d * r <= p * 16_777_216int,
+            r_out * 1_073_741_824int <= r * q,
+            p * q == 1_152_921_504_606_846_976int - diff * diff,
+            diff * diff >= 0int,
+    ;
+    assert(d * r_out <= 18_014_398_509_481_984int && 0int <= r_out <= 1_073_741_824int)
+        by (nonlinear_arith)
+        requires
+            d >= 16_777_216int,
+            r >= 0int,
+            q >= 0int,
+            0int <= r * q - r_out * 1_073_741_824int < 1_073_741_824int,
+            d * r_out * 1_073_741_824int <= 18_014_398_509_481_984int * 1_073_741_824int,
+    ;
+    assert(
+        (18_014_398_509_481_984int - d * r_out) * 1_073_741_824int
+            <= 16_777_216int * diff * diff + 16_777_215int * q + d * 1_073_741_823int
+    ) by (nonlinear_arith)
+        requires
+            d >= 16_777_216int,
+            q >= 0int,
+            p * 16_777_216int - 16_777_215int <= d * r,
+            r * q - 1_073_741_823int <= r_out * 1_073_741_824int,
+            p * q == 1_152_921_504_606_846_976int - diff * diff,
+    ;
+}
+
+/// Shared Q30 Cayley rotor lies strictly inside the closed unit disk:
+/// `c_q30^2 + s_q30^2 <= 2^60`, derived from `n1^2 + n2^2 == d^2` and `d * r <= 2^54`.
+proof fn lemma_rotor_q30_unit_disk(
+    w: int,
+    d: int,
+    r: int,
+    n1: int,
+    n2: int,
+    c_q30: int,
+    s_q30: int,
+)
+    requires
+        -4096int <= w <= 4096int,
+        d == 16_777_216int + w * w,
+        n1 == 16_777_216int - w * w,
+        n2 == 8192int * w,
+        0int <= r,
+        d * r <= 18_014_398_509_481_984int,
+        0int <= c_q30,
+        c_q30 * 16_777_216int <= n1 * r,
+        s_q30 == spec_trunc_div(n2 * r, 16_777_216int),
+    ensures
+        c_q30 * c_q30 + s_q30 * s_q30 <= 1_152_921_504_606_846_976int,
+{
+    lemma_cayley_ring_identity(w);
+    lemma_trunc_div_sq_le(n2 * r, 16_777_216int, s_q30);
+    let scale: int = 16_777_216int;
+    let s2: int = scale * scale;
+    let c2: int = c_q30 * c_q30;
+    let sq2: int = s_q30 * s_q30;
+    let dr: int = d * r;
+    assert(c2 * s2 <= (n1 * r) * (n1 * r)) by (nonlinear_arith)
+        requires
+            0int <= c_q30,
+            scale == 16_777_216int,
+            s2 == scale * scale,
+            c2 == c_q30 * c_q30,
+            c_q30 * scale <= n1 * r,
+    ;
+    assert(sq2 * s2 <= (n2 * r) * (n2 * r)) by (nonlinear_arith)
+        requires
+            scale == 16_777_216int,
+            s2 == scale * scale,
+            sq2 == s_q30 * s_q30,
+            (s_q30 * scale) * (s_q30 * scale) <= (n2 * r) * (n2 * r),
+    ;
+    assert((n1 * r) * (n1 * r) + (n2 * r) * (n2 * r) == dr * dr) by (nonlinear_arith)
+        requires
+            n1 * n1 + n2 * n2 == d * d,
+            dr == d * r,
+    ;
+    assert(d >= 16_777_216int && dr >= 0int) by (nonlinear_arith)
+        requires
+            d == 16_777_216int + w * w,
+            0int <= r,
+            dr == d * r,
+    ;
+    assert(dr * dr <= 1_152_921_504_606_846_976int * s2) by (nonlinear_arith)
+        requires
+            0int <= dr <= 18_014_398_509_481_984int,
+            s2 == 16_777_216int * 16_777_216int,
+    ;
+    assert((c2 + sq2) * s2 <= 1_152_921_504_606_846_976int * s2) by (nonlinear_arith)
+        requires
+            c2 * s2 <= (n1 * r) * (n1 * r),
+            sq2 * s2 <= (n2 * r) * (n2 * r),
+            (n1 * r) * (n1 * r) + (n2 * r) * (n2 * r) == dr * dr,
+            dr * dr <= 1_152_921_504_606_846_976int * s2,
+    ;
+    assert(c2 + sq2 <= 1_152_921_504_606_846_976int) by (nonlinear_arith)
+        requires
+            s2 == 16_777_216int * 16_777_216int,
+            (c2 + sq2) * s2 <= 1_152_921_504_606_846_976int * s2,
+    ;
+}
+
+/// Lagrange identity + truncating Q30 shift + clamp proves exact unbounded `L^2`
+/// energy non-increase `nx^2 + ny^2 <= qx^2 + qy^2 <= x^2 + y^2`.
+proof fn lemma_cayley_so2_q12_l2_non_increase(
+    x: int,
+    y: int,
+    c_q30: int,
+    s_q30: int,
+    vx: int,
+    vy: int,
+    qx: int,
+    qy: int,
+    nx: int,
+    ny: int,
+)
+    requires
+        c_q30 * c_q30 + s_q30 * s_q30 <= 1_152_921_504_606_846_976int,
+        vx == c_q30 * x - s_q30 * y,
+        vy == s_q30 * x + c_q30 * y,
+        qx == spec_trunc_div(vx, 1_073_741_824int),
+        qy == spec_trunc_div(vy, 1_073_741_824int),
+        spec_abs_int(nx) <= spec_abs_int(qx),
+        spec_abs_int(ny) <= spec_abs_int(qy),
+    ensures
+        qx * qx + qy * qy <= x * x + y * y,
+        nx * nx + ny * ny <= x * x + y * y,
+{
+    let a: int = c_q30 * x;
+    let b: int = s_q30 * y;
+    let c: int = s_q30 * x;
+    let d: int = c_q30 * y;
+    let norm_r: int = c_q30 * c_q30 + s_q30 * s_q30;
+    let r2: int = x * x + y * y;
+    assert(vx * vx == a * a - 2 * (a * b) + b * b) by (nonlinear_arith)
+        requires vx == a - b,
+    ;
+    assert(vy * vy == c * c + 2 * (c * d) + d * d) by (nonlinear_arith)
+        requires vy == c + d,
+    ;
+    assert(a * b == c * d) by (nonlinear_arith)
+        requires a == c_q30 * x, b == s_q30 * y, c == s_q30 * x, d == c_q30 * y,
+    ;
+    assert(a * a + c * c == norm_r * (x * x)) by (nonlinear_arith)
+        requires a == c_q30 * x, c == s_q30 * x, norm_r == c_q30 * c_q30 + s_q30 * s_q30,
+    ;
+    assert(b * b + d * d == norm_r * (y * y)) by (nonlinear_arith)
+        requires b == s_q30 * y, d == c_q30 * y, norm_r == c_q30 * c_q30 + s_q30 * s_q30,
+    ;
+    assert(norm_r * (x * x) + norm_r * (y * y) == norm_r * r2) by (nonlinear_arith)
+        requires r2 == x * x + y * y,
+    ;
+    assert(vx * vx + vy * vy == norm_r * r2);
+    lemma_trunc_div_sq_le(vx, 1_073_741_824int, qx);
+    lemma_trunc_div_sq_le(vy, 1_073_741_824int, qy);
+    let q2: int = qx * qx + qy * qy;
+    let s2: int = 1_152_921_504_606_846_976int;
+    assert(q2 * s2 <= vx * vx + vy * vy) by (nonlinear_arith)
+        requires
+            q2 == qx * qx + qy * qy,
+            s2 == 1_073_741_824int * 1_073_741_824int,
+            (qx * 1_073_741_824int) * (qx * 1_073_741_824int) <= vx * vx,
+            (qy * 1_073_741_824int) * (qy * 1_073_741_824int) <= vy * vy,
+    ;
+    assert(r2 >= 0int) by (nonlinear_arith)
+        requires
+            r2 == x * x + y * y,
+    ;
+    assert(q2 * s2 <= s2 * r2) by (nonlinear_arith)
+        requires
+            q2 * s2 <= vx * vx + vy * vy,
+            vx * vx + vy * vy == norm_r * r2,
+            norm_r <= s2,
+            r2 >= 0int,
+    ;
+    assert(q2 <= r2) by (nonlinear_arith)
+        requires
+            s2 == 1_152_921_504_606_846_976int,
+            q2 * s2 <= s2 * r2,
+    ;
+    assert(nx * nx <= qx * qx && ny * ny <= qy * qy) by (nonlinear_arith)
+        requires
+            spec_abs_int(nx) <= spec_abs_int(qx),
+            spec_abs_int(ny) <= spec_abs_int(qy),
+    ;
+}
+
 /// Bit-vector overflow freedom for `step()` angular rate shift arithmetic.
 proof fn lemma_step_rate_shift_no_overflow(u: i32, bias: i64, sh: u32)
     requires
@@ -861,6 +1197,24 @@ pub fn sat_mul_u64(a: u64, b: u64) -> (res: u64)
     }
 }
 
+/// Branchless unsigned less-than mask: returns `u64::MAX` if `a < b`, else `0u64`.
+pub fn ct_lt_mask_u64(a: u64, b: u64) -> (res: u64)
+    ensures
+        a < b ==> res == u64::MAX,
+        a >= b ==> res == 0u64,
+{
+    let borrow_msb: u64 = ((!a) & b) | (((!a) | b) & a.wrapping_sub(b));
+    let res: u64 = ((borrow_msb as i64) >> 63i64) as u64;
+    proof {
+        assert((a < b ==> res == u64::MAX) && (a >= b ==> res == 0u64)) by (bit_vector)
+            requires
+                borrow_msb == (((!a) & b) | (((!a) | b) & a.wrapping_sub(b))),
+                res == (((borrow_msb as i64) >> 63i64) as u64),
+        ;
+    }
+    res
+}
+
 /// 64-byte cache-line-aligned 8-shell Littlewood-Paley chiral dyadic state cell.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,6 +1438,315 @@ impl ChiralDyadicCell64 {
         res
     }
 
+    /// Branchless truncating-toward-zero division by `2^24` across ALL `v: i64`.
+    pub fn ct_trunc_shr24(v: i64) -> (res: i64)
+        ensures
+            (res as int) == spec_trunc_div(v as int, 16_777_216int),
+            v >= 0i64 ==> (0i64 <= res && (res as int) * 16_777_216int <= (v as int)),
+            v <= 0i64 ==> (res <= 0i64 && (v as int) <= (res as int) * 16_777_216int),
+            spec_abs_int(res as int) * 16_777_216int <= spec_abs_int(v as int),
+    {
+        let bias: i64 = (v >> 63i64) & 0x00FF_FFFFi64;
+        let q: i64 = v.wrapping_add(bias) >> 24i64;
+        proof {
+            lemma_ct_trunc_shr24_bound(v);
+            lemma_trunc_div_unique(v as int, 16_777_216int, q as int);
+            assert(spec_abs_int(q as int) * 16_777_216int <= spec_abs_int(v as int))
+                by (nonlinear_arith)
+                requires
+                    v >= 0i64 ==> (0int <= (v as int) - (q as int) * 16_777_216int
+                        && (v as int) - (q as int) * 16_777_216int < 16_777_216int),
+                    v < 0i64 ==> (-16_777_216int < (v as int) - (q as int) * 16_777_216int
+                        && (v as int) - (q as int) * 16_777_216int <= 0int),
+            ;
+        }
+        q
+    }
+
+    /// Branchless truncating-toward-zero division by `2^30` across ALL `v: i64`.
+    pub fn ct_trunc_shr30(v: i64) -> (res: i64)
+        ensures
+            (res as int) == spec_trunc_div(v as int, 1_073_741_824int),
+            v >= 0i64 ==> (0i64 <= res && (res as int) * 1_073_741_824int <= (v as int)),
+            v <= 0i64 ==> (res <= 0i64 && (v as int) <= (res as int) * 1_073_741_824int),
+            spec_abs_int(res as int) * 1_073_741_824int <= spec_abs_int(v as int),
+    {
+        let bias: i64 = (v >> 63i64) & 0x3FFF_FFFFi64;
+        let q: i64 = v.wrapping_add(bias) >> 30i64;
+        proof {
+            lemma_ct_trunc_shr30_bound(v);
+            lemma_trunc_div_unique(v as int, 1_073_741_824int, q as int);
+            assert(spec_abs_int(q as int) * 1_073_741_824int <= spec_abs_int(v as int))
+                by (nonlinear_arith)
+                requires
+                    v >= 0i64 ==> (0int <= (v as int) - (q as int) * 1_073_741_824int
+                        && (v as int) - (q as int) * 1_073_741_824int < 1_073_741_824int),
+                    v < 0i64 ==> (-1_073_741_824int < (v as int) - (q as int) * 1_073_741_824int
+                        && (v as int) - (q as int) * 1_073_741_824int <= 0int),
+            ;
+        }
+        q
+    }
+
+    /// One Newton-Raphson reciprocal step at Q54 fixed-point scale for `d in [2^24, 2^25]`.
+    ///
+    /// Guarantees `d * r_out <= 2^54`, `r_out <= 2^30`, and quadratic error contraction.
+    pub fn nr_step_q54(d: u32, r: u32) -> (r_out: u32)
+        requires
+            16_777_216u32 <= d <= 33_554_432u32,
+            r <= 1_073_741_824u32,
+        ensures
+            r_out <= 1_073_741_824u32,
+            (d as int) * (r_out as int) <= 18_014_398_509_481_984int,
+            ({
+                let p: int = ((d as int) * (r as int) + 16_777_215int) / 16_777_216int;
+                let diff: int = p - 1_073_741_824int;
+                (18_014_398_509_481_984int - (d as int) * (r_out as int)) * 1_073_741_824int
+                    <= 16_777_216int * diff * diff
+                        + 16_777_215int * (2_147_483_648int - p)
+                        + (d as int) * 1_073_741_823int
+            }),
+    {
+        proof {
+            assert((d as int) * (r as int) + 16_777_215int <= 36_028_797_035_741_183int)
+                by (nonlinear_arith)
+                requires
+                    16_777_216u32 <= d <= 33_554_432u32,
+                    r <= 1_073_741_824u32,
+            ;
+        }
+        let dr_ceil: u64 = (d as u64) * (r as u64) + 0x00FF_FFFFu64;
+        proof {
+            lemma_u64_shr24(dr_ceil);
+        }
+        let p_u64: u64 = dr_ceil >> 24u64;
+        proof {
+            assert(p_u64 <= 0x8000_0000u64) by (nonlinear_arith)
+                requires
+                    dr_ceil <= 36_028_797_035_741_183u64,
+                    0int <= (dr_ceil as int) - (p_u64 as int) * 16_777_216int < 16_777_216int,
+            ;
+        }
+        let p: u32 = p_u64 as u32;
+        let q: u32 = 0x8000_0000u32 - p;
+        proof {
+            assert((r as int) * (q as int) <= 2_305_843_009_213_693_952int) by (nonlinear_arith)
+                requires
+                    r <= 1_073_741_824u32,
+                    q <= 0x8000_0000u32,
+            ;
+        }
+        let rq: u64 = (r as u64) * (q as u64);
+        proof {
+            lemma_u64_shr30(rq);
+        }
+        let r_out_u64: u64 = rq >> 30u64;
+        proof {
+            lemma_nr_step_q54_underestimates(
+                d as int,
+                r as int,
+                p as int,
+                q as int,
+                r_out_u64 as int,
+            );
+        }
+        r_out_u64 as u32
+    }
+
+    /// Branchless 1-ULP reciprocal polish step: increments `r` by `1` iff
+    /// `d * (r + 1) <= 2^54`, preserving `d * r_out <= 2^54` and `r_out <= 2^30`.
+    pub fn ct_recip_polish_step(d: u32, r: u32) -> (r_out: u32)
+        requires
+            16_777_216u32 <= d <= 33_554_432u32,
+            r <= 1_073_741_824u32,
+            (d as int) * (r as int) <= 18_014_398_509_481_984int,
+        ensures
+            (r_out as int) == if (d as int) * ((r as int) + 1int) <= 18_014_398_509_481_984int {
+                (r as int) + 1int
+            } else {
+                r as int
+            },
+            (d as int) * (r_out as int) <= 18_014_398_509_481_984int,
+            r_out <= 1_073_741_824u32,
+    {
+        let next_r: u64 = (r as u64) + 1u64;
+        proof {
+            assert((d as int) * (next_r as int) <= 36_028_797_052_518_400int) by (nonlinear_arith)
+                requires
+                    16_777_216u32 <= d <= 33_554_432u32,
+                    next_r <= 1_073_741_825u64,
+            ;
+            assert((1u64 << 54u64) == 18_014_398_509_481_984u64) by (bit_vector);
+        }
+        let prod: u64 = (d as u64) * next_r;
+        let lt: u64 = ct_lt_mask_u64(1u64 << 54u64, prod);
+        let le_mask: u64 = !lt;
+        let inc: u64 = 1u64 & le_mask;
+        proof {
+            assert(
+                (lt == 0u64 ==> (le_mask == u64::MAX && inc == 1u64))
+                    && (lt == u64::MAX ==> (le_mask == 0u64 && inc == 0u64))
+            ) by (bit_vector)
+                requires
+                    le_mask == !lt,
+                    inc == (1u64 & le_mask),
+            ;
+        }
+        let out_u64: u64 = (r as u64) + inc;
+        proof {
+            assert((d as int) * (out_u64 as int) <= 18_014_398_509_481_984int
+                && out_u64 <= 1_073_741_824u64) by (nonlinear_arith)
+                requires
+                    16_777_216u32 <= d <= 33_554_432u32,
+                    r <= 1_073_741_824u32,
+                    (d as int) * (r as int) <= 18_014_398_509_481_984int,
+                    prod == (d as u64) * ((r as u64) + 1u64),
+                    inc == if prod <= 18_014_398_509_481_984u64 { 1u64 } else { 0u64 },
+                    out_u64 == (r as u64) + inc,
+            ;
+        }
+        out_u64 as u32
+    }
+
+    /// Branchless, `idiv`-free single-octave Newton-Raphson reciprocal computing exact
+    /// `floor(2^54 / d)` with 0 ULP error across all `d in [2^24, 2^25]`.
+    pub fn ct_recip_octave_q54(d: u32) -> (r: u32)
+        requires
+            16_777_216u32 <= d <= 33_554_432u32,
+        ensures
+            r <= 1_073_741_824u32,
+            (d as int) * (r as int) <= 18_014_398_509_481_984int,
+            (r as int) == 18_014_398_509_481_984int / (d as int),
+    {
+        proof {
+            assert(505_290_270int * 16_777_216int <= 505_290_270int * (d as int)
+                && 505_290_270int * (d as int) <= 505_290_270int * 33_554_432int) by (nonlinear_arith)
+                requires
+                    16_777_216u32 <= d <= 33_554_432u32,
+            ;
+        }
+        let seed_prod: u64 = 505_290_270u64 * (d as u64);
+        proof {
+            lemma_u64_shr24(seed_prod);
+        }
+        let seed_term_u64: u64 = seed_prod >> 24u64;
+        proof {
+            assert(505_290_270u64 <= seed_term_u64 <= 1_010_580_540u64) by (nonlinear_arith)
+                requires
+                    505_290_270int * 16_777_216int <= (seed_prod as int)
+                        <= 505_290_270int * 33_554_432int,
+                    0int <= (seed_prod as int) - (seed_term_u64 as int) * 16_777_216int
+                        < 16_777_216int,
+            ;
+        }
+        let r0: u32 = 1_515_870_810u32 - (seed_term_u64 as u32);
+        let r1: u32 = Self::nr_step_q54(d, r0);
+        let r2: u32 = Self::nr_step_q54(d, r1);
+        let r3: u32 = Self::nr_step_q54(d, r2);
+        let r4: u32 = Self::ct_recip_polish_step(d, r3);
+        let r5: u32 = Self::ct_recip_polish_step(d, r4);
+
+        proof {
+            // Seed minimax error bound: |p0 - 2^30| <= 63_161_286
+            let d_i: int = d as int;
+            let p0: int = (d_i * (r0 as int) + 16_777_215int) / 16_777_216int;
+            assert(-63_161_286int <= p0 - 1_073_741_824int <= 63_161_286int) by (nonlinear_arith)
+                requires
+                    16_777_216int <= d_i <= 33_554_432int,
+                    0int <= 505_290_270int * d_i - (seed_term_u64 as int) * 16_777_216int
+                        < 16_777_216int,
+                    (r0 as int) == 1_515_870_810int - (seed_term_u64 as int),
+                    p0 == (d_i * (r0 as int) + 16_777_215int) / 16_777_216int,
+            ;
+            // Step 1 quadratic contraction: 0 <= 2^54 - d * r1 <= 62_335_000_000_000
+            let e1: int = 18_014_398_509_481_984int - d_i * (r1 as int);
+            assert(0int <= e1 <= 62_335_000_000_000int) by (nonlinear_arith)
+                requires
+                    16_777_216int <= d_i <= 33_554_432int,
+                    e1 == 18_014_398_509_481_984int - d_i * (r1 as int),
+                    e1 >= 0int,
+                    -63_161_286int <= p0 - 1_073_741_824int <= 63_161_286int,
+                    e1 * 1_073_741_824int
+                        <= 16_777_216int * (p0 - 1_073_741_824int) * (p0 - 1_073_741_824int)
+                            + 16_777_215int * (2_147_483_648int - p0)
+                            + d_i * 1_073_741_823int,
+            ;
+            // Step 2 quadratic contraction: 0 <= 2^54 - d * r2 <= 215_800_000_000
+            let p1: int = (d_i * (r1 as int) + 16_777_215int) / 16_777_216int;
+            assert(-3_715_456int <= p1 - 1_073_741_824int <= 0int) by (nonlinear_arith)
+                requires
+                    0int <= e1 <= 62_335_000_000_000int,
+                    e1 == 18_014_398_509_481_984int - d_i * (r1 as int),
+                    p1 == (d_i * (r1 as int) + 16_777_215int) / 16_777_216int,
+            ;
+            let e2: int = 18_014_398_509_481_984int - d_i * (r2 as int);
+            assert(0int <= e2 <= 215_800_000_000int) by (nonlinear_arith)
+                requires
+                    16_777_216int <= d_i <= 33_554_432int,
+                    e2 == 18_014_398_509_481_984int - d_i * (r2 as int),
+                    e2 >= 0int,
+                    -3_715_456int <= p1 - 1_073_741_824int <= 0int,
+                    e2 * 1_073_741_824int
+                        <= 16_777_216int * (p1 - 1_073_741_824int) * (p1 - 1_073_741_824int)
+                            + 16_777_215int * (2_147_483_648int - p1)
+                            + d_i * 1_073_741_823int,
+            ;
+            // Step 3 quadratic contraction: 0 <= 2^54 - d * r3 < 3 * d
+            let p2: int = (d_i * (r2 as int) + 16_777_215int) / 16_777_216int;
+            assert(-12_863int <= p2 - 1_073_741_824int <= 0int) by (nonlinear_arith)
+                requires
+                    0int <= e2 <= 215_800_000_000int,
+                    e2 == 18_014_398_509_481_984int - d_i * (r2 as int),
+                    p2 == (d_i * (r2 as int) + 16_777_215int) / 16_777_216int,
+            ;
+            let e3: int = 18_014_398_509_481_984int - d_i * (r3 as int);
+            assert(0int <= e3 < 3int * d_i) by (nonlinear_arith)
+                requires
+                    16_777_216int <= d_i <= 33_554_432int,
+                    e3 == 18_014_398_509_481_984int - d_i * (r3 as int),
+                    e3 >= 0int,
+                    -12_863int <= p2 - 1_073_741_824int <= 0int,
+                    e3 * 1_073_741_824int
+                        <= 16_777_216int * (p2 - 1_073_741_824int) * (p2 - 1_073_741_824int)
+                            + 16_777_215int * (2_147_483_648int - p2)
+                            + d_i * 1_073_741_823int,
+            ;
+            // Two polish steps reduce remainder from < 3*d to < d => exact floor(2^54 / d)
+            let e4: int = 18_014_398_509_481_984int - d_i * (r4 as int);
+            assert(0int <= e4 < 2int * d_i) by (nonlinear_arith)
+                requires
+                    d_i > 0int,
+                    0int <= e3 < 3int * d_i,
+                    e3 == 18_014_398_509_481_984int - d_i * (r3 as int),
+                    e4 == 18_014_398_509_481_984int - d_i * (r4 as int),
+                    (r4 as int) == if d_i * ((r3 as int) + 1int) <= 18_014_398_509_481_984int {
+                        (r3 as int) + 1int
+                    } else {
+                        r3 as int
+                    },
+            ;
+            let e5: int = 18_014_398_509_481_984int - d_i * (r5 as int);
+            assert(0int <= e5 < d_i) by (nonlinear_arith)
+                requires
+                    d_i > 0int,
+                    0int <= e4 < 2int * d_i,
+                    e4 == 18_014_398_509_481_984int - d_i * (r4 as int),
+                    e5 == 18_014_398_509_481_984int - d_i * (r5 as int),
+                    (r5 as int) == if d_i * ((r4 as int) + 1int) <= 18_014_398_509_481_984int {
+                        (r4 as int) + 1int
+                    } else {
+                        r4 as int
+                    },
+            ;
+            assert((r5 as int) == 18_014_398_509_481_984int / d_i) by (nonlinear_arith)
+                requires
+                    d_i > 0int,
+                    0int <= 18_014_398_509_481_984int - d_i * (r5 as int) < d_i,
+            ;
+        }
+        r5
+    }
+
     /// Discrete Besov `B^s_{infty,1}` peak norm (`s_shift` clamped to `0..=2`).
     pub fn besov_peak_norm(&self, s_shift: u32) -> (acc: u64)
         ensures
@@ -1136,7 +1799,8 @@ impl ChiralDyadicCell64 {
     }
 
     /// Overflow-free, `idiv`-free constant-time rational Cayley `SO(2)` rotor
-    /// across ALL `(x, y, w_q12): (i32, i32, i32)`.
+    /// across ALL `(x, y, w_q12): (i32, i32, i32)` using single-octave Newton-Raphson
+    /// reciprocal (`ct_recip_octave_q54`) and shared `Q30` rotor `(c_q30, s_q30)`.
     ///
     /// Guarantees exact ring identity and unbounded `L^2` energy non-increase:
     /// `(nx as int)^2 + (ny as int)^2 <= (x as int)^2 + (y as int)^2`.
@@ -1152,95 +1816,100 @@ impl ChiralDyadicCell64 {
                         <= (x as int) * (x as int) + (y as int) * (y as int)
             }),
     {
-        let w: i64 = Self::ct_clamp_i64(w_q12 as i64, -4096i64, 4096i64);
-        let s2: i64 = 16_777_216i64;
+        let w: i32 = Self::ct_clamp_i64(w_q12 as i64, -4096i64, 4096i64) as i32;
         proof {
             assert(0int <= (w as int) * (w as int) <= 16_777_216int) by (nonlinear_arith)
                 requires
-                    -4096i64 <= w <= 4096i64,
+                    -4096i32 <= w <= 4096i32,
             ;
+            assert((1u32 << 24u32) == 16_777_216u32) by (bit_vector);
         }
-        let ww: i64 = w * w;
-        let denom: i64 = s2 + ww;
-        let n1: i64 = s2 - ww;
-        let n2: i64 = 8192i64 * w;
-
-        let xi: i64 = x as i64;
-        let yi: i64 = y as i64;
-        proof {
-            assert(-36_028_797_018_963_968int <= (n1 as int) * (xi as int) <= 36_028_797_018_963_968int)
-                by (nonlinear_arith)
-                requires 0i64 <= n1 <= 16_777_216i64, -2_147_483_648i64 <= xi <= 2_147_483_647i64,
-            ;
-            assert(-36_028_797_018_963_968int <= (n1 as int) * (yi as int) <= 36_028_797_018_963_968int)
-                by (nonlinear_arith)
-                requires 0i64 <= n1 <= 16_777_216i64, -2_147_483_648i64 <= yi <= 2_147_483_647i64,
-            ;
-            assert(-72_057_594_037_927_936int <= (n2 as int) * (xi as int) <= 72_057_594_037_927_936int)
-                by (nonlinear_arith)
-                requires -33_554_432i64 <= n2 <= 33_554_432i64, -2_147_483_648i64 <= xi <= 2_147_483_647i64,
-            ;
-            assert(-72_057_594_037_927_936int <= (n2 as int) * (yi as int) <= 72_057_594_037_927_936int)
-                by (nonlinear_arith)
-                requires -33_554_432i64 <= n2 <= 33_554_432i64, -2_147_483_648i64 <= yi <= 2_147_483_647i64,
-            ;
-        }
-        let num_x: i64 = n1 * xi - n2 * yi;
-        let num_y: i64 = n2 * xi + n1 * yi;
+        let w2: u32 = (w * w) as u32;
+        let d: u32 = (1u32 << 24u32) + w2;
+        let r: u32 = Self::ct_recip_octave_q54(d);
+        let n1: u32 = (1u32 << 24u32) - w2;
+        let n2: i32 = 8192i32 * w;
 
         proof {
-            lemma_cayley_numerator_norm_and_bounds(
-                x as int,
-                y as int,
+            assert(0int <= (n1 as int) * (r as int) <= 18_014_398_509_481_984int) by (nonlinear_arith)
+                requires
+                    0u32 <= n1 <= 16_777_216u32,
+                    r <= 1_073_741_824u32,
+            ;
+            assert(-36_028_797_018_963_968int <= (n2 as int) * (r as int)
+                <= 36_028_797_018_963_968int) by (nonlinear_arith)
+                requires
+                    -33_554_432i32 <= n2 <= 33_554_432i32,
+                    r <= 1_073_741_824u32,
+            ;
+        }
+        let nr1: u64 = (n1 as u64) * (r as u64);
+        proof {
+            lemma_u64_shr24(nr1);
+        }
+        let c_u64: u64 = nr1 >> 24u64;
+        let s_i64: i64 = Self::ct_trunc_shr24((n2 as i64) * (r as i64));
+        proof {
+            lemma_rotor_q30_unit_disk(
                 w as int,
+                d as int,
+                r as int,
                 n1 as int,
                 n2 as int,
-                denom as int,
-                num_x as int,
-                num_y as int,
+                c_u64 as int,
+                s_i64 as int,
             );
+            assert(0u64 <= c_u64 <= 1_073_741_824u64
+                && -1_073_741_824i64 <= s_i64 <= 1_073_741_824i64) by (nonlinear_arith)
+                requires
+                    (c_u64 as int) * (c_u64 as int) + (s_i64 as int) * (s_i64 as int)
+                        <= 1_152_921_504_606_846_976int,
+            ;
         }
+        let c_q30: i32 = c_u64 as i32;
+        let s_q30: i32 = s_i64 as i32;
 
-        let qx: i64 = Self::ct_sdiv_q32(num_x, denom);
-        let qy: i64 = Self::ct_sdiv_q32(num_y, denom);
-        let cx: i32 = Self::ct_clamp_i64(qx, i32::MIN as i64, i32::MAX as i64) as i32;
-        let cy: i32 = Self::ct_clamp_i64(qy, i32::MIN as i64, i32::MAX as i64) as i32;
+        proof {
+            assert(
+                -2_305_843_009_213_693_952int <= (c_q30 as int) * (x as int)
+                    <= 2_305_843_009_213_693_952int
+                && -2_305_843_009_213_693_952int <= (s_q30 as int) * (y as int)
+                    <= 2_305_843_009_213_693_952int
+                && -2_305_843_009_213_693_952int <= (s_q30 as int) * (x as int)
+                    <= 2_305_843_009_213_693_952int
+                && -2_305_843_009_213_693_952int <= (c_q30 as int) * (y as int)
+                    <= 2_305_843_009_213_693_952int
+            ) by (nonlinear_arith)
+                requires
+                    -1_073_741_824i32 <= c_q30 <= 1_073_741_824i32,
+                    -1_073_741_824i32 <= s_q30 <= 1_073_741_824i32,
+                    -2_147_483_648i32 <= x <= 2_147_483_647i32,
+                    -2_147_483_648i32 <= y <= 2_147_483_647i32,
+            ;
+        }
+        let vx: i64 = (c_q30 as i64) * (x as i64) - (s_q30 as i64) * (y as i64);
+        let vy: i64 = (s_q30 as i64) * (x as i64) + (c_q30 as i64) * (y as i64);
+        let qx: i64 = Self::ct_trunc_shr30(vx);
+        let qy: i64 = Self::ct_trunc_shr30(vy);
+        let nx: i32 = Self::ct_clamp_i64(qx, i32::MIN as i64, i32::MAX as i64) as i32;
+        let ny: i32 = Self::ct_clamp_i64(qy, i32::MIN as i64, i32::MAX as i64) as i32;
 
         proof {
             lemma_cayley_ring_identity(w as int);
-            lemma_trunc_div_sq_le(num_x as int, denom as int, qx as int);
-            lemma_trunc_div_sq_le(num_y as int, denom as int, qy as int);
-            let d2: int = (denom as int) * (denom as int);
-            let qx2: int = (qx as int) * (qx as int);
-            let qy2: int = (qy as int) * (qy as int);
-            let q2: int = qx2 + qy2;
-            let r2: int = (x as int) * (x as int) + (y as int) * (y as int);
-            assert(((qx as int) * (denom as int)) * ((qx as int) * (denom as int)) == qx2 * d2)
-                by (nonlinear_arith)
-                requires qx2 == (qx as int) * (qx as int), d2 == (denom as int) * (denom as int),
-            ;
-            assert(((qy as int) * (denom as int)) * ((qy as int) * (denom as int)) == qy2 * d2)
-                by (nonlinear_arith)
-                requires qy2 == (qy as int) * (qy as int), d2 == (denom as int) * (denom as int),
-            ;
-            assert(qx2 * d2 + qy2 * d2 == q2 * d2) by (nonlinear_arith)
-                requires q2 == qx2 + qy2,
-            ;
-            assert(d2 > 0) by (nonlinear_arith)
-                requires denom >= 16_777_216i64, d2 == (denom as int) * (denom as int),
-            ;
-            assert(q2 * d2 <= d2 * r2);
-            assert(q2 <= r2) by (nonlinear_arith)
-                requires d2 > 0, q2 * d2 <= d2 * r2,
-            ;
-            assert((cx as int) * (cx as int) <= qx2) by (nonlinear_arith)
-                requires spec_abs_int(cx as int) <= spec_abs_int(qx as int), qx2 == (qx as int) * (qx as int),
-            ;
-            assert((cy as int) * (cy as int) <= qy2) by (nonlinear_arith)
-                requires spec_abs_int(cy as int) <= spec_abs_int(qy as int), qy2 == (qy as int) * (qy as int),
-            ;
+            lemma_cayley_so2_q12_l2_non_increase(
+                x as int,
+                y as int,
+                c_q30 as int,
+                s_q30 as int,
+                vx as int,
+                vy as int,
+                qx as int,
+                qy as int,
+                nx as int,
+                ny as int,
+            );
         }
-        (cx, cy)
+        (nx, ny)
     }
 
     /// Pure scale-dependent viscous damping stage using truncating `/ 4096` arithmetic.
@@ -1686,6 +2355,19 @@ pub fn verify_ct_sdiv_q32_exact(num: i64, denom: i64) -> (q: i64)
         (q as int) == spec_trunc_div(num as int, denom as int),
 {
     ChiralDyadicCell64::ct_sdiv_q32(num, denom)
+}
+
+/// Theorem 1b: `ct_recip_octave_q54` computes exact `floor(2^54 / d)` with 0 ULP error
+/// across the entire Cayley denominator octave `d in [2^24, 2^25]`.
+pub fn verify_ct_recip_octave_q54_exact(d: u32) -> (r: u32)
+    requires
+        16_777_216u32 <= d <= 33_554_432u32,
+    ensures
+        r <= 1_073_741_824u32,
+        (d as int) * (r as int) <= 18_014_398_509_481_984int,
+        (r as int) == 18_014_398_509_481_984int / (d as int),
+{
+    ChiralDyadicCell64::ct_recip_octave_q54(d)
 }
 
 /// Theorem 2: `cayley_so2_q12` is overflow-free across all `i32^3`, satisfies the

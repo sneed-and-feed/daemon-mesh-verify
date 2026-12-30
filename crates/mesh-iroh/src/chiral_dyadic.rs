@@ -3,10 +3,11 @@
 //! coupled to a branchless `T^2` helical phase oscillator (`HelicalPhaseT2`) and a deterministic
 //! 4-regular twisted-torus circulant topology (`HelicalTorusTopology`).
 //!
-//! All hot-path kernel arithmetic (`ct_abs_u64`, `ct_clamp_i64`, `ct_div_pow2_12`, `ct_sdiv_q32`,
-//! `cayley_so2_q12`, `besov_peak_norm`, `viscous_damp`, `step`, and `HelicalPhaseT2::pitch_q12`)
-//! uses fixed-width integer operations with zero floating-point arithmetic, zero hardware `idiv`
-//! instructions, and zero data-dependent branches.
+//! All hot-path kernel arithmetic (`ct_abs_u64`, `ct_clamp_i64`, `ct_div_pow2_12`, `ct_trunc_shr`,
+//! `ct_sdiv_q32`, `nr_step_q54`, `ct_recip_octave_q54`, `cayley_so2_q12`, `besov_peak_norm`,
+//! `viscous_damp`, `step`, and `HelicalPhaseT2::pitch_q12`) uses fixed-width integer operations
+//! with zero floating-point arithmetic, zero hardware `idiv` instructions, and zero data-dependent
+//! branches.
 
 use std::collections::BTreeSet;
 
@@ -139,13 +140,21 @@ impl ChiralDyadicCell64 {
         (hi & gt_hi) | (v1 & !gt_hi)
     }
 
+    /// Branchless truncating-toward-zero right shift `v / 2^K` (`1 <= K <= 62`)
+    /// using pure ALU operations with zero `icmp`/`cmov`/`idiv`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn ct_trunc_shr<const K: u32>(v: i64) -> i64 {
+        let bias = (v >> 63) & ((1i64 << K) - 1);
+        v.wrapping_add(bias) >> K
+    }
+
     /// Branchless truncating-toward-zero division by `4096` (`prod / 4096`),
     /// eliminating two's-complement `-1` negative floor stalls.
     #[inline(always)]
     #[must_use]
     pub const fn ct_div_pow2_12(prod: i64) -> i64 {
-        let bias = (prod >> 63) & 4095;
-        prod.wrapping_add(bias) >> 12
+        Self::ct_trunc_shr::<12>(prod)
     }
 
     /// Hardware-constant-time signed truncating division `num / denom`
@@ -179,24 +188,71 @@ impl ChiralDyadicCell64 {
         (qi ^ sign).wrapping_sub(sign)
     }
 
+    /// Single Newton–Raphson reciprocal refinement step in Q54 fixed-point:
+    /// `r_{k+1} = floor(r_k * (2^31 - ceil(d * r_k / 2^24)) / 2^30)`.
+    ///
+    /// Guarantees monotonic underestimation (`d * r_{k+1} <= 2^54`) across the entire
+    /// single octave `d in [2^24, 2^25]` with zero loops, zero branches, and zero `idiv`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn nr_step_q54(d: u32, r: u32) -> u32 {
+        let p = (((d as u64) * (r as u64) + 0x00FF_FFFFu64) >> 24) as u32;
+        let q = 0x8000_0000u32 - p;
+        (((r as u64) * (q as u64)) >> 30) as u32
+    }
+
+    /// Branchless `+1` ULP polish: increments `r` iff `d * (r + 1) <= 2^54`.
+    #[inline(always)]
+    #[must_use]
+    fn ct_recip_polish_step(d: u32, r: u32) -> u32 {
+        let next_r = (r as u64) + 1;
+        let prod = (d as u64) * next_r;
+        // `lt = u64::MAX` iff `2^54 < prod`, so `!lt = u64::MAX` iff `prod <= 2^54`.
+        let le_mask = !ct_lt_mask_u64(1u64 << 54, prod);
+        (r as u64 + (1u64 & le_mask)) as u32
+    }
+
+    /// Single-octave exact reciprocal: returns `floor(2^54 / d)` (0 ULP error across all
+    /// `16,777,217` integers `d in [2^24, 2^25]`, guaranteeing `d * r <= 2^54` and exact
+    /// identity/90-degree rotations at `w = 0, ±4096`). Zero loops, zero branches, zero `idiv`.
+    #[inline(always)]
+    #[must_use]
+    pub fn ct_recip_octave_q54(d: u32) -> u32 {
+        let r0 = 1_515_870_810u32 - (((505_290_270u64 * (d as u64)) >> 24) as u32);
+        let r1 = Self::nr_step_q54(d, r0);
+        let r2 = Self::nr_step_q54(d, r1);
+        let r3 = Self::nr_step_q54(d, r2);
+        let r4 = Self::ct_recip_polish_step(d, r3);
+        Self::ct_recip_polish_step(d, r4)
+    }
+
     /// Overflow-free, `idiv`-free constant-time rational Cayley `SO(2)` rotor for
     /// `w_q12` clamped to `[-4096, 4096]`.
+    ///
+    /// Computes one shared exact Q54 Newton–Raphson reciprocal ([`Self::ct_recip_octave_q54`])
+    /// to form the Q30 unit-disk rotor `(c_q30, s_q30)` satisfying `c_q30^2 + s_q30^2 <= 2^60`,
+    /// applies branchless truncating shifts ([`Self::ct_trunc_shr`]), and clamps to `i32`.
     ///
     /// Unbounded invariant: `(x' as i128)^2 + (y' as i128)^2 <= (x as i128)^2 + (y as i128)^2`
     /// holds across all `(x, y, w_q12) in i32^3` with zero arithmetic overflow.
     #[inline(always)]
     #[must_use]
     pub fn cayley_so2_q12(x: i32, y: i32, w_q12: i32) -> (i32, i32) {
-        let w = Self::ct_clamp_i64(w_q12 as i64, -Q12_ONE, Q12_ONE);
-        let s2: i64 = 1 << 24; // 4096^2
-        let ww = w * w;
-        let denom = s2 + ww;
-        let n1 = s2 - ww;
-        let n2 = 8192 * w;
-        let num_x = n1 * (x as i64) - n2 * (y as i64);
-        let num_y = n2 * (x as i64) + n1 * (y as i64);
-        let qx = Self::ct_sdiv_q32(num_x, denom);
-        let qy = Self::ct_sdiv_q32(num_y, denom);
+        let w = Self::ct_clamp_i64(w_q12 as i64, -Q12_ONE, Q12_ONE) as i32;
+        let w2 = (w * w) as u32;
+        let d = (1u32 << 24) + w2;
+        let r = Self::ct_recip_octave_q54(d);
+
+        let n1 = (1u32 << 24) - w2;
+        let n2 = 8192i32 * w;
+        let c_q30 = (((n1 as u64) * (r as u64)) >> 24) as i32;
+        let s_q30 = Self::ct_trunc_shr::<24>((n2 as i64) * (r as i64)) as i32;
+
+        let vx = (c_q30 as i64) * (x as i64) - (s_q30 as i64) * (y as i64);
+        let vy = (s_q30 as i64) * (x as i64) + (c_q30 as i64) * (y as i64);
+        let qx = Self::ct_trunc_shr::<30>(vx);
+        let qy = Self::ct_trunc_shr::<30>(vy);
+
         let cx = Self::ct_clamp_i64(qx, i32::MIN as i64, i32::MAX as i64) as i32;
         let cy = Self::ct_clamp_i64(qy, i32::MIN as i64, i32::MAX as i64) as i32;
         (cx, cy)
@@ -845,6 +901,142 @@ mod tests {
             let mag = (rng.next_u64() % (max_num as u64)) as i64;
             let num = if (rng.next_u64() & 1) == 0 { mag } else { -mag };
             assert_eq!(ChiralDyadicCell64::ct_sdiv_q32(num, denom), num / denom);
+        }
+    }
+
+    #[test]
+    fn ct_trunc_shr_exact_parity_across_k() {
+        let samples = [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1i64 << 62),
+            -(1i64 << 54) - 1,
+            -(1i64 << 54),
+            -(1i64 << 30) - 1,
+            -(1i64 << 30),
+            -(1i64 << 30) + 1,
+            -(1i64 << 24) - 1,
+            -(1i64 << 24),
+            -(1i64 << 24) + 1,
+            -4097,
+            -4096,
+            -4095,
+            -1,
+            0,
+            1,
+            4095,
+            4096,
+            4097,
+            (1i64 << 24) - 1,
+            1i64 << 24,
+            (1i64 << 24) + 1,
+            (1i64 << 30) - 1,
+            1i64 << 30,
+            (1i64 << 30) + 1,
+            1i64 << 54,
+            1i64 << 62,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for v in samples {
+            assert_eq!(ChiralDyadicCell64::ct_trunc_shr::<12>(v), v / (1i64 << 12));
+            assert_eq!(ChiralDyadicCell64::ct_trunc_shr::<24>(v), v / (1i64 << 24));
+            assert_eq!(ChiralDyadicCell64::ct_trunc_shr::<30>(v), v / (1i64 << 30));
+        }
+    }
+
+    #[test]
+    fn ct_recip_octave_q54_boundary_and_stride_exact() {
+        const LO: u32 = 1u32 << 24;
+        const HI: u32 = 1u32 << 25;
+
+        // Exact power-of-two endpoints preserve 0° and ±90° identity invariance.
+        assert_eq!(ChiralDyadicCell64::ct_recip_octave_q54(LO), 1u32 << 30);
+        assert_eq!(ChiralDyadicCell64::ct_recip_octave_q54(HI), 1u32 << 29);
+
+        let mut samples = Vec::new();
+        for off in 0u32..=8 {
+            samples.push(LO + off);
+            samples.push(HI - off);
+        }
+        for w in [0u32, 1, 2, 17, 1024, 1697, 2048, 3000, 4095, 4096] {
+            samples.push(LO + w * w);
+        }
+        let mut d = LO;
+        while d <= HI {
+            samples.push(d);
+            d = d.saturating_add(262_144);
+        }
+
+        for d in samples {
+            let exact = (1u64 << 54) / (d as u64);
+            let r0 = 1_515_870_810u32 - (((505_290_270u64 * (d as u64)) >> 24) as u32);
+            let r1 = ChiralDyadicCell64::nr_step_q54(d, r0);
+            let r2 = ChiralDyadicCell64::nr_step_q54(d, r1);
+            let r3 = ChiralDyadicCell64::nr_step_q54(d, r2);
+            assert!(
+                (r3 as u64) <= exact && exact - (r3 as u64) <= 2,
+                "3-step NR error > 2 ULP for d={d}: r3={r3}, exact={exact}"
+            );
+            let r = ChiralDyadicCell64::ct_recip_octave_q54(d);
+            assert_eq!(
+                r as u64, exact,
+                "polished reciprocal mismatch for d={d}: got {r}, expected {exact}"
+            );
+            assert!((d as u64) * (r as u64) <= (1u64 << 54));
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn ct_recip_octave_q54_exhaustive_octave_zero_ulp() {
+        const LO: u32 = 1u32 << 24;
+        const HI: u32 = 1u32 << 25;
+
+        let mut max_nr3_err = 0u64;
+        for d in LO..=HI {
+            let exact = (1u64 << 54) / (d as u64);
+            let r0 = 1_515_870_810u32 - (((505_290_270u64 * (d as u64)) >> 24) as u32);
+            let r1 = ChiralDyadicCell64::nr_step_q54(d, r0);
+            let r2 = ChiralDyadicCell64::nr_step_q54(d, r1);
+            let r3 = ChiralDyadicCell64::nr_step_q54(d, r2);
+            assert!(
+                (r3 as u64) <= exact,
+                "3-step NR overestimated at d={d}: r3={r3} > exact={exact}"
+            );
+            let err = exact - (r3 as u64);
+            assert!(
+                err <= 2,
+                "3-step NR error > 2 ULP at d={d}: err={err}, r3={r3}, exact={exact}"
+            );
+            if err > max_nr3_err {
+                max_nr3_err = err;
+            }
+
+            let r = ChiralDyadicCell64::ct_recip_octave_q54(d);
+            assert_eq!(
+                r as u64, exact,
+                "ct_recip_octave_q54 failed 0-ULP check at d={d}: got {r}, exact={exact}"
+            );
+            assert!((d as u64) * (r as u64) <= (1u64 << 54));
+        }
+        assert!(max_nr3_err <= 2);
+
+        // Exhaustive check of all 8,193 clamped Q12 angles w in [-4096, 4096]:
+        // shared Q30 rotor stays inside the closed unit disk c_q30^2 + s_q30^2 <= 2^60.
+        for w in -4096i32..=4096i32 {
+            let w2 = (w * w) as u32;
+            let d = LO + w2;
+            let r = ChiralDyadicCell64::ct_recip_octave_q54(d);
+            let n1 = LO - w2;
+            let n2 = 8192i32 * w;
+            let c_q30 = (((n1 as u64) * (r as u64)) >> 24) as i64;
+            let s_q30 = ChiralDyadicCell64::ct_trunc_shr::<24>((n2 as i64) * (r as i64));
+            let norm_sq = (c_q30 as i128) * (c_q30 as i128) + (s_q30 as i128) * (s_q30 as i128);
+            assert!(
+                norm_sq <= (1i128 << 60),
+                "Q30 rotor exceeded unit disk at w={w}: c={c_q30}, s={s_q30}"
+            );
         }
     }
 

@@ -10,8 +10,8 @@ extern crate mesh_verus_v2;
 use mesh_verus_v2::chiral_proofs::{
     ChiralDyadicCell64, gcd_usize, helical_torus_neighbors,
     verify_cayley_so2_q12_energy_and_identity, verify_chiral_step_l2_monotone,
-    verify_ct_sdiv_q32_exact, verify_helical_torus_coprime_neighbors,
-    verify_viscous_damp_strict_besov_decay,
+    verify_ct_recip_octave_q54_exact, verify_ct_sdiv_q32_exact,
+    verify_helical_torus_coprime_neighbors, verify_viscous_damp_strict_besov_decay,
 };
 use mesh_verus_v2::guard_proofs::{
     AnnotationOverrides, CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector,
@@ -498,6 +498,79 @@ fn check_chiral_vectors() -> usize {
         }
     }
 
+    // 2b. ct_trunc_shr24 & ct_trunc_shr30 exact truncating shift parity
+    let shr24_cases = [
+        i64::MIN,
+        -(1i64 << 54),
+        -(1i64 << 24) - 1,
+        -(1i64 << 24),
+        -(1i64 << 24) + 1,
+        -1,
+        0,
+        1,
+        (1i64 << 24) - 1,
+        1i64 << 24,
+        (1i64 << 24) + 1,
+        1i64 << 54,
+        i64::MAX,
+    ];
+    for &v in &shr24_cases {
+        assert_eq!(ChiralDyadicCell64::ct_trunc_shr24(v), v / (1i64 << 24));
+        count += 1;
+    }
+    let shr30_cases = [
+        i64::MIN,
+        -(1i64 << 62),
+        -(1i64 << 30) - 1,
+        -(1i64 << 30),
+        -(1i64 << 30) + 1,
+        -1,
+        0,
+        1,
+        (1i64 << 30) - 1,
+        1i64 << 30,
+        (1i64 << 30) + 1,
+        1i64 << 62,
+        i64::MAX,
+    ];
+    for &v in &shr30_cases {
+        assert_eq!(ChiralDyadicCell64::ct_trunc_shr30(v), v / (1i64 << 30));
+        count += 1;
+    }
+
+    // 2c. ct_recip_octave_q54 exact floor(2^54 / d) parity across boundaries, midpoint & sweep
+    let recip_boundaries: [u32; 13] = [
+        1u32 << 24,
+        (1u32 << 24) + 1,
+        (1u32 << 24) + 2,
+        19_657_025, // 4096^2 + 1697^2 (45-deg Cayley denominator)
+        20_971_520,
+        25_165_823, // midpoint - 1
+        25_165_824, // exact octave midpoint 1.5 * 2^24
+        25_165_825, // midpoint + 1
+        29_360_128,
+        33_554_430,
+        33_554_431,
+        1u32 << 25,
+        (1u32 << 24) + 123_456,
+    ];
+    for &d in &recip_boundaries {
+        let r = verify_ct_recip_octave_q54_exact(d);
+        let expected = ((1u64 << 54) / u64::from(d)) as u32;
+        assert_eq!(r, expected);
+        assert!(u64::from(d) * u64::from(r) <= (1u64 << 54));
+        assert!(u64::from(d) * (u64::from(r) + 1) > (1u64 << 54));
+        count += 1;
+    }
+    // Sample 65 evenly spaced points across [2^24, 2^25]
+    for step in 0u32..=64u32 {
+        let d = (1u32 << 24) + step * (1u32 << 18);
+        let r = verify_ct_recip_octave_q54_exact(d);
+        let expected = ((1u64 << 54) / u64::from(d)) as u32;
+        assert_eq!(r, expected);
+        count += 1;
+    }
+
     // 3. cayley_so2_q12 corner cases: (0, i32::MIN), (i32::MIN, i32::MIN), and full sweep
     let (rx90, ry90) = verify_cayley_so2_q12_energy_and_identity(0, i32::MIN, 4096);
     assert_eq!((rx90, ry90), (i32::MAX, 0));
@@ -530,12 +603,27 @@ fn check_chiral_vectors() -> usize {
             let e0 = i128::from(x) * i128::from(x) + i128::from(y) * i128::from(y);
             let e1 = i128::from(nx) * i128::from(nx) + i128::from(ny) * i128::from(ny);
             assert!(e1 <= e0);
-            let wc = i128::from(ChiralDyadicCell64::ct_clamp_i64(i64::from(w), -4096, 4096));
-            let s2 = 16_777_216i128;
-            let n1 = s2 - wc * wc;
-            let n2 = 8192i128 * wc;
-            let denom = s2 + wc * wc;
-            assert_eq!(n1 * n1 + n2 * n2, denom * denom);
+            let wc = ChiralDyadicCell64::ct_clamp_i64(i64::from(w), -4096, 4096) as i32;
+            let w2 = (wc * wc) as u32;
+            let d = (1u32 << 24) + w2;
+            let r = ((1u64 << 54) / u64::from(d)) as u32;
+            let n1 = (1u32 << 24) - w2;
+            let n2 = 8192i32 * wc;
+            let c_q30 = ((u64::from(n1) * u64::from(r)) >> 24) as i32;
+            let s_q30 = ((i64::from(n2) * i64::from(r)) / (1i64 << 24)) as i32;
+            assert!(
+                i128::from(c_q30) * i128::from(c_q30) + i128::from(s_q30) * i128::from(s_q30)
+                    <= (1i128 << 60)
+            );
+            let vx = i64::from(c_q30) * i64::from(x) - i64::from(s_q30) * i64::from(y);
+            let vy = i64::from(s_q30) * i64::from(x) + i64::from(c_q30) * i64::from(y);
+            let exp_x = (vx / (1i64 << 30)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let exp_y = (vy / (1i64 << 30)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            assert_eq!((nx, ny), (exp_x, exp_y));
+            let n1_128 = i128::from(n1);
+            let n2_128 = i128::from(n2);
+            let d_128 = i128::from(d);
+            assert_eq!(n1_128 * n1_128 + n2_128 * n2_128, d_128 * d_128);
             count += 1;
         }
     }

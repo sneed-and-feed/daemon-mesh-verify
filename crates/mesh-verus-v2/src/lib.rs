@@ -14,8 +14,9 @@
 //! - [`radio_proofs`]: `KissStreamDecoder` escape/unescape bijection across arbitrary
 //!   chunk boundaries, and `ReassemblyTable` / `DedupeRing` capacity & conflict safety.
 //! - [`chiral_proofs`]: Hardware-constant-time `ct_sdiv_q32` exact truncating division,
-//!   overflow-free Cayley `SO(2)` rotor energy preservation and ring identity, strict
-//!   Besov `B^0_{infty,1}` viscous decay, `step()` `L^2` monotonicity, and 4-regular
+//!   single-octave Newton-Raphson `ct_recip_octave_q54` exact `floor(2^54 / d)` reciprocal,
+//!   overflow-free Cayley `SO(2)` Q30 unit-disk rotor energy preservation and ring identity,
+//!   strict Besov `B^0_{infty,1}` viscous decay, `step()` `L^2` monotonicity, and 4-regular
 //!   twisted-torus `helical_torus_neighbors` distinctness.
 
 pub mod chiral_proofs;

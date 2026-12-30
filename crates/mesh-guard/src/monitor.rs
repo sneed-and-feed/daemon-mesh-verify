@@ -914,6 +914,8 @@ impl ReferenceMonitorProxy {
         };
 
         let pre_snapshot = self.lease_ledger.snapshot();
+        let (besov_peak_q16, cascade_chirality_q16) =
+            self.lease_ledger.dyadic_banach_metrics().unwrap_or((0, 0));
         let hour_utc = ((now % 86_400) / 3_600) as i64;
         let mut app_ctx = AppPolicyContext {
             tool_name: qualified_name.clone(),
@@ -932,6 +934,8 @@ impl ReferenceMonitorProxy {
             session_call_count: pre_snapshot.session_call_count(),
             session_spend_cents: pre_snapshot.session_spend_cents(),
             session_tainted: pre_snapshot.session_tainted(),
+            besov_peak_q16,
+            cascade_chirality_q16,
             ..AppPolicyContext::default()
         };
         projected.apply_to_context(&mut app_ctx);
@@ -3712,6 +3716,256 @@ when {
 
         let report = CausalReceiptJournal::verify_file(&journal_path).expect("verify dmr1 file");
         assert_eq!(report.entry_count, 11);
+
+        let _ = std::fs::remove_file(&journal_path);
+        drop(proxy);
+        Arc::try_unwrap(node)
+            .expect("unique node")
+            .shutdown()
+            .await
+            .expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn i7_dyadic_banach_guard_end_to_end_and_cedar_projection() {
+        use crate::continuity_guard::DyadicBanachConfig;
+        use crate::descriptor_pin::ToolAnnotations;
+
+        let fx = GuardTestHarness::new(209);
+        let cedar = r#"
+@id("permit-all-i7-v2")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  true
+};
+
+@id("forbid-gated-tool-high-besov")
+forbid (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.toolName == "pay_gated" && context.besovPeakQ16 > 50000 && context.cascadeChiralityQ16 > 0
+};
+"#;
+        let node = fx.spawn_guard_node(Some(cedar)).await;
+
+        let read_tool = ToolDescriptor {
+            name: "read_slot".to_owned(),
+            title: None,
+            description: "Read-only slot lookup".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "slot": { "type": "string" } },
+                "required": ["slot"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                title: None,
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            },
+            icons: Vec::new(),
+        };
+        let pay_item = ToolDescriptor {
+            name: "pay_item".to_owned(),
+            title: None,
+            description: "Spend-tracked payment tool".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "amountCents": { "type": "integer", "minimum": 1 } },
+                "required": ["amountCents"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                title: None,
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(false),
+                open_world_hint: Some(false),
+            },
+            icons: Vec::new(),
+        };
+        let pay_gated = ToolDescriptor {
+            name: "pay_gated".to_owned(),
+            title: None,
+            description: "Cedar Besov-gated spend tool".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "amountCents": { "type": "integer", "minimum": 1 } },
+                "required": ["amountCents"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                title: None,
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(false),
+                open_world_hint: Some(false),
+            },
+            icons: Vec::new(),
+        };
+
+        let upstream = Arc::new(MockUpstream::new(
+            "i7_v2_srv",
+            ProtocolEra::Stateful2025_11_25,
+            vec![read_tool, pay_item, pay_gated],
+        ));
+        let mut upstreams: BTreeMap<String, Arc<dyn UpstreamBackend>> = BTreeMap::new();
+        upstreams.insert("i7_v2_srv".to_owned(), upstream.clone());
+
+        let policy = SessionBudgetPolicy {
+            dyadic_banach_gate: Some(DyadicBanachConfig::default()),
+            ..SessionBudgetPolicy::default()
+        };
+        let ledger = Arc::new(SessionLeaseLedger::new(policy));
+
+        let journal_path = std::env::temp_dir().join(format!(
+            "mesh_guard_i7_v2_e2e_{}_{}.dmr1",
+            std::process::id(),
+            fx.salt
+        ));
+        let _ = std::fs::remove_file(&journal_path);
+        let journal = Arc::new(CausalReceiptJournal::open(&journal_path).expect("open dmr1"));
+
+        let mut cfg = ReferenceMonitorConfig::default();
+        cfg.amount_param_keys
+            .insert("pay_item".to_owned(), "amountCents".to_owned());
+        cfg.amount_param_keys
+            .insert("pay_gated".to_owned(), "amountCents".to_owned());
+
+        let proxy = ReferenceMonitorProxy::new(
+            Arc::clone(&node),
+            upstreams,
+            Arc::clone(&ledger),
+            Arc::clone(&journal),
+            Some(default_auth_provider(&fx)),
+            cfg,
+        )
+        .expect("construct monitor");
+        proxy.reconcile_all().await.expect("reconcile");
+
+        // 1) Drive a k = 5 zero-sink loop through ReferenceMonitorProxy until Banach quarantine fires.
+        let mut saw_banach_thrash = false;
+        let mut req_id = 1u64;
+        for step in 0..15usize {
+            let slot = format!("s{}", step % 5);
+            let resp = proxy
+                .handle_jsonrpc_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": { "name": "read_slot", "arguments": { "slot": slot } }
+                }))
+                .await
+                .expect("jsonrpc resp");
+            req_id += 1;
+            if resp["result"]["isError"] == true {
+                assert_eq!(resp["result"]["_meta"]["outcome"], "lease-denied");
+                let text = resp["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(
+                    text.contains("banach-quasi-periodic-quarantined"),
+                    "expected banach-quasi-periodic-quarantined diagnostic, got: {text}"
+                );
+                saw_banach_thrash = true;
+                break;
+            }
+            assert_eq!(resp["result"]["_meta"]["outcome"], "permit");
+        }
+        assert!(saw_banach_thrash, "k=5 zero-sink loop must quarantine");
+        let calls_after_thrash = upstream.calls();
+
+        // 2) Progressing stateProgressDigestHex breaks the revisit loop cleanly.
+        let progress_cid = blake3_cid(b"i7-v2-progress", b"epoch-next");
+        let resumed = proxy
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_slot",
+                    "arguments": { "slot": "s0" },
+                    "_meta": { "daemonMesh/stateProgressDigestHex": progress_cid.to_hex() }
+                }
+            }))
+            .await
+            .expect("progressing resp");
+        req_id += 1;
+        assert_eq!(resumed["result"]["_meta"]["outcome"], "permit");
+        assert_eq!(upstream.calls(), calls_after_thrash + 1);
+
+        // 3) Drive a multi-scale spend staircase until Cedar besovPeakQ16 projection forbids
+        //    `pay_gated`, and continued ramp triggers `banach-spend-impulse-deferred`.
+        let mut saw_cedar_besov_deny = false;
+        let mut saw_banach_spend_defer = false;
+        for step in 0..12i64 {
+            let cents = 250 + step * 250;
+            let resp = proxy
+                .handle_jsonrpc_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": { "name": "pay_item", "arguments": { "amountCents": cents } }
+                }))
+                .await
+                .expect("spend resp");
+            req_id += 1;
+            if resp["result"]["isError"] == true {
+                assert_eq!(resp["result"]["_meta"]["outcome"], "lease-denied");
+                let text = resp["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(
+                    text.contains("banach-spend-impulse-deferred"),
+                    "expected banach-spend-impulse-deferred diagnostic, got: {text}"
+                );
+                saw_banach_spend_defer = true;
+                break;
+            }
+            if !saw_cedar_besov_deny
+                && let Some((peak, chirality)) = ledger.dyadic_banach_metrics()
+                && peak > 50_000
+                && chirality > 0
+            {
+                let gated_resp = proxy
+                    .handle_jsonrpc_value(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": { "name": "pay_gated", "arguments": { "amountCents": 100 } }
+                    }))
+                    .await
+                    .expect("gated resp");
+                req_id += 1;
+                assert_eq!(gated_resp["result"]["isError"], true);
+                assert_eq!(gated_resp["result"]["_meta"]["outcome"], "deny");
+                saw_cedar_besov_deny = true;
+            }
+        }
+        assert!(
+            saw_cedar_besov_deny,
+            "Cedar policy must observe projected besovPeakQ16 and cascadeChiralityQ16"
+        );
+        assert!(
+            saw_banach_spend_defer,
+            "multi-scale spend staircase must trigger banach-spend-impulse-deferred"
+        );
+
+        // 4) Verify on-disk DMR1 hash chain integrity.
+        let report = CausalReceiptJournal::verify_file(&journal_path).expect("verify dmr1");
+        assert!(report.entry_count >= 10);
 
         let _ = std::fs::remove_file(&journal_path);
         drop(proxy);

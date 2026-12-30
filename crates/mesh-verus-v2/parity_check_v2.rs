@@ -3,10 +3,16 @@
 //!
 //! Links directly against the `verus --compile` artifact (`libmesh_verus_v2.rlib`) and
 //! executes the exact verified Rust functions across `guard_proofs`, `oracle_proofs`,
-//! and `radio_proofs` against comprehensive deterministic golden test vectors.
+//! `radio_proofs`, and `chiral_proofs` against comprehensive deterministic golden test vectors.
 
 extern crate mesh_verus_v2;
 
+use mesh_verus_v2::chiral_proofs::{
+    ChiralDyadicCell64, gcd_usize, helical_torus_neighbors,
+    verify_cayley_so2_q12_energy_and_identity, verify_chiral_step_l2_monotone,
+    verify_ct_sdiv_q32_exact, verify_helical_torus_coprime_neighbors,
+    verify_viscous_damp_strict_besov_decay,
+};
 use mesh_verus_v2::guard_proofs::{
     AnnotationOverrides, CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector,
     DMR1_MAGIC_0, DMR1_MAGIC_1, DMR1_MAGIC_2, DMR1_MAGIC_3, Dmr1Error, EffectiveAnnotations,
@@ -424,12 +430,206 @@ fn check_radio_vectors() -> usize {
     count
 }
 
+fn cell_l2_i128(c: &ChiralDyadicCell64) -> i128 {
+    let mut sum = 0i128;
+    for i in 0..8 {
+        let up = i128::from(c.u_plus[i]);
+        let um = i128::from(c.u_minus[i]);
+        sum += up * up + um * um;
+    }
+    sum
+}
+
+fn check_chiral_vectors() -> usize {
+    let mut count = 0usize;
+
+    // 0. Layout and alignment of ChiralDyadicCell64
+    assert_eq!(core::mem::size_of::<ChiralDyadicCell64>(), 64);
+    assert_eq!(core::mem::align_of::<ChiralDyadicCell64>(), 64);
+    count += 1;
+
+    // 1. ct_abs_u64 & ct_div_pow2_12 edge cases (including negative floor-stall check)
+    for &x in &[i32::MIN, i32::MIN + 1, -4097, -4096, -4095, -1, 0, 1, 4096, i32::MAX] {
+        assert_eq!(ChiralDyadicCell64::ct_abs_u64(x), x.unsigned_abs() as u64);
+        count += 1;
+    }
+    for &p in &[
+        i64::MIN,
+        i64::MIN + 4095,
+        -8192,
+        -4097,
+        -4096,
+        -4095,
+        -1,
+        0,
+        1,
+        4095,
+        4096,
+        4097,
+        i64::MAX,
+    ] {
+        assert_eq!(ChiralDyadicCell64::ct_div_pow2_12(p), p / 4096);
+        count += 1;
+    }
+
+    // 2. ct_sdiv_q32 exact truncating division parity over Cayley denominator range
+    let denoms = [16_777_216i64, 19_657_025i64, 25_000_000i64, 33_554_432i64];
+    for &d in &denoms {
+        let max_mag = d * 4_294_967_295i64 + (d - 1);
+        let nums = [
+            0i64,
+            1,
+            -1,
+            d - 1,
+            -(d - 1),
+            d,
+            -d,
+            d + 1,
+            -(d + 1),
+            d * 1_000_000 + 123_456,
+            -(d * 1_000_000 + 123_456),
+            max_mag,
+            -max_mag,
+        ];
+        for &n in &nums {
+            let q = verify_ct_sdiv_q32_exact(n, d);
+            assert_eq!(q, n / d);
+            count += 1;
+        }
+    }
+
+    // 3. cayley_so2_q12 corner cases: (0, i32::MIN), (i32::MIN, i32::MIN), and full sweep
+    let (rx90, ry90) = verify_cayley_so2_q12_energy_and_identity(0, i32::MIN, 4096);
+    assert_eq!((rx90, ry90), (i32::MAX, 0));
+    assert!(
+        i128::from(rx90) * i128::from(rx90) + i128::from(ry90) * i128::from(ry90)
+            <= i128::from(i32::MIN) * i128::from(i32::MIN)
+    );
+    let (rx45, ry45) = verify_cayley_so2_q12_energy_and_identity(i32::MIN, i32::MIN, 1697);
+    assert_eq!(ry45, i32::MIN);
+    assert!(
+        i128::from(rx45) * i128::from(rx45) + i128::from(ry45) * i128::from(ry45)
+            <= 2 * i128::from(i32::MIN) * i128::from(i32::MIN)
+    );
+    count += 2;
+
+    let coords = [
+        (0, i32::MIN),
+        (i32::MIN, 0),
+        (i32::MIN, i32::MIN),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MAX),
+        (100_000, -50_000),
+        (-1, -1),
+        (0, 0),
+    ];
+    let ws = [-10_000, -4096, -1697, -1, 0, 1, 1697, 4096, 10_000];
+    for &(x, y) in &coords {
+        for &w in &ws {
+            let (nx, ny) = verify_cayley_so2_q12_energy_and_identity(x, y, w);
+            let e0 = i128::from(x) * i128::from(x) + i128::from(y) * i128::from(y);
+            let e1 = i128::from(nx) * i128::from(nx) + i128::from(ny) * i128::from(ny);
+            assert!(e1 <= e0);
+            let wc = i128::from(ChiralDyadicCell64::ct_clamp_i64(i64::from(w), -4096, 4096));
+            let s2 = 16_777_216i128;
+            let n1 = s2 - wc * wc;
+            let n2 = 8192i128 * wc;
+            let denom = s2 + wc * wc;
+            assert_eq!(n1 * n1 + n2 * n2, denom * denom);
+            count += 1;
+        }
+    }
+
+    // 4. viscous_damp strict Besov B^0 decay & negative-lane convergence to ZERO
+    let mut neg_unit = ChiralDyadicCell64 {
+        u_plus: [-1; 8],
+        u_minus: [-1; 8],
+    };
+    let (b0, b1) = verify_viscous_damp_strict_besov_decay(&mut neg_unit, 1);
+    assert_eq!(b0, 16);
+    assert_eq!(b1, 0);
+    assert_eq!(neg_unit, ChiralDyadicCell64::zero());
+    // Stays 0 at 0
+    let (z0, z1) = verify_viscous_damp_strict_besov_decay(&mut neg_unit, 1);
+    assert_eq!((z0, z1), (0, 0));
+
+    let mut damp_cell = ChiralDyadicCell64 {
+        u_plus: [-500, 1_000, -250, 75, -10, 3, -2, -1],
+        u_minus: [-1, -2, -3, -4, -5, -6, -7, -8],
+    };
+    // Verify besov_peak_norm s_shift clamping above 2
+    assert_eq!(damp_cell.besov_peak_norm(2), damp_cell.besov_peak_norm(10));
+    assert_eq!(damp_cell.besov_peak_norm(2), damp_cell.besov_peak_norm(u32::MAX));
+    let mut prev_norm = damp_cell.besov_peak_norm(0);
+    let mut iters = 0usize;
+    while prev_norm > 0 {
+        let (before, after) = verify_viscous_damp_strict_besov_decay(&mut damp_cell, 64);
+        assert_eq!(before, prev_norm);
+        assert!(after < before);
+        prev_norm = after;
+        iters += 1;
+        assert!(iters < 512);
+    }
+    assert_eq!(damp_cell, ChiralDyadicCell64::zero());
+    count += 4;
+
+    // 5. Full step() L^2 energy monotonicity across extreme & mixed states
+    let mut extreme = ChiralDyadicCell64 {
+        u_plus: [i32::MIN, i32::MAX, -1_000_000, 500_000, i32::MIN, 0, -42, 1_234_567],
+        u_minus: [i32::MAX, i32::MIN, 2_000_000, -750_000, i32::MAX, -1, 42, -9_876_543],
+    };
+    let mut prev_e = cell_l2_i128(&extreme);
+    for step_idx in 0..16u16 {
+        verify_chiral_step_l2_monotone(&mut extreme, 16, 1_000_000, (step_idx * 257) % 4097);
+        let cur_e = cell_l2_i128(&extreme);
+        assert!(cur_e <= prev_e);
+        prev_e = cur_e;
+        count += 1;
+    }
+    let mut zero_cell = ChiralDyadicCell64::zero();
+    verify_chiral_step_l2_monotone(&mut zero_cell, 32, 1000, 2048);
+    assert_eq!(zero_cell, ChiralDyadicCell64::zero());
+    count += 1;
+
+    // 6. Helical torus 4-regular neighbors & coprime verification
+    assert_eq!(gcd_usize(6, 3), 3);
+    assert_eq!(verify_helical_torus_coprime_neighbors(6, 3, 0), None);
+    for n_peers in 5..=17usize {
+        for q in 2..=(n_peers - 2) {
+            let coprime = gcd_usize(n_peers, q) == 1;
+            for idx in 0..n_peers {
+                let opt = verify_helical_torus_coprime_neighbors(n_peers, q, idx);
+                if coprime {
+                    let nb = opt.expect("coprime q must yield 4 neighbors");
+                    assert_eq!(nb, helical_torus_neighbors(n_peers, q, idx));
+                    assert_eq!(nb[0], (idx + 1) % n_peers);
+                    assert_eq!(nb[1], (idx + n_peers - 1) % n_peers);
+                    assert_eq!(nb[2], (idx + q) % n_peers);
+                    assert_eq!(nb[3], (idx + n_peers - q) % n_peers);
+                    for i in 0..4 {
+                        assert!(nb[i] < n_peers && nb[i] != idx);
+                        for j in (i + 1)..4 {
+                            assert_ne!(nb[i], nb[j]);
+                        }
+                    }
+                } else {
+                    assert_eq!(opt, None);
+                }
+            }
+            count += 1;
+        }
+    }
+
+    count
+}
+
 fn main() {
     let g = check_guard_vectors();
     let o = check_oracle_vectors();
     let r = check_radio_vectors();
+    let c = check_chiral_vectors();
     println!(
-        "[PASS] mesh-verus-v2 compiled golden parity: guard={g} vectors, oracle={o} vectors, radio={r} vectors (total={} PASS)",
-        g + o + r
+        "[PASS] mesh-verus-v2 compiled golden parity: guard={g} vectors, oracle={o} vectors, radio={r} vectors, chiral={c} vectors (total={} PASS)",
+        g + o + r + c
     );
 }

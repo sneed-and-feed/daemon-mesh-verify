@@ -13,7 +13,12 @@
 //!   and `OracleQuorumReport` inlier cluster consensus bounding & dispersion safety.
 //! - [`radio_proofs`]: `KissStreamDecoder` escape/unescape bijection across arbitrary
 //!   chunk boundaries, and `ReassemblyTable` / `DedupeRing` capacity & conflict safety.
+//! - [`chiral_proofs`]: Hardware-constant-time `ct_sdiv_q32` exact truncating division,
+//!   overflow-free Cayley `SO(2)` rotor energy preservation and ring identity, strict
+//!   Besov `B^0_{infty,1}` viscous decay, `step()` `L^2` monotonicity, and 4-regular
+//!   twisted-torus `helical_torus_neighbors` distinctness.
 
+pub mod chiral_proofs;
 pub mod guard_proofs;
 pub mod oracle_proofs;
 pub mod radio_proofs;

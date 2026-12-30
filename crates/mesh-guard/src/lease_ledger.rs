@@ -43,8 +43,9 @@ use thiserror::Error;
 
 use crate::GuardError;
 use crate::continuity_guard::{
-    ContinuityVerdict, CyclicThrashDetector, DOMAIN_CONTINUITY_DEFAULT_ARGS, IntegerMorseSpendGate,
-    InvocationFingerprint, MorseSpendGateConfig, MorseSpendVerdict, tool_name_cid,
+    ContinuityVerdict, CyclicThrashDetector, DOMAIN_CONTINUITY_DEFAULT_ARGS, DyadicBanachConfig,
+    DyadicBanachGuard, DyadicBanachVerdict, IntegerMorseSpendGate, InvocationFingerprint,
+    MorseSpendGateConfig, MorseSpendVerdict, tool_name_cid,
 };
 
 /// Domain separation prefix for causal receipt journal BLAKE3 chain hashes.
@@ -185,6 +186,10 @@ pub struct SessionBudgetPolicy {
     /// (`None` disables spend-impulse deferral for backward compatibility).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub morse_spend_gate: Option<MorseSpendGateConfig>,
+    /// Optional Invariant I7 multi-scale chiral dyadic Besov Banach guard
+    /// (`None` disables the dyadic Banach guard for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dyadic_banach_gate: Option<DyadicBanachConfig>,
 }
 
 impl Default for SessionBudgetPolicy {
@@ -200,6 +205,7 @@ impl Default for SessionBudgetPolicy {
             max_tracked_nonces: DEFAULT_MAX_TRACKED_NONCES,
             max_cyclic_thrash_repeats: None,
             morse_spend_gate: None,
+            dyadic_banach_gate: None,
         }
     }
 }
@@ -304,6 +310,20 @@ pub enum LeaseDenialReason {
         proposed_spend_cents: i64,
         baseline_spend_cents: i64,
     },
+    #[error(
+        "invariant I7 Banach spend impulse deferred (besov_peak={besov_peak}, cap={spend_banach_cap})"
+    )]
+    BanachSpendImpulseDeferred {
+        besov_peak: u64,
+        spend_banach_cap: u64,
+    },
+    #[error(
+        "invariant I7 Banach quasi-periodic thrash quarantined (heterochiral_enstrophy={heterochiral_enstrophy}, collar={thrash_collar})"
+    )]
+    BanachQuasiPeriodicQuarantined {
+        heterochiral_enstrophy: u64,
+        thrash_collar: u64,
+    },
     #[error("durable lease state persistence failed (fail-closed)")]
     PersistenceError,
     #[error("session lease ledger lock poisoned (fail-closed)")]
@@ -329,6 +349,8 @@ impl LeaseDenialReason {
             Self::SensitiveEgressBlocked => "sensitive-egress-blocked",
             Self::CyclicThrashQuarantined { .. } => "cyclic-thrash-quarantined",
             Self::MorseSpendImpulseDeferred { .. } => "morse-spend-impulse-deferred",
+            Self::BanachSpendImpulseDeferred { .. } => "banach-spend-impulse-deferred",
+            Self::BanachQuasiPeriodicQuarantined { .. } => "banach-quasi-periodic-quarantined",
             Self::PersistenceError => "lease-persistence-error",
             Self::LedgerLockPoisoned => "lease-ledger-lock-poisoned",
         }
@@ -485,6 +507,7 @@ struct LeaseLedgerState {
     nonce_ring: VecDeque<Cid>,
     continuity_detector: Option<CyclicThrashDetector>,
     morse_spend_gate: Option<IntegerMorseSpendGate>,
+    dyadic_banach_guard: Option<DyadicBanachGuard>,
 }
 
 impl LeaseLedgerState {
@@ -494,6 +517,7 @@ impl LeaseLedgerState {
                 .max_cyclic_thrash_repeats
                 .map(CyclicThrashDetector::new),
             morse_spend_gate: policy.morse_spend_gate.map(IntegerMorseSpendGate::new),
+            dyadic_banach_guard: policy.dyadic_banach_gate.map(DyadicBanachGuard::new),
             ..Self::default()
         }
     }
@@ -552,6 +576,7 @@ impl LeaseLedgerState {
                 .max_cyclic_thrash_repeats
                 .map(CyclicThrashDetector::new),
             morse_spend_gate: policy.morse_spend_gate.map(IntegerMorseSpendGate::new),
+            dyadic_banach_guard: policy.dyadic_banach_gate.map(DyadicBanachGuard::new),
         })
     }
 }
@@ -702,6 +727,22 @@ impl SessionLeaseLedger {
         }
     }
 
+    /// Return `(besov_peak_q16, cascade_chirality_q16)` from the active Invariant I7
+    /// [`DyadicBanachGuard`], or `None` when `dyadic_banach_gate` is disabled.
+    ///
+    /// Exposed separately from [`LeaseSnapshot`] so `DMR1` receipt frames remain wire-identical
+    /// when `dyadic_banach_gate` is `None`.
+    #[must_use]
+    pub fn dyadic_banach_metrics(&self) -> Option<(i64, i64)> {
+        match self.state.lock() {
+            Ok(guard) => guard
+                .dyadic_banach_guard
+                .as_ref()
+                .map(|g| (g.besov_peak_q16(), g.cascade_chirality_q16())),
+            Err(_) => self.policy.dyadic_banach_gate.map(|_| (i64::MAX, 0)),
+        }
+    }
+
     /// Export the complete durable state (counters, sensitivity label, and consumed nonces).
     pub fn export_persisted_state(&self) -> Result<PersistedLeaseState, GuardError> {
         let guard = self
@@ -845,6 +886,49 @@ impl SessionLeaseLedger {
             None
         };
 
+        // 9. Invariant I7 v2: Multi-scale chiral dyadic Besov Banach guard.
+        let staged_dyadic_guard = if let Some(ref dyadic) = guard.dyadic_banach_guard {
+            let fp = continuity_fp.unwrap_or_else(|| {
+                let tool_cid = tool_name_cid(&req.server_id, &req.tool_name);
+                let args_cid = req.args_cid.unwrap_or_else(|| {
+                    blake3_cid(DOMAIN_CONTINUITY_DEFAULT_ARGS, tool_cid.as_bytes())
+                });
+                let mutates_world = !req.read_only || req.spend_cents > 0;
+                InvocationFingerprint::with_progress(
+                    tool_cid,
+                    args_cid,
+                    req.state_progress_digest,
+                    mutates_world,
+                )
+            });
+            let mut next_dyadic = dyadic.clone();
+            match next_dyadic.evaluate(fp, req.spend_cents, req.declassified_by_policy) {
+                DyadicBanachVerdict::Nominal { .. } | DyadicBanachVerdict::PreAuthorized { .. } => {
+                    Some(next_dyadic)
+                }
+                DyadicBanachVerdict::SpendSurgeDeferred {
+                    besov_peak,
+                    spend_banach_cap,
+                } => {
+                    return Err(LeaseDenialReason::BanachSpendImpulseDeferred {
+                        besov_peak,
+                        spend_banach_cap,
+                    });
+                }
+                DyadicBanachVerdict::QuasiPeriodicThrashQuarantined {
+                    heterochiral_enstrophy,
+                    thrash_collar,
+                } => {
+                    return Err(LeaseDenialReason::BanachQuasiPeriodicQuarantined {
+                        heterochiral_enstrophy,
+                        thrash_collar,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
         let lease_id = guard
             .next_lease_id
             .checked_add(1)
@@ -901,6 +985,9 @@ impl SessionLeaseLedger {
         }
         if let Some(next_gate) = staged_morse_gate {
             guard.morse_spend_gate = Some(next_gate);
+        }
+        if let Some(next_dyadic) = staged_dyadic_guard {
+            guard.dyadic_banach_guard = Some(next_dyadic);
         }
 
         let snapshot = guard.snapshot();
@@ -2570,5 +2657,118 @@ mod tests {
             .reserve(&pay(10_000))
             .expect("baseline 10_000 must not be falsely denied after zero-spend calls");
         assert_eq!(ledger.snapshot().cumulative_spend_cents, 20_000);
+    }
+
+    #[test]
+    fn i7_dyadic_banach_guard_in_lease_ledger() {
+        // 1. Default policy leaves dyadic_banach_metrics() == None for 100% DMR1 wire parity.
+        let default_ledger = SessionLeaseLedger::new(SessionBudgetPolicy::default());
+        assert_eq!(default_ledger.dyadic_banach_metrics(), None);
+
+        // 2. Enabling dyadic_banach_gate quarantines k = 5 zero-sink loop without mutating
+        //    session counters or consuming nonces.
+        let policy = SessionBudgetPolicy {
+            dyadic_banach_gate: Some(DyadicBanachConfig::default()),
+            ..SessionBudgetPolicy::default()
+        };
+        let thrash_ledger = SessionLeaseLedger::new(policy.clone());
+        assert_eq!(thrash_ledger.dyadic_banach_metrics(), Some((0, 0)));
+
+        let mut quarantined_nonce = None;
+        let mut snap_before_quarantine = None;
+        for step in 0..15u64 {
+            let slot = step % 5;
+            let nonce = blake3_cid(b"banach-thrash-nonce", &step.to_le_bytes());
+            let req = LeaseRequest {
+                server_id: "srv".to_owned(),
+                tool_name: format!("read_{slot}"),
+                open_world: false,
+                read_only: true,
+                lease_nonce: Some(nonce),
+                args_cid: Some(blake3_cid(b"banach-args", &slot.to_le_bytes())),
+                ..LeaseRequest::default()
+            };
+            let snap_pre = thrash_ledger.snapshot();
+            match thrash_ledger.reserve(&req) {
+                Ok(_) => {}
+                Err(LeaseDenialReason::BanachQuasiPeriodicQuarantined {
+                    heterochiral_enstrophy,
+                    thrash_collar,
+                }) => {
+                    assert!(heterochiral_enstrophy > thrash_collar);
+                    snap_before_quarantine = Some(snap_pre);
+                    quarantined_nonce = Some(nonce);
+                    break;
+                }
+                Err(other) => panic!("unexpected denial on k=5 thrash: {other:?}"),
+            }
+        }
+        let q_nonce = quarantined_nonce.expect("k=5 zero-sink loop must be quarantined");
+        assert_eq!(thrash_ledger.snapshot(), snap_before_quarantine.unwrap());
+        assert!(
+            !thrash_ledger.has_consumed_nonce(&q_nonce),
+            "denied lease must not consume nonce"
+        );
+
+        // 3. Multi-scale spend staircase triggers BanachSpendImpulseDeferred without mutating
+        //    counters or nonces, and pre-authorized call (`declassified_by_policy = true`) passes.
+        let spend_ledger = SessionLeaseLedger::new(policy);
+        let mut deferred_cents = None;
+        let mut deferred_nonce = None;
+        let mut snap_before_defer = None;
+        for step in 0..12i64 {
+            let cents = 100 + step * 250;
+            let nonce = blake3_cid(b"banach-spend-nonce", &step.to_le_bytes());
+            let req = LeaseRequest {
+                server_id: "srv".to_owned(),
+                tool_name: "pay".to_owned(),
+                spend_cents: cents,
+                open_world: false,
+                read_only: false,
+                lease_nonce: Some(nonce),
+                ..LeaseRequest::default()
+            };
+            let snap_pre = spend_ledger.snapshot();
+            match spend_ledger.reserve(&req) {
+                Ok(_) => {
+                    let (peak, chirality) = spend_ledger
+                        .dyadic_banach_metrics()
+                        .expect("metrics enabled");
+                    assert!(peak > 0);
+                    assert!(chirality > 0);
+                }
+                Err(LeaseDenialReason::BanachSpendImpulseDeferred {
+                    besov_peak,
+                    spend_banach_cap,
+                }) => {
+                    assert!(besov_peak > spend_banach_cap);
+                    deferred_cents = Some(cents);
+                    deferred_nonce = Some(nonce);
+                    snap_before_defer = Some(snap_pre);
+                    break;
+                }
+                Err(other) => panic!("unexpected denial on spend staircase: {other:?}"),
+            }
+        }
+        let d_cents = deferred_cents.expect("spend staircase must trigger Banach deferral");
+        let d_nonce = deferred_nonce.unwrap();
+        assert_eq!(spend_ledger.snapshot(), snap_before_defer.unwrap());
+        assert!(!spend_ledger.has_consumed_nonce(&d_nonce));
+
+        // Pre-authorized retry with the same unconsumed nonce succeeds.
+        let pre_auth_req = LeaseRequest {
+            server_id: "srv".to_owned(),
+            tool_name: "pay".to_owned(),
+            spend_cents: d_cents,
+            open_world: false,
+            read_only: false,
+            declassified_by_policy: true,
+            lease_nonce: Some(d_nonce),
+            ..LeaseRequest::default()
+        };
+        spend_ledger
+            .reserve(&pre_auth_req)
+            .expect("pre-authorized spend bypasses Banach deferral");
+        assert!(spend_ledger.has_consumed_nonce(&d_nonce));
     }
 }

@@ -60,6 +60,8 @@ pub const EMBEDDED_APP_SCHEMA: &str = r#"namespace DaemonApp {
       argValues: Set<String>,
       argMinInt: Long,
       argMaxInt: Long,
+      besovPeakQ16: Long,
+      cascadeChiralityQ16: Long,
     }
   };
 }
@@ -116,6 +118,10 @@ pub struct AppPolicyContext {
     pub arg_min_int: i64,
     #[serde(default)]
     pub arg_max_int: i64,
+    #[serde(default)]
+    pub besov_peak_q16: i64,
+    #[serde(default)]
+    pub cascade_chirality_q16: i64,
 }
 
 impl Default for AppPolicyContext {
@@ -144,6 +150,8 @@ impl Default for AppPolicyContext {
             arg_values: Vec::new(),
             arg_min_int: 0,
             arg_max_int: 0,
+            besov_peak_q16: 0,
+            cascade_chirality_q16: 0,
         }
     }
 }
@@ -419,6 +427,14 @@ impl AppCedarEngine {
             (
                 "argMaxInt".to_owned(),
                 RestrictedExpression::new_long(ctx.arg_max_int),
+            ),
+            (
+                "besovPeakQ16".to_owned(),
+                RestrictedExpression::new_long(ctx.besov_peak_q16),
+            ),
+            (
+                "cascadeChiralityQ16".to_owned(),
+                RestrictedExpression::new_long(ctx.cascade_chirality_q16),
             ),
         ])
         .map_err(|e| AppPolicyError::Evaluation(e.to_string()))?;
@@ -812,6 +828,8 @@ when {
         assert!(ctx.arg_values.is_empty());
         assert_eq!(ctx.arg_min_int, 0);
         assert_eq!(ctx.arg_max_int, 0);
+        assert_eq!(ctx.besov_peak_q16, 0);
+        assert_eq!(ctx.cascade_chirality_q16, 0);
 
         // Verify backward-compatible deserialization of a legacy 8-field payload
         // preserves Invariant I2 Total Conservatism defaults for omitted hints.
@@ -848,6 +866,8 @@ when {
         assert!(decoded.open_world_hint);
         assert!(!decoded.session_tainted);
         assert!(decoded.arg_paths.is_empty());
+        assert_eq!(decoded.besov_peak_q16, 0);
+        assert_eq!(decoded.cascade_chirality_q16, 0);
     }
 
     #[test]
@@ -1273,6 +1293,114 @@ when {
             );
             assert_eq!(
                 wide_verdict,
+                symcc_refinement::RefinementVerdict::SolverUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn besov_peak_and_cascade_chirality_collar_enforces_banach_bounds() {
+        let policy = r#"
+@id("permit-coherent-dyadic-window")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.toolName == "lob.order" &&
+  context.besovPeakQ16 <= 262144
+};
+
+@id("forbid-besov-surge-or-heterochiral-churn")
+forbid (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.besovPeakQ16 > 262144 ||
+  (context.besovPeakQ16 > 65536 && context.cascadeChiralityQ16 < -16384)
+};
+"#;
+        let engine = AppCedarEngine::from_cedar_str(policy).expect("valid besov collar policy");
+
+        let calm = AppPolicyContext {
+            tool_name: "lob.order".to_owned(),
+            besov_peak_q16: 131_072,
+            cascade_chirality_q16: 32_768,
+            ..AppPolicyContext::default()
+        };
+        let ok = engine.evaluate(77, Tier::High, &calm).expect("eval calm");
+        assert!(ok.permit);
+        assert_eq!(
+            ok.fired_policies,
+            vec!["permit-coherent-dyadic-window".to_owned()]
+        );
+        assert!(ok.diagnostics.is_empty());
+
+        let surge = AppPolicyContext {
+            besov_peak_q16: 524_288,
+            ..calm.clone()
+        };
+        let deny_surge = engine.evaluate(77, Tier::High, &surge).expect("eval surge");
+        assert!(!deny_surge.permit);
+        assert_eq!(
+            deny_surge.fired_policies,
+            vec!["forbid-besov-surge-or-heterochiral-churn".to_owned()]
+        );
+
+        let churn = AppPolicyContext {
+            besov_peak_q16: 131_072,
+            cascade_chirality_q16: -32_768,
+            ..calm
+        };
+        let deny_churn = engine.evaluate(77, Tier::High, &churn).expect("eval churn");
+        assert!(!deny_churn.permit);
+        assert_eq!(
+            deny_churn.fired_policies,
+            vec!["forbid-besov-surge-or-heterochiral-churn".to_owned()]
+        );
+    }
+
+    #[cfg(feature = "symcc")]
+    #[test]
+    fn symcc_besov_collar_refinement() {
+        let parent_src = r#"
+@id("parent-besov-cap")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.besovPeakQ16 <= 524288
+};
+"#;
+        let child_tight_src = r#"
+@id("child-tight-besov-cap")
+permit (
+  principal is DaemonApp::Agent,
+  action == DaemonApp::Action::"Invoke",
+  resource is DaemonApp::Tool
+)
+when {
+  context.besovPeakQ16 <= 262144 &&
+  context.cascadeChiralityQ16 >= 0
+};
+"#;
+        let parent = AppCedarEngine::from_cedar_str(parent_src).expect("parent");
+        let child = AppCedarEngine::from_cedar_str(child_tight_src).expect("child");
+        let verdict = symcc_refinement::verify_monotonic_refinement(&parent, &child)
+            .expect("verify besov narrowing");
+        if symcc_refinement::cvc5_available() {
+            assert_eq!(
+                verdict,
+                symcc_refinement::RefinementVerdict::MonotonicNarrowing
+            );
+        } else {
+            assert_eq!(
+                verdict,
                 symcc_refinement::RefinementVerdict::SolverUnavailable
             );
         }

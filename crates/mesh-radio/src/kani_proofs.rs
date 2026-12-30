@@ -14,6 +14,14 @@
 //!    and arbitrary byte payloads containing `FEND`/`FESC`/`TFEND`/`TFESC`.
 //! 6. `KissSliceDecoder` panic-freedom, length bounding, and error-reset on arbitrary bytes.
 //! 7. `RadioPayloadKind` discriminator totality and bounded FIFO dedupe ring invariants.
+//! 8. `helical_torus_neighbor_indices` & `gcd_usize` 4-regularity, distinctness, bounds, and
+//!    symmetry over symbolic `(n_peers, q, idx)`.
+//! 9. `ChiralAirtimeCore` panic-freedom, overflow-freedom, Besov duty-cycle pacing, and strict
+//!    `I5` `Gossip256` non-starvation under arbitrary symbolic `640 B` saturation and Besov state.
+
+use mesh_iroh::chiral_dyadic::{
+    ChiralDyadicCell64, HelicalPhaseT2, Q12_ONE, gcd_usize, helical_torus_neighbor_indices,
+};
 
 use crate::frame::{
     MAX_RADIO_FRAGMENTS, PQ_OVERSIZED_THRESHOLD_BYTES, RADIO_HEADER_BYTES, RadioMtuProfile,
@@ -21,6 +29,10 @@ use crate::frame::{
 };
 use crate::kiss::{KISS_FEND, KissSliceDecoder, kiss_encode_into_slice};
 use crate::reassembly::{DEDUPE_RING_CAPACITY, MAX_INFLIGHT_MESSAGES};
+use crate::shaper::{
+    ChiralAirtimeCore, ChiralAirtimeShaperConfig, ChiralTrafficLane, ShaperDispatchDecision,
+    ShaperRoutingClass, classify_kind,
+};
 
 /// Universally quantified slice equality (`∀ idx < a.len(), a[idx] == b[idx]`),
 /// avoiding CBMC `memcmp` loop unwinding while remaining mathematically equivalent to `a == b`.
@@ -312,4 +324,191 @@ fn proof_payload_kind_bijection_and_dedupe_ring_bounds() {
     let _ = dedupe_insert(&mut ring, &mut len, k3);
     assert!(len <= CAP);
     assert!(!dedupe_insert(&mut ring, &mut len, k3));
+}
+
+fn any_bulk_kind() -> RadioPayloadKind {
+    let idx: u8 = kani::any();
+    kani::assume(idx < 3);
+    match idx {
+        0 => RadioPayloadKind::AuthCell640,
+        1 => RadioPayloadKind::AuthReceipt640,
+        _ => RadioPayloadKind::OracleReport,
+    }
+}
+
+/// Harness 8: `helical_torus_neighbor_indices` returns 4 strictly distinct, in-bounds,
+/// non-self, symmetric indices iff `n_peers >= 5`, `2 <= q <= n_peers - 2`,
+/// `gcd_usize(n_peers, q) == 1`, and `idx < n_peers`.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(10)]
+fn proof_helical_torus_topology_coprime_regularity() {
+    let n_peers: usize = kani::any();
+    let q: usize = kani::any();
+    let idx: usize = kani::any();
+    kani::assume(n_peers <= 32);
+    kani::assume(q <= 32);
+    kani::assume(idx <= 32);
+
+    match helical_torus_neighbor_indices(n_peers, q, idx) {
+        Some([p_plus, p_minus, t_plus, t_minus]) => {
+            assert!(n_peers >= 5);
+            assert!(q >= 2 && q <= n_peers - 2);
+            assert_eq!(gcd_usize(n_peers, q), 1);
+            assert!(idx < n_peers);
+
+            // All 4 neighbors strictly in bounds and != idx.
+            assert!(p_plus < n_peers && p_plus != idx);
+            assert!(p_minus < n_peers && p_minus != idx);
+            assert!(t_plus < n_peers && t_plus != idx);
+            assert!(t_minus < n_peers && t_minus != idx);
+
+            // All 4 neighbors pairwise distinct (exact 4-regularity).
+            assert_ne!(p_plus, p_minus);
+            assert_ne!(p_plus, t_plus);
+            assert_ne!(p_plus, t_minus);
+            assert_ne!(p_minus, t_plus);
+            assert_ne!(p_minus, t_minus);
+            assert_ne!(t_plus, t_minus);
+
+            // Exact undirected symmetry: +1 <-> -1 and +q <-> -q (zero redundant gcd loops).
+            let rev_p_plus = if p_plus == 0 { n_peers - 1 } else { p_plus - 1 };
+            let rev_p_minus = if p_minus + 1 == n_peers {
+                0
+            } else {
+                p_minus + 1
+            };
+            let n_minus_q = n_peers - q;
+            let rev_t_plus = if t_plus >= q {
+                t_plus - q
+            } else {
+                t_plus + n_minus_q
+            };
+            let rev_t_minus = if t_minus >= n_minus_q {
+                t_minus - n_minus_q
+            } else {
+                t_minus + q
+            };
+            assert_eq!(rev_p_plus, idx);
+            assert_eq!(rev_p_minus, idx);
+            assert_eq!(rev_t_plus, idx);
+            assert_eq!(rev_t_minus, idx);
+        }
+        None => {
+            let valid = n_peers >= 5
+                && q >= 2
+                && q <= n_peers - 2
+                && gcd_usize(n_peers, q) == 1
+                && idx < n_peers;
+            assert!(!valid);
+        }
+    }
+}
+
+/// Harness 9: `ChiralAirtimeCore` never panics or overflows across arbitrary symbolic `640 B`
+/// bulk saturation and arbitrary symbolic Besov cell state, and ALWAYS selects
+/// `HomochiralToroidal` (`Gossip256` `I5` revocation) on `ToroidalChord` ahead of all
+/// `HeterochiralPoloidal` bulk traffic.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(10)]
+fn proof_chiral_airtime_shaper_i5_non_starvation() {
+    let profile = any_profile();
+    let cell = ChiralDyadicCell64 {
+        u_plus: kani::any(),
+        u_minus: kani::any(),
+    };
+    let phase = HelicalPhaseT2::new(kani::any(), kani::any());
+
+    let max_homo: usize = kani::any();
+    let max_hetero: usize = kani::any();
+    kani::assume((1..=4).contains(&max_homo));
+    kani::assume((4..=8).contains(&max_hetero));
+
+    let cfg = ChiralAirtimeShaperConfig {
+        nu_base_q12: kani::any(),
+        besov_cap: kani::any(),
+        duty_cycle_besov_collar: kani::any(),
+        max_homochiral_queue: max_homo,
+        max_heterochiral_queue: max_hetero,
+    };
+
+    let mut core = ChiralAirtimeCore::from_parts(cfg, cell, phase);
+
+    // Saturate heterochiral bulk queue with 1..=4 bulk (640 B auth/receipt or oracle) items.
+    let bulk_burst: usize = kani::any();
+    kani::assume((1..=4).contains(&bulk_burst));
+    for _ in 0..bulk_burst {
+        let bulk_kind = any_bulk_kind();
+        assert_eq!(
+            classify_kind(bulk_kind),
+            ChiralTrafficLane::HeterochiralPoloidal
+        );
+        let payload_bytes: usize = if bulk_kind == RadioPayloadKind::OracleReport {
+            let b: usize = kani::any();
+            kani::assume((1..=1280).contains(&b));
+            b
+        } else {
+            640
+        };
+        let (lane, frags) = core
+            .record_enqueue(profile, bulk_kind, payload_bytes)
+            .expect("bulk burst within max_heterochiral_queue");
+        assert_eq!(lane, ChiralTrafficLane::HeterochiralPoloidal);
+        assert!((1..=MAX_RADIO_FRAGMENTS).contains(&frags));
+    }
+    assert_eq!(core.heterochiral_pending(), bulk_burst);
+
+    // Enqueue urgent 256 B Gossip256 (I5 revocation) under arbitrary Besov saturation.
+    assert_eq!(
+        classify_kind(RadioPayloadKind::Gossip256),
+        ChiralTrafficLane::HomochiralToroidal
+    );
+    let (urgent_lane, urgent_frags) = core
+        .record_enqueue(profile, RadioPayloadKind::Gossip256, 256)
+        .expect("homochiral queue has capacity >= 1");
+    assert_eq!(urgent_lane, ChiralTrafficLane::HomochiralToroidal);
+    assert!((1..=MAX_RADIO_FRAGMENTS).contains(&urgent_frags));
+    assert_eq!(core.homochiral_pending(), 1);
+
+    // First poll MUST ALWAYS select HomochiralToroidal on ToroidalChord regardless of Besov collar!
+    let expected_norm = core.besov_airtime_norm();
+    let d1 = core.poll_decision(profile);
+    assert_eq!(
+        d1,
+        ShaperDispatchDecision::Dispatch {
+            lane: ChiralTrafficLane::HomochiralToroidal,
+            routing: ShaperRoutingClass::ToroidalChord,
+            besov_airtime_norm: expected_norm,
+        }
+    );
+    assert_eq!(core.homochiral_pending(), 0);
+    assert_eq!(core.heterochiral_pending(), bulk_burst);
+
+    // Second poll evaluates heterochiral bulk strictly against duty_cycle_besov_collar.
+    let norm_before_bulk = core.besov_airtime_norm();
+    let d2 = core.poll_decision(profile);
+    if norm_before_bulk <= cfg.duty_cycle_besov_collar {
+        assert_eq!(
+            d2,
+            ShaperDispatchDecision::Dispatch {
+                lane: ChiralTrafficLane::HeterochiralPoloidal,
+                routing: ShaperRoutingClass::PoloidalLocal,
+                besov_airtime_norm: norm_before_bulk,
+            }
+        );
+        assert_eq!(core.heterochiral_pending(), bulk_burst - 1);
+    } else {
+        assert_eq!(
+            d2,
+            ShaperDispatchDecision::Paced {
+                besov_airtime_norm: norm_before_bulk,
+                pending_bulk: bulk_burst,
+            }
+        );
+        assert_eq!(core.heterochiral_pending(), bulk_burst);
+    }
+
+    // Helical phase pitch stays strictly bounded in [0, Q12_ONE].
+    assert!(core.phase().pitch_q12() <= Q12_ONE as u16);
 }

@@ -6,6 +6,7 @@
 
 pub mod app_policy;
 pub mod cache;
+pub mod chiral_dyadic;
 pub mod enrollment;
 pub mod gossip;
 pub mod handler;
@@ -57,6 +58,10 @@ pub use crate::app_policy::{
     EMBEDDED_APP_SCHEMA,
 };
 use crate::cache::CidCache;
+pub use crate::chiral_dyadic::{
+    ChiralDyadicCell64, DYADIC_SHELLS, HelicalPhaseT2, HelicalTopologyError, HelicalTorusTopology,
+    Q12_ONE, Q16_ONE, gcd_usize, helical_torus_neighbor_indices, select_optimal_coprime_chord,
+};
 use crate::enrollment::{EnrollmentError, RootTrustManifest, VerifiedTrustManifest};
 use crate::gossip::{
     ArtifactFetchHandler, ArtifactStore, BlindedGossipEnvelope, CID_ANNOUNCE_KIND_REVOCATION,

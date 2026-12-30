@@ -10,6 +10,9 @@
 //! 6. Production `continuity_guard::discrete_morse_product_i128` & `is_strict_morse_extremum` (`I7`).
 //! 7. Production `continuity_guard::IntegerMorseSpendGate` panic-freedom & pre-auth bypass (`I7`).
 //! 8. Production `continuity_guard::CyclicThrashDetector` (`check`/`record`/`observe`) soundness (`I7`).
+//! 9. Production `ChiralDyadicCell64::step`, `besov_peak_norm`, and `cayley_so2_q12` `L^2` bound (`I7` v2).
+//! 10. Production `DyadicBanachGuard` panic-freedom, `pre_authorized` bypass, staircase deferral, and
+//!     quasi-periodic zero-sink quarantine (`I7` v2).
 
 use crate::descriptor_pin::{AnnotationOverrides, EffectiveAnnotations, ToolAnnotations};
 use crate::lease_ledger::{
@@ -492,5 +495,211 @@ fn proof_continuity_cyclic_thrash_detector_soundness() {
                 assert_ne!(f2, cand);
             }
         }
+    }
+}
+
+/// Harness 9 (`I7` v2): Production `ChiralDyadicCell64::step`, `besov_peak_norm`,
+/// `viscous_damp`, `HelicalPhaseT2::pitch_q12`, and `cayley_so2_q12` `L^2` non-increase.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(34)]
+fn proof_chiral_dyadic_cell_step_panic_free() {
+    use mesh_iroh::chiral_dyadic::{ChiralDyadicCell64, DYADIC_SHELLS, HelicalPhaseT2};
+
+    // Part A: `cayley_so2_q12` exact L^2 non-increase over 7 x 7 x 7 = 343 symbolic
+    // coordinate/angle combinations spanning `i32::MIN`, `i32::MAX`, 0 deg, +/-45 deg (`+/-1697`),
+    // +/-90 deg (`+/-4096`), and out-of-range clamp (`+/-8192`).
+    let coords: [i32; 7] = [i32::MIN, -65_536, -1, 0, 1, 65_536, i32::MAX];
+    let angles: [i32; 7] = [-8192, -4096, -1697, 0, 1697, 4096, 8192];
+    let ix: usize = kani::any();
+    let iy: usize = kani::any();
+    let ia: usize = kani::any();
+    kani::assume(ix < coords.len() && iy < coords.len() && ia < angles.len());
+    let sx = coords[ix];
+    let sy = coords[iy];
+    let (rx, ry) = ChiralDyadicCell64::cayley_so2_q12(sx, sy, angles[ia]);
+    let l2_in = (u64::from(sx.unsigned_abs()) * u64::from(sx.unsigned_abs()))
+        + (u64::from(sy.unsigned_abs()) * u64::from(sy.unsigned_abs()));
+    let l2_out = (u64::from(rx.unsigned_abs()) * u64::from(rx.unsigned_abs()))
+        + (u64::from(ry.unsigned_abs()) * u64::from(ry.unsigned_abs()));
+    assert!(l2_out <= l2_in);
+
+    // Part B: `HelicalPhaseT2::pitch_q12` bounds across all `(theta_tor, theta_pol) in T^2`
+    // and `besov_peak_norm` panic-freedom + monotonicity across arbitrary full-width 16-lane cells.
+    let phase = HelicalPhaseT2::new(kani::any(), kani::any());
+    let pitch = phase.pitch_q12();
+    assert!(pitch <= 4096);
+
+    let full_cell = ChiralDyadicCell64 {
+        u_plus: kani::any(),
+        u_minus: kani::any(),
+    };
+    let s_shift: u32 = kani::any();
+    let norm_any = full_cell.besov_peak_norm(s_shift);
+    let norm_0 = full_cell.besov_peak_norm(0);
+    let norm_1 = full_cell.besov_peak_norm(1);
+    let norm_2 = full_cell.besov_peak_norm(2);
+    assert!(norm_0 <= norm_1);
+    assert!(norm_1 <= norm_2);
+    assert!(norm_any >= norm_0 && norm_any <= norm_2);
+
+    // Part C: `viscous_damp` strict Besov decay on arbitrary symbolic lane amplitude & viscosity,
+    // plus full `ChiralDyadicCell64::step` panic-freedom across arbitrary `nu_base_q12` & `besov_cap`
+    // on the extreme all-lane `i32::MIN` / `i32::MAX` boundary cell.
+    let mut damp_cell = ChiralDyadicCell64::ZERO;
+    damp_cell.u_plus[0] = kani::any();
+    let damp_before = damp_cell.besov_peak_norm(0);
+    let nu_q12: u16 = kani::any();
+    damp_cell.viscous_damp(nu_q12);
+    let damp_after = damp_cell.besov_peak_norm(0);
+    assert!(damp_after <= damp_before);
+    if nu_q12 > 0 && damp_before > 0 {
+        assert!(damp_after < damp_before);
+    }
+
+    let mut extreme = ChiralDyadicCell64 {
+        u_plus: [i32::MIN; DYADIC_SHELLS],
+        u_minus: [i32::MAX; DYADIC_SHELLS],
+    };
+    let nu_base_q12: u16 = kani::any();
+    let besov_cap: u64 = kani::any();
+    extreme.step(nu_base_q12, besov_cap, 2048);
+    assert!(extreme.besov_peak_norm(0) <= extreme.besov_peak_norm(1));
+}
+
+/// Harness 10 (`I7` v2): Production `DyadicBanachGuard` panic-freedom, `pre_authorized`
+/// bypass, fail-closed state preservation on denial, multi-scale spend staircase deferral,
+/// and quasi-periodic `k = 5` zero-sink thrash quarantine.
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(34)]
+fn proof_dyadic_banach_guard_staircase_and_quasi_thrash() {
+    use crate::continuity_guard::{
+        DYADIC_FP_RING_CAPACITY, DyadicBanachConfig, DyadicBanachGuard, DyadicBanachVerdict,
+        InvocationFingerprint, fingerprint_tag_u64,
+    };
+    use mesh_iroh::chiral_dyadic::{ChiralDyadicCell64, DYADIC_SHELLS, HelicalPhaseT2};
+    use sim_core::Cid;
+
+    fn mk_fp(tag: u8, mutates_world: bool) -> InvocationFingerprint {
+        let mut bytes = [0u8; 32];
+        bytes[0] = tag;
+        bytes[1] = tag.wrapping_mul(37);
+        InvocationFingerprint::new(Cid(bytes), Cid([0u8; 32]), mutates_world)
+    }
+
+    fn assert_guard_unchanged(a: &DyadicBanachGuard, b: &DyadicBanachGuard) {
+        assert_eq!(a.ring_len(), b.ring_len());
+        assert_eq!(a.phase().theta_tor, b.phase().theta_tor);
+        assert_eq!(a.phase().theta_pol, b.phase().theta_pol);
+        for i in 0..DYADIC_SHELLS {
+            assert_eq!(a.cell().u_plus[i], b.cell().u_plus[i]);
+            assert_eq!(a.cell().u_minus[i], b.cell().u_minus[i]);
+        }
+    }
+
+    let pay_fp = mk_fp(9, true);
+    let pre_authorized: bool = kani::any();
+
+    // Part A: Multi-scale spend staircase deferral on a +250-cent increment (strictly below
+    // IntegerMorseSpendGate's 400-cent single-tick threshold) + symbolic `pre_authorized` bypass
+    // + fail-closed state preservation on denial.
+    let stair_cfg = DyadicBanachConfig {
+        spend_banach_cap: 30_000,
+        ..DyadicBanachConfig::default()
+    };
+    let mut warm_cell = ChiralDyadicCell64::ZERO;
+    warm_cell.u_plus[0] = 6_400;
+    warm_cell.u_plus[1] = 3_200;
+    let mut stair_guard = DyadicBanachGuard::from_parts_for_kani(
+        stair_cfg,
+        warm_cell,
+        HelicalPhaseT2::ZERO,
+        [0u64; DYADIC_FP_RING_CAPACITY],
+        0,
+        true,
+        150,
+    );
+    let stair_before = stair_guard.clone();
+    let v_stair = stair_guard.evaluate(pay_fp, 400, pre_authorized);
+    assert!(stair_guard.besov_peak_q16() >= 0);
+    if pre_authorized {
+        assert!(matches!(
+            v_stair,
+            DyadicBanachVerdict::PreAuthorized { chirality_q16, .. }
+                if (-65_536..=65_536).contains(&chirality_q16)
+        ));
+    } else {
+        assert!(matches!(
+            v_stair,
+            DyadicBanachVerdict::SpendSurgeDeferred {
+                besov_peak,
+                spend_banach_cap
+            } if besov_peak > spend_banach_cap
+        ));
+        assert_guard_unchanged(&stair_guard, &stair_before);
+    }
+
+    // Part B: Extreme `i64::MAX` spend panic-freedom, immunity to surge-damping collapse
+    // bypass when `!pre_authorized`, and `pre_authorized` bypass when `pre_authorized`.
+    let mut extreme_guard = DyadicBanachGuard::new(DyadicBanachConfig::default());
+    let extreme_before = extreme_guard.clone();
+    let v_ext = extreme_guard.evaluate(pay_fp, i64::MAX, pre_authorized);
+    assert!(extreme_guard.besov_peak_q16() >= 0);
+    if pre_authorized {
+        assert!(matches!(v_ext, DyadicBanachVerdict::PreAuthorized { .. }));
+    } else {
+        assert!(matches!(
+            v_ext,
+            DyadicBanachVerdict::SpendSurgeDeferred {
+                besov_peak,
+                spend_banach_cap
+            } if besov_peak > spend_banach_cap
+        ));
+        assert_guard_unchanged(&extreme_guard, &extreme_before);
+    }
+
+    // Part C: Quasi-periodic k = 5 zero-sink thrash quarantine firing vs novel call recovery.
+    let thrash_cfg = DyadicBanachConfig {
+        thrash_enstrophy_collar: 40_000,
+        ..DyadicBanachConfig::default()
+    };
+    let mut tags = [0u64; DYADIC_FP_RING_CAPACITY];
+    tags[0] = fingerprint_tag_u64(&mk_fp(0, false));
+    tags[1] = fingerprint_tag_u64(&mk_fp(1, false));
+    tags[2] = fingerprint_tag_u64(&mk_fp(2, false));
+    tags[3] = fingerprint_tag_u64(&mk_fp(3, false));
+    tags[4] = fingerprint_tag_u64(&mk_fp(4, false));
+    let mut thrash_guard = DyadicBanachGuard::from_parts_for_kani(
+        thrash_cfg,
+        ChiralDyadicCell64::ZERO,
+        HelicalPhaseT2::ZERO,
+        tags,
+        5,
+        false,
+        0,
+    );
+    let thrash_before = thrash_guard.clone();
+    let is_revisit: bool = kani::any();
+    let call_fp = if is_revisit {
+        mk_fp(0, false)
+    } else {
+        mk_fp(5, false)
+    };
+    let v_thrash = thrash_guard.evaluate(call_fp, 0, false);
+    if is_revisit {
+        assert!(matches!(
+            v_thrash,
+            DyadicBanachVerdict::QuasiPeriodicThrashQuarantined {
+                heterochiral_enstrophy,
+                thrash_collar
+            } if heterochiral_enstrophy > thrash_collar
+        ));
+        assert_guard_unchanged(&thrash_guard, &thrash_before);
+    } else {
+        assert!(matches!(
+            v_thrash,
+            DyadicBanachVerdict::Nominal { besov_peak: 0, .. }
+        ));
     }
 }

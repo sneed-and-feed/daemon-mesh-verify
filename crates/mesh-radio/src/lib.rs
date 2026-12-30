@@ -8,10 +8,18 @@ pub mod bridge;
 pub mod frame;
 pub mod kiss;
 pub mod reassembly;
+pub mod shaper;
 
 use thiserror::Error;
 
-pub use crate::bridge::{RadioBridgeOutcome, RadioLinkStats, RadioMeshBridge, UdpRadioLink};
+pub use mesh_iroh::chiral_dyadic::{
+    ChiralDyadicCell64, HelicalPhaseT2, HelicalTopologyError, HelicalTorusTopology, gcd_usize,
+    helical_torus_neighbor_indices, select_optimal_coprime_chord,
+};
+
+pub use crate::bridge::{
+    RadioBridgeOutcome, RadioLinkStats, RadioMeshBridge, ShapedSendOutcome, UdpRadioLink,
+};
 pub use crate::frame::{
     MAX_RADIO_FRAGMENTS, MAX_RADIO_MESSAGE_BYTES, PQ_OVERSIZED_THRESHOLD_BYTES, RADIO_FRAME_MAGIC,
     RADIO_HEADER_BYTES, RadioFragment, RadioMtuProfile, RadioPayloadKind, crc16_ccitt,
@@ -23,6 +31,14 @@ pub use crate::kiss::{
 };
 pub use crate::reassembly::{
     DEDUPE_RING_CAPACITY, DedupeRing, MAX_INFLIGHT_MESSAGES, ReassembledMessage, ReassemblyTable,
+};
+pub use crate::shaper::{
+    AIRTIME_FRAGMENT_IMPULSE_Q16, ChiralAirtimeCore, ChiralAirtimeShaper,
+    ChiralAirtimeShaperConfig, ChiralTrafficLane, DEFAULT_BESOV_CAP,
+    DEFAULT_DUTY_CYCLE_BESOV_COLLAR, DEFAULT_MAX_HETEROCHIRAL_QUEUE, DEFAULT_MAX_HOMOCHIRAL_QUEUE,
+    DEFAULT_NU_BASE_Q12, DEFAULT_WINDING_P_TOR, DEFAULT_WINDING_Q_POL, ShapedPacket,
+    ShaperDispatchDecision, ShaperEnqueueError, ShaperPollOutcome, ShaperRoutingClass,
+    ShaperTelemetry, classify_kind, estimated_fragment_count, select_route_peers,
 };
 
 /// Errors surfaced by `mesh-radio` framing, KISS TNC decoding, reassembly, or `DaemonNode` bridging.

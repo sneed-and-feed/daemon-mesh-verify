@@ -2,7 +2,7 @@
 //!
 //! Includes:
 //! - `ct_dudect_harness_sanity_check` (fast, always-on): verifies Welch's t-test math and
-//!   confirms all three cryptographic targets produce exact expected outcomes.
+//!   confirms all four cryptographic/kernel targets produce exact expected outcomes.
 //! - `ct_dudect_timing_regression_suite` (`#[ignore]`, run in `--release` via
 //!   `cargo test --release -p sim-eval --features pq-mldsa --test ct_dudect -- --ignored --nocapture`):
 //!   evaluates interleaved fixed-vs-random timing classes with deterministic PRNG and
@@ -11,6 +11,8 @@
 //!   2. `mesh_iroh::gossip::BlindedGossipEnvelope::open` (invalid MAC vs valid MAC / invalid pad)
 //!   3. `sim_core::verify_agile` hybrid combiner (under `pq-mldsa`, Ed25519-half tamper vs
 //!      ML-DSA-44-half tamper; falls back to Ed25519 invalid-sig class check without `pq-mldsa`).
+//!   4. `mesh_iroh::chiral_dyadic::ChiralDyadicCell64::step` + `besov_peak_norm(1)` (`ZERO`
+//!      cells vs full-scale chaotic Q16.16 cells across 64 deterministic fixtures).
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +24,7 @@ use mesh_codec::envelope::{
     BLINDED_GOSSIP_WIRE_BYTES, epoch_aad_bytes, pad_plaintext, seal_padded_with_primitives,
     unpad_plaintext,
 };
+use mesh_iroh::chiral_dyadic::{ChiralDyadicCell64, DYADIC_SHELLS};
 use mesh_iroh::gossip::{BlindedGossipEnvelope, GossipDelta, GossipError};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -347,6 +350,55 @@ fn build_verify_agile_fixtures() -> (
     )
 }
 
+struct ChiralDyadicFixtures {
+    zero_cells: Vec<ChiralDyadicCell64>,
+    chaotic_cells: Vec<ChiralDyadicCell64>,
+    nu_base_q12: [u16; 64],
+    besov_cap: [u64; 64],
+    pitch_q12: [u16; 64],
+}
+
+fn build_chiral_dyadic_fixtures() -> ChiralDyadicFixtures {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xDEC7_4004);
+    let mut zero_cells = Vec::with_capacity(64);
+    let mut chaotic_cells = Vec::with_capacity(64);
+    let mut nu_base_q12 = [0u16; 64];
+    let mut besov_cap = [0u64; 64];
+    let mut pitch_q12 = [0u16; 64];
+
+    for i in 0..64usize {
+        zero_cells.push(ChiralDyadicCell64::ZERO);
+        let mut u_plus = [0i32; DYADIC_SHELLS];
+        let mut u_minus = [0i32; DYADIC_SHELLS];
+        for s in 0..DYADIC_SHELLS {
+            u_plus[s] = rng.next_u32() as i32;
+            u_minus[s] = rng.next_u32() as i32;
+        }
+        // Inject explicit full-scale Q16.16 & i32 boundary corners on the first few fixtures.
+        if i == 0 {
+            u_plus[0] = i32::MIN;
+            u_minus[0] = i32::MAX;
+            u_plus[7] = i32::MAX;
+            u_minus[7] = i32::MIN;
+        } else if i == 1 {
+            u_plus = [i32::MIN; DYADIC_SHELLS];
+            u_minus = [i32::MAX; DYADIC_SHELLS];
+        }
+        chaotic_cells.push(ChiralDyadicCell64 { u_plus, u_minus });
+        nu_base_q12[i] = 1 + ((rng.next_u32() as u16) % 512);
+        besov_cap[i] = (rng.next_u64() % 524_289) << 4;
+        pitch_q12[i] = (rng.next_u32() as u16) % 4097;
+    }
+
+    ChiralDyadicFixtures {
+        zero_cells,
+        chaotic_cells,
+        nu_base_q12,
+        besov_cap,
+        pitch_q12,
+    }
+}
+
 #[test]
 fn ct_dudect_harness_sanity_check() {
     // 1. Welch's t-test math sanity: identical distributions -> |t| < 2.0; shifted -> |t| > 10.0.
@@ -435,6 +487,32 @@ fn ct_dudect_harness_sanity_check() {
     let (pk, cid, body, sig0, sig1) = build_verify_agile_fixtures();
     assert!(verify_agile(&pk, 11, DOMAIN_REVOCATION, &cid, &body, &sig0).is_err());
     assert!(verify_agile(&pk, 11, DOMAIN_REVOCATION, &cid, &body, &sig1).is_err());
+
+    // 5. Target 4 functional check: ChiralDyadicCell64::step + besov_peak_norm(1)
+    //    across all 64 ZERO vs chaotic Q16.16 fixtures preserves L^2 non-increase.
+    let dyadic_fx = build_chiral_dyadic_fixtures();
+    for i in 0..64usize {
+        let mut z = dyadic_fx.zero_cells[i];
+        z.step(
+            dyadic_fx.nu_base_q12[i],
+            dyadic_fx.besov_cap[i],
+            dyadic_fx.pitch_q12[i],
+        );
+        assert_eq!(z, ChiralDyadicCell64::ZERO);
+        assert_eq!(z.besov_peak_norm(1), 0);
+
+        let mut c = dyadic_fx.chaotic_cells[i];
+        let l2_before = c.l2_energy_u128();
+        assert!(l2_before > 0);
+        c.step(
+            dyadic_fx.nu_base_q12[i],
+            dyadic_fx.besov_cap[i],
+            dyadic_fx.pitch_q12[i],
+        );
+        let l2_after = c.l2_energy_u128();
+        assert!(l2_after <= l2_before);
+        let _norm1 = c.besov_peak_norm(1);
+    }
 }
 
 #[test]
@@ -587,5 +665,53 @@ fn ct_dudect_timing_regression_suite() {
         verify_res.t_stat.abs() < WELCH_T_THRESHOLD,
         "verify_agile timing divergence exceeded threshold: |t| = {:.4} >= {WELCH_T_THRESHOLD}",
         verify_res.t_stat.abs()
+    );
+
+    // -----------------------------------------------------------------------
+    // 4. ChiralDyadicCell64::step + besov_peak_norm(1) (ZERO vs chaotic Q16.16)
+    // -----------------------------------------------------------------------
+    let dyadic_fx = build_chiral_dyadic_fixtures();
+    let dyadic_res = measure_interleaved(
+        0xDEC7_4004,
+        400,
+        4_000,
+        64,
+        |idx| {
+            let slot = idx & 63;
+            let mut cell = black_box(dyadic_fx.zero_cells[slot]);
+            cell.step(
+                black_box(dyadic_fx.nu_base_q12[slot]),
+                black_box(dyadic_fx.besov_cap[slot]),
+                black_box(dyadic_fx.pitch_q12[slot]),
+            );
+            let _ = black_box(cell.besov_peak_norm(1));
+            let _ = black_box(cell);
+        },
+        |idx| {
+            let slot = idx & 63;
+            let mut cell = black_box(dyadic_fx.chaotic_cells[slot]);
+            cell.step(
+                black_box(dyadic_fx.nu_base_q12[slot]),
+                black_box(dyadic_fx.besov_cap[slot]),
+                black_box(dyadic_fx.pitch_q12[slot]),
+            );
+            let _ = black_box(cell.besov_peak_norm(1));
+            let _ = black_box(cell);
+        },
+    );
+    println!(
+        "[ct_dudect] mesh_iroh::ChiralDyadicCell64::step + besov_peak_norm(1) (ZERO vs chaotic Q16.16): |t| = {:.4} (t={:+.4}, n0={}, n1={}, mean0={:.1}ns, mean1={:.1}ns, threshold={:.1})",
+        dyadic_res.t_stat.abs(),
+        dyadic_res.t_stat,
+        dyadic_res.n0,
+        dyadic_res.n1,
+        dyadic_res.mean0_ns,
+        dyadic_res.mean1_ns,
+        WELCH_T_THRESHOLD,
+    );
+    assert!(
+        dyadic_res.t_stat.abs() < WELCH_T_THRESHOLD,
+        "ChiralDyadicCell64::step + besov_peak_norm(1) timing divergence exceeded threshold: |t| = {:.4} >= {WELCH_T_THRESHOLD}",
+        dyadic_res.t_stat.abs()
     );
 }

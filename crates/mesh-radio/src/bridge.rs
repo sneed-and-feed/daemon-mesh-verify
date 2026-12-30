@@ -6,12 +6,13 @@
 //! blinded revocations/faults/rotations), `DaemonNode::evaluate_local_bundle` (640 B classic
 //! warm auth cells + 640 B receipts), and `mesh-oracle` K-of-N `OracleQuorumReport`s.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mesh_codec::wire_cell::WireProfile;
+use mesh_iroh::chiral_dyadic::HelicalTorusTopology;
 use mesh_iroh::gossip::{BlindedGossipEnvelope, GossipDelta};
 use mesh_iroh::wire::{PolicyReceiptFrame, WireFrame};
 use mesh_iroh::{AppPolicyContext, DaemonNode, SessionBinding};
@@ -26,6 +27,10 @@ use crate::frame::{
 };
 use crate::kiss::{kiss_decode_frames, kiss_encode_frame};
 use crate::reassembly::{ReassembledMessage, ReassemblyTable};
+use crate::shaper::{
+    ChiralAirtimeShaper, ChiralTrafficLane, ShaperPollOutcome, ShaperRoutingClass,
+    select_route_peers,
+};
 
 /// Maximum single UDP KISS datagram receive buffer size (covers KISS-escaped 640 B MTU frames).
 const UDP_KISS_RECV_BUF_BYTES: usize = 4096;
@@ -223,6 +228,27 @@ pub enum RadioBridgeOutcome {
     AuthReceiptReceived(PolicyReceiptFrame),
     /// Decoded a DAG-CBOR K-of-N [`OracleQuorumReport`] received over radio.
     OracleReportReceived(OracleQuorumReport),
+}
+
+/// Outcome returned by [`RadioMeshBridge::send_shaped_next`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapedSendOutcome {
+    /// A packet was dequeued and transmitted to the selected helical-torus next-hop peers.
+    Sent {
+        kind: RadioPayloadKind,
+        lane: ChiralTrafficLane,
+        routing: ShaperRoutingClass,
+        besov_airtime_norm: u64,
+        fragments_sent: usize,
+        peers_contacted: usize,
+    },
+    /// Heterochiral bulk traffic was deferred because the Besov duty-cycle collar is saturated.
+    Paced {
+        besov_airtime_norm: u64,
+        pending_bulk: usize,
+    },
+    /// Both shaper queues were empty (zero fragments transmitted).
+    Idle { besov_airtime_norm: u64 },
 }
 
 /// Bridge connecting a low-MTU packet-radio [`ReassemblyTable`] directly to a live [`DaemonNode`]
@@ -435,6 +461,55 @@ impl RadioMeshBridge {
                 Ok(Some((outcome, src)))
             }
             None => Ok(None),
+        }
+    }
+
+    /// Opt-in chiral airtime-shaped transmit helper: polls `shaper` under `link.profile()`,
+    /// resolves the two helical-torus next-hop peers (`±q mod N` toroidal chords for `Gossip256`,
+    /// `±1 mod N` poloidal local links for bulk), and transmits each KISS-framed fragment.
+    ///
+    /// Existing `send_*` methods are untouched to preserve Gate 6 `radio_link_budget.csv` parity.
+    pub async fn send_shaped_next<Id: Ord + Copy>(
+        &self,
+        link: &UdpRadioLink,
+        shaper: &mut ChiralAirtimeShaper<Vec<u8>>,
+        topo: &HelicalTorusTopology<Id>,
+        self_id: Id,
+        peer_addrs: &BTreeMap<Id, SocketAddr>,
+    ) -> Result<ShapedSendOutcome, RadioError> {
+        match shaper.poll_outcome(link.profile()) {
+            ShaperPollOutcome::Dispatched(pkt) => {
+                let mut fragments_sent = 0usize;
+                let mut peers_contacted = 0usize;
+                if let Some(next_hops) = select_route_peers(topo, self_id, pkt.lane) {
+                    let msg_id = self.alloc_msg_id();
+                    for peer_id in next_hops {
+                        if let Some(&addr) = peer_addrs.get(&peer_id) {
+                            fragments_sent +=
+                                link.send_payload(addr, pkt.kind, msg_id, &pkt.item).await?;
+                            peers_contacted += 1;
+                        }
+                    }
+                }
+                Ok(ShapedSendOutcome::Sent {
+                    kind: pkt.kind,
+                    lane: pkt.lane,
+                    routing: pkt.routing,
+                    besov_airtime_norm: pkt.besov_airtime_norm,
+                    fragments_sent,
+                    peers_contacted,
+                })
+            }
+            ShaperPollOutcome::Paced {
+                besov_airtime_norm,
+                pending_bulk,
+            } => Ok(ShapedSendOutcome::Paced {
+                besov_airtime_norm,
+                pending_bulk,
+            }),
+            ShaperPollOutcome::Idle { besov_airtime_norm } => {
+                Ok(ShapedSendOutcome::Idle { besov_airtime_norm })
+            }
         }
     }
 }
@@ -984,6 +1059,176 @@ mod tests {
             decoded_report,
             Some(RadioBridgeOutcome::OracleReportReceived(r)) if r == report
         ));
+
+        drop(bridge_a);
+        drop(bridge_b);
+        Arc::try_unwrap(node_a)
+            .expect("unwrap node A")
+            .shutdown()
+            .await
+            .expect("shutdown node A");
+        Arc::try_unwrap(node_b)
+            .expect("unwrap node B")
+            .shutdown()
+            .await
+            .expect("shutdown node B");
+    }
+
+    #[tokio::test]
+    async fn send_shaped_next_routes_i5_revocation_over_toroidal_chords_under_640b_congestion() {
+        let (kp_root, _kp_a, _kp_b, seed_a, seed_b, manifest, state, _epoch_cid) =
+            build_manifest_and_state(44);
+
+        let node_a = spawn_isolated_node(PEER_A_DID, seed_a, manifest.clone(), state.clone()).await;
+        let node_b = spawn_isolated_node(PEER_B_DID, seed_b, manifest, state).await;
+
+        let profile = RadioMtuProfile::MeshtasticLoRa237;
+        let link_a = UdpRadioLink::bind_loopback(profile)
+            .await
+            .expect("bind link A");
+        let link_pol_plus = UdpRadioLink::bind_loopback(profile)
+            .await
+            .expect("bind pol +1");
+        let link_pol_minus = UdpRadioLink::bind_loopback(profile)
+            .await
+            .expect("bind pol -1");
+        let link_tor_plus = UdpRadioLink::bind_loopback(profile)
+            .await
+            .expect("bind tor +q");
+        let link_tor_minus = UdpRadioLink::bind_loopback(profile)
+            .await
+            .expect("bind tor -q");
+
+        // 5-node C_5(1, 2) helical torus:
+        // ring = [10, 20, 30, 40, 50], self = 10 (idx 0):
+        // poloidal (±1) -> [20, 50], toroidal (±2) -> [30, 40].
+        let peers: BTreeSet<u64> = [10, 20, 30, 40, 50].into_iter().collect();
+        let topo = HelicalTorusTopology::new(&peers, 2).expect("C_5(1, 2)");
+        let mut peer_addrs = BTreeMap::new();
+        peer_addrs.insert(10u64, link_a.local_addr().expect("addr 10"));
+        peer_addrs.insert(20u64, link_pol_plus.local_addr().expect("addr 20"));
+        peer_addrs.insert(30u64, link_tor_plus.local_addr().expect("addr 30"));
+        peer_addrs.insert(40u64, link_tor_minus.local_addr().expect("addr 40"));
+        peer_addrs.insert(50u64, link_pol_minus.local_addr().expect("addr 50"));
+
+        let bridge_a = RadioMeshBridge::new(Arc::clone(&node_a), profile);
+        let bridge_b = RadioMeshBridge::new(Arc::clone(&node_b), profile);
+
+        let mut shaper: ChiralAirtimeShaper<Vec<u8>> =
+            ChiralAirtimeShaper::with_default_config(profile);
+
+        // Saturate heterochiral lane with 3 x 640 B bulk auth cells (9 frags -> above 6-frag collar).
+        for idx in 0..3u8 {
+            shaper
+                .enqueue(RadioPayloadKind::AuthCell640, 640, vec![0x40 + idx; 640])
+                .expect("enqueue 640B bulk");
+        }
+        let paced = bridge_a
+            .send_shaped_next(&link_a, &mut shaper, &topo, 10, &peer_addrs)
+            .await
+            .expect("send shaped paced");
+        assert!(matches!(
+            paced,
+            ShapedSendOutcome::Paced {
+                pending_bulk: 3,
+                ..
+            }
+        ));
+        assert_eq!(link_a.stats().tx_frames, 0);
+
+        // Enqueue 256 B RatchetStrict I5 revocation -> MUST bypass saturated bulk immediately over toroidal chords [30, 40]!
+        let target_cid = blake3_cid(b"test/chiral-shaper-rev", b"urgent-i5-revocation");
+        let rev = SignedRevocation::sign(
+            &kp_root,
+            RevocationBody {
+                target_cid: Some(target_cid),
+                target_did: None,
+                issuer: ROOT_DID,
+                timestamp: NOW_TS,
+            },
+        )
+        .expect("sign revocation");
+        let envelope = node_a
+            .gossip()
+            .seal_ratcheted_delta(&GossipDelta::RevocationNotice(rev))
+            .expect("seal ratcheted delta");
+        let raw_256 = envelope.to_bytes().to_vec();
+        assert_eq!(raw_256.len(), 256);
+
+        shaper
+            .enqueue(RadioPayloadKind::Gossip256, raw_256.len(), raw_256)
+            .expect("enqueue gossip 256");
+
+        let sent = bridge_a
+            .send_shaped_next(&link_a, &mut shaper, &topo, 10, &peer_addrs)
+            .await
+            .expect("send shaped urgent gossip");
+        assert!(matches!(
+            sent,
+            ShapedSendOutcome::Sent {
+                kind: RadioPayloadKind::Gossip256,
+                lane: ChiralTrafficLane::HomochiralToroidal,
+                routing: ShaperRoutingClass::ToroidalChord,
+                fragments_sent: 4, // 2 frags x 2 toroidal chord peers (30 and 40)
+                peers_contacted: 2,
+                ..
+            }
+        ));
+
+        // Receive 2 fragments on toroidal neighbor 30 and apply revocation into live node_b!
+        let f1 = timeout(
+            Duration::from_secs(3),
+            bridge_b.recv_and_ingest_one(&link_tor_plus, None),
+        )
+        .await
+        .expect("tor frag 1 timeout")
+        .expect("tor frag 1 ok");
+        assert!(f1.is_none());
+
+        let f2 = timeout(
+            Duration::from_secs(3),
+            bridge_b.recv_and_ingest_one(&link_tor_plus, None),
+        )
+        .await
+        .expect("tor frag 2 timeout")
+        .expect("tor frag 2 ok")
+        .expect("reassembled toroidal revocation");
+        assert!(matches!(
+            f2.0,
+            RadioBridgeOutcome::GossipApplied(GossipDelta::RevocationNotice(applied))
+                if applied.body.target_cid == Some(target_cid)
+        ));
+        assert!(node_b.revoked_full_cids_snapshot().contains(&target_cid));
+
+        // Tick airtime until Besov norm subsides, then verify bulk routes over poloidal neighbors [20, 50].
+        for _ in 0..16 {
+            if shaper.besov_airtime_norm() <= shaper.config().duty_cycle_besov_collar {
+                break;
+            }
+            shaper.tick_airtime();
+        }
+        let bulk_sent = bridge_a
+            .send_shaped_next(&link_a, &mut shaper, &topo, 10, &peer_addrs)
+            .await
+            .expect("send shaped bulk");
+        assert!(matches!(
+            bulk_sent,
+            ShapedSendOutcome::Sent {
+                kind: RadioPayloadKind::AuthCell640,
+                lane: ChiralTrafficLane::HeterochiralPoloidal,
+                routing: ShaperRoutingClass::PoloidalLocal,
+                fragments_sent: 6, // 3 frags x 2 poloidal local peers (20 and 50)
+                peers_contacted: 2,
+                ..
+            }
+        ));
+
+        let (pol_frag, _) = timeout(Duration::from_secs(3), link_pol_plus.recv_fragment())
+            .await
+            .expect("pol frag timeout")
+            .expect("pol frag ok");
+        assert_eq!(pol_frag.kind, RadioPayloadKind::AuthCell640);
+        assert_eq!(pol_frag.frag_total, 3);
 
         drop(bridge_a);
         drop(bridge_b);

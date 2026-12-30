@@ -40,11 +40,16 @@ use tracing::debug;
 
 pub use a2a_proxy::{A2aGuardProxy, A2aProxyOutcome};
 pub use continuity_guard::{
-    CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector,
+    CONTINUITY_RING_CAPACITY, ContinuityVerdict, CyclicThrashDetector, DEFAULT_DYADIC_BESOV_CAP,
+    DEFAULT_DYADIC_NU_BASE_Q12, DEFAULT_DYADIC_REVISIT_IMPULSE_Q16,
+    DEFAULT_DYADIC_SPEND_BANACH_CAP, DEFAULT_DYADIC_SPEND_SCALE_SHIFT,
+    DEFAULT_DYADIC_THRASH_ENSTROPHY_COLLAR, DEFAULT_DYADIC_WINDING_P, DEFAULT_DYADIC_WINDING_Q,
     DEFAULT_MORSE_CHI2_INTEGER_RATIO, DEFAULT_MORSE_EWMA_SHIFT, DEFAULT_MORSE_MIN_BASELINE_DELTA,
-    DOMAIN_CONTINUITY_DEFAULT_ARGS, DOMAIN_CONTINUITY_TOOL_ID, IntegerMorseSpendGate,
+    DOMAIN_CONTINUITY_DEFAULT_ARGS, DOMAIN_CONTINUITY_TOOL_ID, DYADIC_FP_RING_CAPACITY,
+    DyadicBanachConfig, DyadicBanachGuard, DyadicBanachVerdict, IntegerMorseSpendGate,
     InvocationFingerprint, MAX_THRASH_PERIOD_K, MorseSpendGateConfig, MorseSpendStatus,
-    MorseSpendVerdict, discrete_morse_product_i128, is_strict_morse_extremum, tool_name_cid,
+    MorseSpendVerdict, discrete_morse_product_i128, fingerprint_tag_u64, is_strict_morse_extremum,
+    tool_name_cid,
 };
 pub use descriptor_pin::{
     AnnotationOverrides, DOMAIN_MCP_TOOL_DESCRIPTOR, DescriptorRegistry, EffectiveAnnotations,
@@ -77,6 +82,7 @@ pub use mcp::{
     MCP_SERVER_VERSION, McpGuardServer, McpInvokeMeta, McpMeshAuth, ResolvedAuthContext,
     StaticAuthContextProvider, param_schema_to_json_schema, serve_mcp_tcp, serve_mcp_tcp_once,
 };
+pub use mesh_iroh::chiral_dyadic::{ChiralDyadicCell64, HelicalPhaseT2};
 pub use monitor::{
     BoxFuture, DEFAULT_DISCOVERY_TTL_MS, DOMAIN_MONITOR_LEASE_NONCE, EnforcementMode, ProtocolEra,
     ReferenceMonitorConfig, ReferenceMonitorProxy, UpstreamBackend,

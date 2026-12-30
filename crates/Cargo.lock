@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-mesh-cli"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "iroh",
  "mesh-codec",
@@ -2601,14 +2601,14 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mesh-codec"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "mesh-guard"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-iroh"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-oracle"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "iroh",
@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-radio"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "iroh",
@@ -4187,7 +4187,7 @@ dependencies = [
 
 [[package]]
 name = "sim-channel"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "rand 0.8.8",
  "rand_chacha",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "sim-core"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "ciborium",
@@ -4215,7 +4215,7 @@ dependencies = [
 
 [[package]]
 name = "sim-eval"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "ciborium",
@@ -4238,7 +4238,7 @@ dependencies = [
 
 [[package]]
 name = "sim-policy"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "cedar-policy",
  "cedar-policy-symcc",

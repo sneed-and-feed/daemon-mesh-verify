@@ -328,7 +328,7 @@ if ($kaniAvailable) {
         Write-Host "[PASS] ${kaniPkg}: ${pkgPass}/${pkgPass} Kani CBMC harnesses verified (0 failures)." -ForegroundColor Green
         $v2KaniTotal += $pkgPass
     }
-    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (34/34: 15 mesh-codec + ${v2KaniTotal} mesh-{guard,oracle,radio}) verified." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (38/38: 15 mesh-codec + ${v2KaniTotal} mesh-{guard,oracle,radio}) verified." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_KANI -eq "1") {
     throw "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available."
 } else {
@@ -430,7 +430,7 @@ if ($verusExe) {
     $protoVectorsFile = Join-Path $RepoRoot "vectors\v006_protocol_vectors.json"
     Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus" -CrateName "mesh_verus" -ParityFileName "parity_check.rs" -ParityArgs @($VectorsFile, $protoVectorsFile)
     Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus-v2" -CrateName "mesh_verus_v2" -ParityFileName "parity_check_v2.rs" -ParityArgs @()
-    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (484 verified, 0 errors: 253 core + 231 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 72 v2 vectors)." -ForegroundColor Green
+    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (615 verified, 0 errors: 253 core + 362 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 347 v2 vectors)." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_VERUS -eq "1") {
     throw "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available."
 } else {

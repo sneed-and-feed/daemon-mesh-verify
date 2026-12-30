@@ -1,9 +1,9 @@
 [package]
 name = "mesh-verus-v2"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "CC0-1.0"
-description = "Standalone Verus unbounded verification crate for daemon-mesh-verify v0.2.0 pillars (mesh-guard, mesh-oracle, mesh-radio)"
+description = "Standalone Verus unbounded verification crate for daemon-mesh-verify v0.2.1 pillars (mesh-iroh, mesh-guard, mesh-oracle, mesh-radio)"
 
 # Intentionally excluded from crates/Cargo.toml workspace members so standard
 # cargo test / Miri / Kani builds never require the verus binary, and keeping

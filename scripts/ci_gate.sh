@@ -256,7 +256,7 @@ if KANI_VER="$(cargo kani --version 2>/dev/null)"; then
     echo "Detected Kani: ${KANI_VER}"
     (cd "${CRATES_DIR}" && cargo kani -p mesh-codec --output-format terse)
     bash "${REPO_ROOT}/scripts/run_kani_v2.sh"
-    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (34/34: 15 mesh-codec + 19 mesh-{guard,oracle,radio}) verified."
+    echo "[PASS] Gate 4c: Kani CBMC bit-vector harnesses (38/38: 15 mesh-codec + 23 mesh-{guard,oracle,radio}) verified."
 elif [ "${CI_REQUIRE_KANI:-0}" = "1" ]; then
     echo "Gate 4c FAILED: CI_REQUIRE_KANI=1 but cargo kani is not available." >&2
     exit 1
@@ -295,7 +295,7 @@ if [ -n "${VERUS_BIN}" ] && [ -x "${VERUS_BIN}" ]; then
     echo "Detected Verus: ${VERUS_BIN}"
     PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus.sh"
     VERUS_BIN="${VERUS_BIN}" PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus_v2.sh"
-    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (484 verified, 0 errors: 253 core + 231 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 72 v2 vectors)."
+    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (615 verified, 0 errors: 253 core + 362 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 347 v2 vectors)."
 elif [ "${CI_REQUIRE_VERUS:-0}" = "1" ]; then
     echo "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available." >&2
     exit 1

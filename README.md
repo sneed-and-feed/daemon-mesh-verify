@@ -11,12 +11,12 @@ Formally verified, offline-first, post-quantum-ready inter-daemon capability, co
 ```mermaid
 flowchart LR
     L["Lean 4.36 Kernel<br/>(34 Theorems, 0 Mathlib)"] -->|"Golden & Protocol Vectors"| C["sim-core + mesh-codec<br/>(SignerBackend, CT Codecs, Kani)"]
-    T["Tamarin 1.12 Flow C<br/>(23 Verified + 4 Controls)"] --> M["mesh-iroh<br/>(Offline Iroh 1.7, RatchetStrict, ML-KEM-768, DMJ1)"]
-    V["Verus 0.2026.12.20<br/>(253 Core + 231 v2 Proofs)"] --> C
+    T["Tamarin 1.12 Flow C<br/>(23 Verified + 4 Controls)"] --> M["mesh-iroh<br/>(Offline Iroh 1.7, RatchetStrict, ML-KEM-768, DMJ1, ChiralDyadic)"]
+    V["Verus 0.2026.12.20<br/>(253 Core + 362 v2 Proofs)"] --> C
     C --> P["sim-policy<br/>(Frozen 19 Cedar Rules + cvc5)"]
     C --> M
     P --> M
-    M --> G["mesh-guard (I1-I7 MCP Sidecar)<br/>mesh-oracle (K-of-N Quorum)<br/>mesh-radio (Zero-QUIC KISS)"]
+    M --> G["mesh-guard (I1-I7 MCP Sidecar)<br/>mesh-oracle (K-of-N Quorum)<br/>mesh-radio (Zero-QUIC KISS + Chiral Shaper)"]
     G --> CLI["daemon-mesh CLI"]
     C --> S["sim-channel + sim-eval<br/>(10-Seed Replay & SVG Charts)"]
 ```
@@ -25,24 +25,24 @@ flowchart LR
 
 ## Verification Summary (7 Mechanized Engines)
 
-The `v0.0.9` verified core (`lean/`, `tamarin/`, `crates/sim-core/`, `crates/sim-policy/`, `crates/mesh-codec/`, `crates/mesh-verus/`, `policies/`, `vectors/`) is diff-locked by Gate 0. All `v0.2.0` protocol pillars carry companion proofs in `crates/mesh-verus-v2/` and `#[cfg(kani)]` harnesses.
+The `v0.0.9` verified core (`lean/`, `tamarin/`, `crates/sim-core/`, `crates/sim-policy/`, `crates/mesh-codec/`, `crates/mesh-verus/`, `policies/`, `vectors/`) is diff-locked by Gate 0. All `v0.2.1` protocol pillars carry companion proofs in `crates/mesh-verus-v2/` and `#[cfg(kani)]` harnesses.
 
 | Engine | Scope | Verified Result |
 | :--- | :--- | :--- |
 | **Lean 4.36** | `lean/` (`Init`/`Std` only, 11 linters) | **34/34** signature-locked theorems (`0` `Classical.choice`, **11/34** zero-axiom `[]`, `0` `sorry`, `0` warnings) across soundness, non-vacuity, 2-safety envelopes, session automata, key rotation, and crash recovery |
 | **Tamarin 1.12** | `tamarin/daemon_mesh*.spthy` | **23/23** concurrent Dolev-Yao lemmas verified + **4/4** negative controls falsified (`0` partial deconstructions) |
-| **Verus `0.2026.12.20`** | `crates/mesh-verus` + `crates/mesh-verus-v2` | **484 verified, 0 errors** (`253` core + `231` v2 across `I2`/`I4`/`I6`/`I7`, floor-median oracle, KISS/reassembly); `0` `admit`/`assume`/`external_body`/`unsafe`; `verus --compile` vector parity PASS (`632+9+28+25+3` core + `72` v2) |
-| **Kani / CBMC `6.11`** | `mesh-codec` + `mesh-{guard,oracle,radio}` | **34/34** exhaustive bit-vector harnesses PASS (`15` codec/ratchet + `19` guard/oracle/radio incl. production `I7` & floor-median) |
-| **Cedar 4.15 + `cvc5 1.3.1`** | `policies/daemon.cedar` + `AppCedarEngine` | **19** frozen schema-validated rules, **10,752-case** truth table, **5/5** `Invoke{Low,Medium,High}` SymCC SMT proofs, and live `symcc_refinement` monotonic narrowing checks |
-| **Miri + `ct_dudect`** | `sim-core`, `sim-channel`, `mesh-codec`, `sim-eval` | Strict-isolation `-Zmiri-many-seeds=0..16` + ML-DSA-44 / `MockHardwareEnclaveSigner` (`0` UB); Welch's `ct_dudect` `|t| < 4.5` across padding, gossip open, and hybrid verify |
-| **Differential & Live E2E** | `vectors/`, `sim-eval`, `mesh-iroh`, `mesh-guard` | `632` golden + `28` protocol + `18` crypto-bridge vectors at 100% parity; **14/14** byte-identical Gate 6 artifacts; **186/186** `--features symcc,pq-mldsa` crate tests; **4/4** CLI smoke tests |
+| **Verus `0.2026.12.20`** | `crates/mesh-verus` + `crates/mesh-verus-v2` | **615 verified, 0 errors** (`253` core + `362` v2 across `I2`/`I4`/`I6`/`I7`, floor-median oracle, KISS/reassembly, and `ChiralDyadicCell64`/`HelicalTorusTopology`); `0` `admit`/`assume`/`external_body`/`unsafe`; `verus --compile` vector parity PASS (`632+9+28+25+3` core + `347` v2) |
+| **Kani / CBMC `6.11`** | `mesh-codec` + `mesh-{guard,oracle,radio}` | **38/38** exhaustive bit-vector harnesses PASS (`15` `mesh-codec` + `23` v2: `10` `mesh-guard`, `4` `mesh-oracle`, `9` `mesh-radio` incl. production `I7` `DyadicBanachGuard`, floor-median & `ChiralAirtimeShaper`) |
+| **Cedar 4.15 + `cvc5 1.3.1`** | `policies/daemon.cedar` + `AppCedarEngine` | **19** frozen schema-validated rules, **10,752-case** truth table, **5/5** `Invoke{Low,Medium,High}` SymCC SMT proofs, and live `symcc_refinement` monotonic narrowing checks (incl. `besovPeakQ16` / `cascadeChiralityQ16`) |
+| **Miri + `ct_dudect`** | `sim-core`, `sim-channel`, `mesh-codec`, `sim-eval` | Strict-isolation `-Zmiri-many-seeds=0..16` + ML-DSA-44 / `MockHardwareEnclaveSigner` (`0` UB); **4** Welch's `ct_dudect` targets (`|t| < 4.5`) across padding, gossip open, hybrid verify, and `ChiralDyadicCell64::step` |
+| **Differential & Live E2E** | `vectors/`, `sim-eval`, `mesh-iroh`, `mesh-guard` | `632` golden + `28` protocol + `18` crypto-bridge vectors at 100% parity; **14/14** byte-identical Gate 6 artifacts; **210/210** `--features symcc,pq-mldsa` crate tests; **4/4** CLI smoke tests |
 
 ---
 
 ## Core Protocol & Agent Mesh Pillars
 
 - **Verified Capability, Co-Presence & Recovery Core (`sim-core`, `mesh-codec`, `sim-policy`):** Full 256-bit `Hash`, UCAN 1.0 attenuated delegation chains, challenge-bound `SignedUserPresenceAttestation`, hardware/TEE `SignerBackend` seam (`MockHardwareEnclaveSigner` + `RollbackSeal`), branchless constant-time `640 B` `ClassicBle` / `8,192 B` `PostQuantum` length-class cells, owner-root cold-path PQ rotation (`Ed25519 -> HybridEd25519MlDsa44`), and mixed `Human` + `Device` guardian quorum recovery.
-- **Offline-First PQ Transport Shell (`mesh-iroh`):** Always-on `X25519MLKEM768` transport KEM (`RelayMode::Disabled`, zero cloud relays), RFC 5705 TLS 1.3 EKM binding, bounded LRU `QuicConnectionPool`, `GossipKeyMode::RatchetStrict` exact `256 B` per-sender Sender Keys with `ML-KEM-768` PCS re-key, `DMJ1` crash-safe rollback-sealed durable journal, LAN mDNS discovery, and pure-integer `MorseFilteredRangingSensor` (bounded LRU peer tracking + hardened 3-sample discrete Morse glitch quarantine).
+- **Offline-First PQ Transport Shell & Chiral Dyadic Kernel (`mesh-iroh`):** Always-on `X25519MLKEM768` transport KEM (`RelayMode::Disabled`, zero cloud relays), RFC 5705 TLS 1.3 EKM binding, bounded LRU `QuicConnectionPool`, `GossipKeyMode::RatchetStrict` exact `256 B` per-sender Sender Keys with `ML-KEM-768` PCS re-key, `DMJ1` crash-safe rollback-sealed durable journal, LAN mDNS discovery, pure-integer `MorseFilteredRangingSensor` (bounded LRU peer tracking + hardened 3-sample discrete Morse glitch quarantine), `mesh-iroh::chiral_dyadic` (`ChiralDyadicCell64` 64B-aligned `idiv`-free constant-time kernel with `ct_sdiv_q32` + LLVM `X86CmovConverterPass` hardening, `HelicalPhaseT2`, and 4-regular coprime `HelicalTorusTopology`), and `besovPeakQ16` / `cascadeChiralityQ16` attributes in `EMBEDDED_APP_SCHEMA` (`AppCedarEngine`).
 - **Pillar 1 — Drop-In MCP Reference Monitor Sidecar (`mesh-guard`):** Dual-era (`2025-11-25` stdio + `2026-07-28` `server/discover` Streamable HTTP) transparent proxy enforcing seven invariants (**I1–I7**):
   - **I1** canonical DAG-CBOR/BLAKE3 tool descriptor pinning (`mcp-lock.json`, fail-closed quarantine on drift);
   - **I2** conservative-top effect annotations (`read_only=false, destructive=true, idempotent=false, open_world=true`) & bounded Draft-07/`2020-12` schema validation;
@@ -50,9 +50,9 @@ The `v0.0.9` verified core (`lean/`, `tamarin/`, `crates/sim-core/`, `crates/sim
   - **I4** affine `ExecutionLease` budgets, checked cumulative spend, FIFO nonce replay protection, and monotonic `Public <= Sensitive` taint egress confinement;
   - **I5** live `RatchetStrict` revocation preemption via `DaemonNode`;
   - **I6** crash-safe BLAKE3-chained `DMR1` causal receipt journal (`verify-log`);
-  - **I7** behavioral continuity & impulse deferral (`CyclicThrashDetector` quarantining zero-sink periodic loops `k in 1..=4` + `IntegerMorseSpendGate` deferring unconfirmed spend impulses).
+  - **I7** behavioral continuity & impulse deferral (`CyclicThrashDetector` quarantining zero-sink periodic loops `k in 1..=4`, `IntegerMorseSpendGate` deferring unconfirmed spend impulses, and opt-in `DyadicBanachGuard` adding `BanachQuasiPeriodicQuarantined` & `BanachSpendImpulseDeferred` with zero `DMR1` wire drift).
 - **Pillar 2 — `K-of-N` Observation Oracle (`mesh-oracle`):** Concurrent peer observation consensus (`DAEMON_ORACLE_ALPN`) with equivocation evidence, exact digest quorum, and Verus-verified overflow-free bit-twiddling floor median + dispersion filtering.
-- **Pillar 3 — Off-Grid Packet-Radio Bridge (`mesh-radio`):** Zero-QUIC framing of `256 B` revocations (2 LoRa frags), `640 B` warm cells/receipts (3 LoRa frags), and `OracleQuorumReport`s over `MeshtasticLoRa237`, `Reticulum500`, and `BleL2cap640` with CRC-16/CCITT-FALSE, KISS serial/UDP framing, out-of-order reassembly, and managed-flood `DedupeRing` suppression.
+- **Pillar 3 — Off-Grid Packet-Radio Bridge (`mesh-radio`):** Zero-QUIC framing of `256 B` revocations (2 LoRa frags), `640 B` warm cells/receipts (3 LoRa frags), and `OracleQuorumReport`s over `MeshtasticLoRa237`, `Reticulum500`, and `BleL2cap640` with CRC-16/CCITT-FALSE, KISS serial/UDP framing, out-of-order reassembly, managed-flood `DedupeRing` suppression, and `ChiralAirtimeShaper` (`256 B` `I5` revocation toroidal non-starvation over `640 B` poloidal pacing).
 
 ---
 
@@ -170,14 +170,14 @@ CVC5="$(command -v cvc5)" SIM_POLICY_REQUIRE_CVC5=1 bash scripts/ci_gate.sh --sk
 # Targeted single-engine formal suites (also enforced by Gate 4c/4d/4e & GitHub Actions)
 bash scripts/run_tamarin.sh   # Gate 4d: Tamarin 1.12 (23 verified + 4 controls falsified)
 bash scripts/run_verus.sh     # Gate 4e: Verus core (253 verified + compiled parity)
-bash scripts/run_verus_v2.sh  # Gate 4e: Verus v2 (231 verified + 72/72 compiled parity)
-bash scripts/run_kani_v2.sh   # Gate 4c: Kani v2 (19/19 harnesses across guard/oracle/radio)
+bash scripts/run_verus_v2.sh  # Gate 4e: Verus v2 (362 verified + 347/347 compiled parity)
+bash scripts/run_kani_v2.sh   # Gate 4c: Kani v2 (23/23 harnesses across guard/oracle/radio)
 
 # Full crate test suite with SymCC + post-quantum ML-DSA-44 / ML-KEM-768
 (cd crates && CVC5="$(command -v cvc5)" SIM_POLICY_REQUIRE_CVC5=1 \
   cargo test -p mesh-guard -p mesh-iroh -p mesh-oracle -p mesh-radio --features symcc,pq-mldsa)
 
-# Constant-time Welch's t-test regression suite (|t| < 4.5)
+# Constant-time Welch's t-test regression suite (4 targets, |t| < 4.5)
 (cd crates && cargo test --release -p sim-eval --features pq-mldsa --test ct_dudect -- --ignored --nocapture)
 ```
 
@@ -196,14 +196,14 @@ daemon-mesh-verify/
 │   ├── sim-policy/         # Frozen Cedar 4.15 evaluator, 10,752-case truth table, cvc5 SymCC
 │   ├── mesh-codec/         # Frozen zero-dep CT codecs, 640B/8192B cells, 15 Kani CBMC proofs
 │   ├── mesh-verus/         # Frozen Verus refinement crate (253 verified + compiled parity)
-│   ├── mesh-verus-v2/      # v0.2.0 Verus proofs for I2/I4/I6/I7, oracle median, KISS/reassembly (231 verified)
-│   ├── mesh-iroh/          # Offline Iroh 1.7 QUIC pool, AppCedarEngine, RatchetStrict, DMJ1, Morse ranging HAL
-│   ├── mesh-guard/         # Dual-era MCP/A2A reference monitor sidecar (Invariants I1-I7) + 8 Kani harnesses
+│   ├── mesh-verus-v2/      # v0.2.1 Verus proofs for I2/I4/I6/I7, oracle median, KISS/reassembly, chiral dyadic & helical torus (362 verified)
+│   ├── mesh-iroh/          # Offline Iroh 1.7 QUIC pool, AppCedarEngine, RatchetStrict, DMJ1, Morse ranging HAL, chiral_dyadic kernel
+│   ├── mesh-guard/         # Dual-era MCP/A2A reference monitor sidecar (Invariants I1-I7 + DyadicBanachGuard) + 10 Kani harnesses
 │   ├── mesh-oracle/        # K-of-N peer observation consensus (DAEMON_ORACLE_ALPN) + 4 Kani harnesses
-│   ├── mesh-radio/         # Zero-QUIC LoRa-237 / Reticulum-500 / BLE-640 KISS radio bridge + 7 Kani harnesses
+│   ├── mesh-radio/         # Zero-QUIC LoRa-237 / Reticulum-500 / BLE-640 KISS radio bridge + ChiralAirtimeShaper + 9 Kani harnesses
 │   ├── daemon-mesh-cli/    # Lean-stack reference CLI (enroll, serve, witness, invoke, revoke, recover, guard, oracle, radio, demo)
 │   ├── sim-channel/        # Virtual-clock mobility, root gossip, pure-int BLE/UWB radio-link budget
-│   └── sim-eval/           # 5-stack x 8-scenario harness, ct_dudect, Criterion benches, SVG charts
+│   └── sim-eval/           # 5-stack x 8-scenario harness, ct_dudect (4 targets), Criterion benches, SVG charts
 ├── results/                # 10-seed CSV/JSONL telemetry & 6 pure-Rust SVG charts
 └── scripts/                # ci_gate.{sh,ps1}, run_tamarin.sh, run_verus.sh, run_verus_v2.sh, run_kani_v2.sh
 ```

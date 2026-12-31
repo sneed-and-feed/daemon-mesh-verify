@@ -1,14 +1,28 @@
-//! `mesh-guard` — Local MCP JSON-RPC 2.0 and A2A v1.0 Agent Tool Guardrail Proxy.
+//! `mesh-guard` — Dual-Era MCP JSON-RPC 2.0 Reference Monitor Sidecar (`I1–I7`) and
+//! A2A v1.0 Agent Tool Guardrail Proxy.
 //!
-//! Sits directly in front of local AI agent tool execution and enforces fail-closed
-//! authorization through:
-//! 1. Strict `sim_core::ParamSchema` argument validation (before touching any executor).
-//! 2. Minimum security [`Tier`] and capability scope attenuation (`scope_sub`) checks.
-//! 3. Optional or required K-of-N [`mesh_oracle::OracleQuorumReport`] verification.
-//! 4. Local [`mesh_iroh::DaemonNode::evaluate_local_bundle`] combining the formally
-//!    verified `sim-core` cryptographic/protocol kernel with user-authored `DaemonApp`
-//!    Cedar 4.15 application policies (`AppCedarEngine`).
-//! 5. Deterministic BLAKE3 `receipt_cid` generation and strictly gated tool execution.
+//! Provides two composition layers over `sim-core`, `mesh-iroh`, `AppCedarEngine`, and
+//! `mesh-oracle`:
+//! 1. **Drop-in Reference Monitor Proxy ([`monitor::ReferenceMonitorProxy`]):** Mediates
+//!    stateful (`2024-11-05` / `2025-11-25` stdio) and stateless (`2026-07-28` Streamable
+//!    HTTP) MCP servers across seven invariants:
+//!    - **I1** canonical DAG-CBOR/BLAKE3 tool descriptor pinning ([`descriptor_pin`]).
+//!    - **I2** conservative-top effect annotations & bounded Draft-07/`2020-12` schema
+//!      validation ([`descriptor_pin`], [`schema_guard`]).
+//!    - **I3** lossless structural argument projection into `AppCedarEngine` ([`schema_guard`]).
+//!    - **I4** affine [`ExecutionLease`] budgets, checked cumulative spend, bounded FIFO
+//!      nonce replay protection, and monotonic `Public <= Sensitive` taint egress confinement
+//!      ([`lease_ledger`]).
+//!    - **I5** live `RatchetStrict` revocation preemption via [`mesh_iroh::DaemonNode`].
+//!    - **I6** crash-safe BLAKE3-chained `DMR1` causal receipt journal ([`lease_ledger`]).
+//!    - **I7** optional behavioral continuity (`CyclicThrashDetector`), pure-integer
+//!      3-point discrete Morse spend-impulse deferral (`IntegerMorseSpendGate`), and
+//!      multi-scale `DyadicBanachGuard` ([`continuity_guard`], wired in
+//!      [`lease_ledger::SessionLeaseLedger::reserve`]).
+//! 2. **Direct Guardrail & A2A Proxy ([`LocalToolGuardrail`], [`A2aGuardProxy`], [`McpGuardServer`]):**
+//!    Enforces `sim_core::ParamSchema`, minimum [`Tier`] & `scope_sub` attenuation, optional
+//!    K-of-N [`mesh_oracle::OracleQuorumReport`] verification, `DaemonNode::evaluate_local_bundle`,
+//!    deterministic BLAKE3 `receipt_cid` generation, and strictly gated local tool execution.
 
 #![forbid(unsafe_code)]
 

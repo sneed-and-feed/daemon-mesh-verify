@@ -3,7 +3,7 @@ name = "daemon-mesh-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Reference CLI for offline-first Daemon Mesh enrollment, live QUIC/mDNS serving, UWB witness receipts, 640 B warm invocation, forward-secret Sender-Key revocation, and owner-root recovery"
+description = "Reference CLI for offline-first Daemon Mesh enrollment, live QUIC/mDNS serving, UWB witness receipts, 640 B warm invocation, forward-secret Sender-Key revocation, owner-root recovery, MCP reference monitor sidecar (guard), K-of-N oracle, off-grid KISS radio bridge, and 8-stage demo"
 
 [[bin]]
 name = "daemon-mesh"

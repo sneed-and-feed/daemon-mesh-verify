@@ -1,5 +1,7 @@
 //! Live P2P QUIC `OracleHandler` (`DAEMON_ORACLE_ALPN`) and pooled concurrent
-//! K-of-N observation collector (`collect_oracle_quorum`).
+//! K-of-N observation collectors (`collect_oracle_quorum` and
+//! `collect_oracle_quorum_with_clock`, which samples the clock post-RPC to avoid
+//! second-boundary future-timestamp races).
 
 use std::collections::BTreeMap;
 use std::fmt;

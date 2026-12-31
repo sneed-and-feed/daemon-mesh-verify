@@ -1,5 +1,7 @@
 //! Live multi-node QUIC proximity witness protocol (`DAEMON_WITNESS_ALPN`),
-//! `RangingSensor` HAL seam, `WitnessProvider`, and injectable `Clock` boundary.
+//! `RangingSensor` HAL seam (including pure-integer [`MorseFilteredRangingSensor`] with
+//! bounded LRU peer tracking and 3-sample discrete Morse glitch quarantine),
+//! `WitnessProvider`, and injectable `Clock` boundary.
 //!
 //! Isolates ONLY the thin physical distance-measurement sensor behind `RangingSensor`,
 //! while witness challenge/receipt exchange, channel binding, and Ed25519 signing execute

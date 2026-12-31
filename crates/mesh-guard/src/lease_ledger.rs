@@ -1,7 +1,13 @@
 //! Affine session leases, monotonic information-flow sensitivity lattice, and
 //! crash-safe causal hash-chained receipt journal (`DMR1`) for `mesh-guard`.
 //!
-//! Enforces Reference Monitor Invariants I4 and I6:
+//! Enforces Reference Monitor Invariants I4, I6, and optional I7:
+//! - **I7 (Behavioral Continuity, Morse Spend-Impulse & Dyadic Banach Gates, optional):**
+//!   * When configured on [`SessionBudgetPolicy`], [`CyclicThrashDetector`] quarantines
+//!     zero-sink periodic loops (`k in 1..=4`), [`IntegerMorseSpendGate`] defers
+//!     unconfirmed spend impulses via 3-point discrete Morse evaluation, and
+//!     [`DyadicBanachGuard`] adds multi-scale spend staircase deferral and quasi-periodic
+//!     zero-sink quarantine with zero `DMR1` wire drift when disabled.
 //! - **I4 (Affine Session Leases & Monotonic Information-Flow Confinement):**
 //!   * Pre-commit atomic reservation before any upstream I/O: checks at-most-once
 //!     nonce replay (bounded FIFO `BTreeSet` ring), total call budget, per-tool

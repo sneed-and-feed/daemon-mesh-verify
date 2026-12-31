@@ -1,5 +1,7 @@
-//! Reference Monitor Proxy Core composing Invariants I1–I6 over Wave 1 primitives
-//! (`descriptor_pin`, `schema_guard`, `lease_ledger`, `app_policy`, and `DaemonNode`).
+//! Reference Monitor Proxy Core composing Invariants I1–I7 (with optional I7 behavioral
+//! continuity, Morse spend-impulse, and `DyadicBanachGuard` gates via [`SessionLeaseLedger`])
+//! over `descriptor_pin`, `schema_guard`, `lease_ledger`, `continuity_guard`, `app_policy`,
+//! and `DaemonNode`.
 //!
 //! Mediates dual-era MCP JSON-RPC 2.0 traffic:
 //! - Legacy/stateful MCP (`2024-11-05` / `2025-11-25`) via `initialize` + `tools/list` + `tools/call`.
@@ -190,7 +192,8 @@ impl Default for ReferenceMonitorConfig {
     }
 }
 
-/// Drop-in MCP Reference Monitor Proxy composing Invariants I1–I6 across 1 or N upstream backends.
+/// Drop-in MCP Reference Monitor Proxy composing Invariants I1–I7 (with optional I7 gates
+/// configured on [`crate::SessionBudgetPolicy`]) across 1 or N upstream backends.
 #[derive(Debug)]
 pub struct ReferenceMonitorProxy {
     node: Arc<DaemonNode>,
@@ -1005,7 +1008,7 @@ impl ReferenceMonitorProxy {
             diagnostics.push(format!("audit-policy-denied:{deny_reason:?}"));
         }
 
-        // 6. Pre-commit reserve an affine `ExecutionLease` in `SessionLeaseLedger` (Invariant I4).
+        // 6. Pre-commit reserve an affine `ExecutionLease` in `SessionLeaseLedger` (Invariants I4 & optional I7).
         //    Only derive an at-most-once replay nonce from explicit `_meta["daemonMesh/leaseNonceHex"]`
         //    or an inline `_mesh.meta.request_id` so synthetic `StaticAuthContextProvider` IDs
         //    starting at 1 do not collide against persisted `consumed_nonces` across restarts.

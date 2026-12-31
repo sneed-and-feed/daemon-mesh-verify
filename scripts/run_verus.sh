@@ -9,6 +9,7 @@ VERUS_LIB="${VERUS_CRATE_SRC}/lib.rs"
 PARITY_SRC="${VERUS_CRATE_DIR}/parity_check.rs"
 GOLDEN_VECTORS="${REPO_ROOT}/vectors/lean_golden_vectors.json"
 PROTOCOL_VECTORS="${REPO_ROOT}/vectors/v006_protocol_vectors.json"
+EXPECTED_VERUS_CORE_VERIFIED=253
 
 # Locate Verus binary (PATH first, then default local install path).
 if command -v verus >/dev/null 2>&1; then
@@ -61,6 +62,11 @@ fi
 
 if ! printf '%s\n' "${VERUS_OUT}" | grep -Eq 'verification results:: [0-9]+ verified, 0 errors'; then
     echo "ERROR: Expected 'verification results:: <N> verified, 0 errors' in Verus output" >&2
+    exit 1
+fi
+ACTUAL_VERIFIED="$(printf '%s\n' "${VERUS_OUT}" | grep -Eo 'verification results:: [0-9]+ verified, 0 errors' | tail -n 1 | grep -Eo '[0-9]+' | head -n 1)"
+if [ -z "${ACTUAL_VERIFIED}" ] || [ "${ACTUAL_VERIFIED}" -ne "${EXPECTED_VERUS_CORE_VERIFIED}" ]; then
+    echo "ERROR: Verus core verified count drift: actual=${ACTUAL_VERIFIED:-<none>}, expected=${EXPECTED_VERUS_CORE_VERIFIED}." >&2
     exit 1
 fi
 

@@ -230,7 +230,7 @@ jobs:
           chmod +x scripts/run_verus.sh
           bash scripts/run_verus.sh
 
-      - name: Verify v2 unbounded Rust refinement proofs (362 verified, 0 errors) and compiled golden parity (347 vectors)
+      - name: Verify v2 unbounded Rust refinement proofs (420 verified, 0 errors) and compiled golden parity (451 vectors)
         run: |
           chmod +x scripts/run_verus_v2.sh
           bash scripts/run_verus_v2.sh

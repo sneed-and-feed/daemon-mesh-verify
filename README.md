@@ -12,7 +12,7 @@ Formally verified, offline-first, post-quantum-ready inter-daemon capability, co
 flowchart LR
     L["Lean 4.36 Kernel<br/>(34 Theorems, 0 Mathlib)"] -->|"Golden & Protocol Vectors"| C["sim-core + mesh-codec<br/>(SignerBackend, CT Codecs, Kani)"]
     T["Tamarin 1.12 Flow C<br/>(23 Verified + 4 Controls)"] --> M["mesh-iroh<br/>(Offline Iroh 1.7, RatchetStrict, ML-KEM-768, DMJ1, ChiralDyadic)"]
-    V["Verus 0.2026.12.20<br/>(253 Core + 362 v2 Proofs)"] --> C
+    V["Verus 0.2026.12.20<br/>(253 Core + 420 v2 Proofs)"] --> C
     C --> P["sim-policy<br/>(Frozen 19 Cedar Rules + cvc5)"]
     C --> M
     P --> M
@@ -31,7 +31,7 @@ The `v0.0.9` verified core (`lean/`, `tamarin/`, `crates/sim-core/`, `crates/sim
 | :--- | :--- | :--- |
 | **Lean 4.36** | `lean/` (`Init`/`Std` only, 11 linters) | **34/34** signature-locked theorems (`0` `Classical.choice`, **11/34** zero-axiom `[]`, `0` `sorry`, `0` warnings) across soundness, non-vacuity, 2-safety envelopes, session automata, key rotation, and crash recovery |
 | **Tamarin 1.12** | `tamarin/daemon_mesh*.spthy` | **23/23** concurrent Dolev-Yao lemmas verified + **4/4** negative controls falsified (`0` partial deconstructions) |
-| **Verus `0.2026.12.20`** | `crates/mesh-verus` + `crates/mesh-verus-v2` | **615 verified, 0 errors** (`253` core + `362` v2 across `I2`/`I4`/`I6`/`I7`, floor-median oracle, KISS/reassembly, and `ChiralDyadicCell64`/`HelicalTorusTopology` at `4f3d8f5`); `0` `admit`/`assume`/`external_body`/`unsafe`; `verus --compile` vector parity PASS (`632+9+28+25+3` core + `347` v2 recorded at `4f3d8f5`, plus Q54 reciprocal sweep added in `fcedb6c`) |
+| **Verus `0.2026.12.20`** | `crates/mesh-verus` + `crates/mesh-verus-v2` | **673 verified, 0 errors** (`253` core + `420` v2 across `I2`/`I4`/`I6`/`I7`, floor-median oracle, KISS/reassembly, and `ChiralDyadicCell64`/Q54 reciprocal/`HelicalTorusTopology`); `0` `admit`/`assume`/`external_body`/`unsafe`; `verus --compile` vector parity PASS (`632+9+28+25+3` core + `451` v2) |
 | **Kani / CBMC `6.11`** | `mesh-codec` + `mesh-{guard,oracle,radio}` | **38/38** exhaustive bit-vector harnesses PASS (`15` `mesh-codec` + `23` v2: `10` `mesh-guard`, `4` `mesh-oracle`, `9` `mesh-radio` incl. production `I7` `DyadicBanachGuard`, floor-median & `ChiralAirtimeShaper`) |
 | **Cedar 4.15 + `cvc5 1.3.1`** | `policies/daemon.cedar` + `AppCedarEngine` | **19** frozen schema-validated rules, **10,752-case** truth table, **5/5** `Invoke{Low,Medium,High}` SymCC SMT proofs, and live `symcc_refinement` monotonic narrowing checks (incl. `besovPeakQ16` / `cascadeChiralityQ16`) |
 | **Miri + `ct_dudect`** | `sim-core`, `sim-channel`, `mesh-codec`, `sim-eval` | Strict-isolation `-Zmiri-many-seeds=0..16` + ML-DSA-44 / `MockHardwareEnclaveSigner` (`0` UB); **4** Welch's `ct_dudect` targets (`|t| < 4.5`) across padding, gossip open, hybrid verify, and `ChiralDyadicCell64::step` |
@@ -170,7 +170,7 @@ CVC5="$(command -v cvc5)" SIM_POLICY_REQUIRE_CVC5=1 bash scripts/ci_gate.sh --sk
 # Targeted single-engine formal suites (also enforced by Gate 4c/4d/4e & GitHub Actions)
 bash scripts/run_tamarin.sh   # Gate 4d: Tamarin 1.12 (23 verified + 4 controls falsified)
 bash scripts/run_verus.sh     # Gate 4e: Verus core (253 verified + compiled parity)
-bash scripts/run_verus_v2.sh  # Gate 4e: Verus v2 (362 verified + 347/347 compiled parity)
+bash scripts/run_verus_v2.sh  # Gate 4e: Verus v2 (420 verified + 451/451 compiled parity)
 bash scripts/run_kani_v2.sh   # Gate 4c: Kani v2 (23/23 harnesses across guard/oracle/radio)
 
 # Full crate test suite with SymCC + post-quantum ML-DSA-44 / ML-KEM-768
@@ -197,7 +197,7 @@ daemon-mesh-verify/
 │   ├── sim-policy/         # Frozen Cedar 4.15 evaluator, 10,752-case truth table, cvc5 SymCC
 │   ├── mesh-codec/         # Frozen zero-dep CT codecs, 640B/8192B cells, 15 Kani CBMC proofs
 │   ├── mesh-verus/         # Frozen Verus refinement crate (253 verified + compiled parity)
-│   ├── mesh-verus-v2/      # v0.2.1 Verus proofs for I2/I4/I6/I7, oracle median, KISS/reassembly, chiral dyadic & helical torus (362 verified)
+│   ├── mesh-verus-v2/      # v0.2.1 Verus proofs for I2/I4/I6/I7, oracle median, KISS/reassembly, chiral dyadic & helical torus (420 verified)
 │   ├── mesh-iroh/          # Offline Iroh 1.7 QUIC pool, AppCedarEngine, RatchetStrict, DMJ1, Morse ranging HAL, chiral_dyadic kernel
 │   ├── mesh-guard/         # Dual-era MCP/A2A reference monitor sidecar (Invariants I1-I7 + DyadicBanachGuard) + 10 Kani harnesses
 │   ├── mesh-oracle/        # K-of-N peer observation consensus (DAEMON_ORACLE_ALPN) + 4 Kani harnesses

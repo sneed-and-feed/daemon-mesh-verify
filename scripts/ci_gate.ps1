@@ -362,7 +362,9 @@ function Invoke-VerusSuite {
         [string]$CrateFolder,
         [string]$CrateName,
         [string]$ParityFileName,
-        [string[]]$ParityArgs
+        [string[]]$ParityArgs,
+        [int]$ExpectedVerified,
+        [int]$ExpectedParityVectors = 0
     )
     $verusDir = Split-Path -Parent $VerusExe
     $verusCrateDir = Join-Path $CratesDir $CrateFolder
@@ -389,8 +391,13 @@ function Invoke-VerusSuite {
     try {
         $libRelPath = "crates\$CrateFolder\src\lib.rs"
         $verusOut = Invoke-Captured -WorkDir $RepoRoot -Command $VerusExe -Arguments @("--compile", "--crate-type=lib", "--crate-name", $CrateName, $libRelPath, "--out-dir", $tmpVerusDir)
-        if ($verusOut -notmatch "verification results:: [0-9]+ verified, 0 errors") {
+        $verusMatch = [regex]::Match($verusOut, "verification results:: ([0-9]+) verified, 0 errors")
+        if (-not $verusMatch.Success) {
             throw "Gate 4e FAILED: expected 'verification results:: <N> verified, 0 errors' in Verus output for $CrateFolder."
+        }
+        $actualVerified = [int]$verusMatch.Groups[1].Value
+        if ($actualVerified -ne $ExpectedVerified) {
+            throw "Gate 4e FAILED: Verus verified count drift for ${CrateFolder}: actual=${actualVerified}, expected=${ExpectedVerified} (update pinned constants and documented counts in README.md, RESULTS.md, .github/workflows/ci.yml, and scripts/ci_gate.{sh,ps1})."
         }
         $rlibPath = Join-Path $tmpVerusDir "lib${CrateName}.rlib"
         if (-not (Test-Path $rlibPath)) {
@@ -417,7 +424,14 @@ function Invoke-VerusSuite {
         } finally {
             $env:RUSTUP_TOOLCHAIN = $prevToolchain
         }
-        Invoke-Checked -WorkDir $RepoRoot -Command $parityExe -Arguments $ParityArgs
+        $parityOut = Invoke-Captured -WorkDir $RepoRoot -Command $parityExe -Arguments $ParityArgs
+        if ($ExpectedParityVectors -gt 0) {
+            $parityMatch = [regex]::Match($parityOut, "total=([0-9]+) PASS")
+            if (-not $parityMatch.Success -or [int]$parityMatch.Groups[1].Value -ne $ExpectedParityVectors) {
+                $actualParity = if ($parityMatch.Success) { $parityMatch.Groups[1].Value } else { "<none>" }
+                throw "Gate 4e FAILED: Verus parity vector count drift for ${CrateFolder}: actual=${actualParity}, expected=${ExpectedParityVectors}."
+            }
+        }
     } finally {
         Remove-Item -Path $tmpVerusDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -428,9 +442,9 @@ $verusExe = if ($verusCmd) { $verusCmd.Source } else { $null }
 if ($verusExe) {
     Write-Host "Detected Verus at $verusExe"
     $protoVectorsFile = Join-Path $RepoRoot "vectors\v006_protocol_vectors.json"
-    Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus" -CrateName "mesh_verus" -ParityFileName "parity_check.rs" -ParityArgs @($VectorsFile, $protoVectorsFile)
-    Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus-v2" -CrateName "mesh_verus_v2" -ParityFileName "parity_check_v2.rs" -ParityArgs @()
-    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (615 verified, 0 errors: 253 core + 362 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 347 v2 vectors)." -ForegroundColor Green
+    Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus" -CrateName "mesh_verus" -ParityFileName "parity_check.rs" -ParityArgs @($VectorsFile, $protoVectorsFile) -ExpectedVerified 253
+    Invoke-VerusSuite -VerusExe $verusExe -CrateFolder "mesh-verus-v2" -CrateName "mesh_verus_v2" -ParityFileName "parity_check_v2.rs" -ParityArgs @() -ExpectedVerified 420 -ExpectedParityVectors 451
+    Write-Host "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (673 verified, 0 errors: 253 core + 420 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 451 v2 vectors)." -ForegroundColor Green
 } elseif ($env:CI_REQUIRE_VERUS -eq "1") {
     throw "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available."
 } else {
@@ -585,6 +599,61 @@ foreach ($shV2 in @("run_kani_v2.sh", "run_verus_v2.sh")) {
 foreach ($psV2 in @("mesh-verus-v2", "parity_check_v2.rs", "mesh-guard", "mesh-oracle", "mesh-radio")) {
     if ($psText -notmatch [regex]::Escape($psV2)) {
         throw "Gate 8 FAILED: scripts/ci_gate.ps1 missing v2 enforcement reference '$psV2'."
+    }
+}
+
+# Pin advertised Verus proof & parity counts in docs/CI to the exact constants enforced by Gate 4e
+$runVerusText = Get-Content (Join-Path $RepoRoot "scripts\run_verus.sh") -Raw
+$runVerusV2Text = Get-Content (Join-Path $RepoRoot "scripts\run_verus_v2.sh") -Raw
+$mCore = [regex]::Match($runVerusText, "(?m)^EXPECTED_VERUS_CORE_VERIFIED=([0-9]+)")
+$mV2 = [regex]::Match($runVerusV2Text, "(?m)^EXPECTED_VERUS_V2_VERIFIED=([0-9]+)")
+$mV2Par = [regex]::Match($runVerusV2Text, "(?m)^EXPECTED_VERUS_V2_PARITY_VECTORS=([0-9]+)")
+if (-not ($mCore.Success -and $mV2.Success -and $mV2Par.Success)) {
+    throw "Gate 8 FAILED: missing EXPECTED_VERUS_* pinned constants in scripts/run_verus*.sh."
+}
+$pinnedCore = [int]$mCore.Groups[1].Value
+$pinnedV2 = [int]$mV2.Groups[1].Value
+$pinnedV2Par = [int]$mV2Par.Groups[1].Value
+$pinnedTotal = $pinnedCore + $pinnedV2
+
+foreach ($docName in @("README.md", "RESULTS.md")) {
+    $docText = Get-Content (Join-Path $RepoRoot $docName) -Raw
+    foreach ($needle in @(
+        "**$pinnedTotal verified, 0 errors**",
+        "``$pinnedCore`` core + ``$pinnedV2`` v2",
+        "``$pinnedV2Par`` v2"
+    )) {
+        if (-not $docText.Contains($needle)) {
+            throw "Gate 8 FAILED: $docName drifted from pinned Verus counts (missing '$needle')."
+        }
+    }
+}
+foreach ($needle in @(
+    "($pinnedCore verified, 0 errors)",
+    "($pinnedV2 verified, 0 errors)",
+    "($pinnedV2Par vectors)"
+)) {
+    if (-not $ymlText.Contains($needle)) {
+        throw "Gate 8 FAILED: .github/workflows/ci.yml drifted from pinned Verus counts (missing '$needle')."
+    }
+}
+foreach ($needle in @(
+    "-ExpectedVerified $pinnedCore",
+    "-ExpectedVerified $pinnedV2",
+    "-ExpectedParityVectors $pinnedV2Par",
+    "$pinnedTotal verified, 0 errors: $pinnedCore core + $pinnedV2 v2",
+    "+ $pinnedV2Par v2 vectors"
+)) {
+    if (-not $psText.Contains($needle)) {
+        throw "Gate 8 FAILED: scripts/ci_gate.ps1 drifted from pinned Verus counts (missing '$needle')."
+    }
+}
+foreach ($needle in @(
+    "$pinnedTotal verified, 0 errors: $pinnedCore core + $pinnedV2 v2",
+    "+ $pinnedV2Par v2 vectors"
+)) {
+    if (-not $shText.Contains($needle)) {
+        throw "Gate 8 FAILED: scripts/ci_gate.sh drifted from pinned Verus counts (missing '$needle')."
     }
 }
 

@@ -295,7 +295,7 @@ if [ -n "${VERUS_BIN}" ] && [ -x "${VERUS_BIN}" ]; then
     echo "Detected Verus: ${VERUS_BIN}"
     PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus.sh"
     VERUS_BIN="${VERUS_BIN}" PATH="$(dirname "${VERUS_BIN}"):${PATH}" bash "${REPO_ROOT}/scripts/run_verus_v2.sh"
-    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (615 verified, 0 errors: 253 core + 362 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 347 v2 vectors)."
+    echo "[PASS] Gate 4e: Verus unbounded refinement + verus --compile parity verified (673 verified, 0 errors: 253 core + 420 v2; 632 golden + 9 root_transition + 28 protocol + 25 LEB128 + 3 crash_recovery + 451 v2 vectors)."
 elif [ "${CI_REQUIRE_VERUS:-0}" = "1" ]; then
     echo "Gate 4e FAILED: CI_REQUIRE_VERUS=1 but verus is not available." >&2
     exit 1
@@ -434,6 +434,56 @@ done
 for ps_v2 in "mesh-verus-v2" "parity_check_v2.rs" "mesh-guard" "mesh-oracle" "mesh-radio"; do
     if ! grep -Fq "${ps_v2}" "${CI_PS}"; then
         echo "Gate 8 FAILED: scripts/ci_gate.ps1 missing v2 enforcement reference '${ps_v2}'." >&2
+        exit 1
+    fi
+done
+
+# Pin advertised Verus proof & parity counts in docs/CI to the exact constants enforced by Gate 4e
+PINNED_VERUS_CORE="$(grep -E '^EXPECTED_VERUS_CORE_VERIFIED=[0-9]+' "${REPO_ROOT}/scripts/run_verus.sh" | head -n 1 | cut -d= -f2 | tr -d '\r')"
+PINNED_VERUS_V2="$(grep -E '^EXPECTED_VERUS_V2_VERIFIED=[0-9]+' "${REPO_ROOT}/scripts/run_verus_v2.sh" | head -n 1 | cut -d= -f2 | tr -d '\r')"
+PINNED_VERUS_V2_PARITY="$(grep -E '^EXPECTED_VERUS_V2_PARITY_VECTORS=[0-9]+' "${REPO_ROOT}/scripts/run_verus_v2.sh" | head -n 1 | cut -d= -f2 | tr -d '\r')"
+if [ -z "${PINNED_VERUS_CORE}" ] || [ -z "${PINNED_VERUS_V2}" ] || [ -z "${PINNED_VERUS_V2_PARITY}" ]; then
+    echo "Gate 8 FAILED: missing EXPECTED_VERUS_* pinned constants in scripts/run_verus*.sh." >&2
+    exit 1
+fi
+PINNED_VERUS_TOTAL=$((PINNED_VERUS_CORE + PINNED_VERUS_V2))
+
+for doc_file in "${REPO_ROOT}/README.md" "${REPO_ROOT}/RESULTS.md"; do
+    for needle in \
+        "**${PINNED_VERUS_TOTAL} verified, 0 errors**" \
+        "\`${PINNED_VERUS_CORE}\` core + \`${PINNED_VERUS_V2}\` v2" \
+        "\`${PINNED_VERUS_V2_PARITY}\` v2"; do
+        if ! grep -Fq -- "${needle}" "${doc_file}"; then
+            echo "Gate 8 FAILED: $(basename "${doc_file}") drifted from pinned Verus counts (missing '${needle}')." >&2
+            exit 1
+        fi
+    done
+done
+for needle in \
+    "(${PINNED_VERUS_CORE} verified, 0 errors)" \
+    "(${PINNED_VERUS_V2} verified, 0 errors)" \
+    "(${PINNED_VERUS_V2_PARITY} vectors)"; do
+    if ! grep -Fq -- "${needle}" "${CI_YML}"; then
+        echo "Gate 8 FAILED: .github/workflows/ci.yml drifted from pinned Verus counts (missing '${needle}')." >&2
+        exit 1
+    fi
+done
+for needle in \
+    "-ExpectedVerified ${PINNED_VERUS_CORE}" \
+    "-ExpectedVerified ${PINNED_VERUS_V2}" \
+    "-ExpectedParityVectors ${PINNED_VERUS_V2_PARITY}" \
+    "${PINNED_VERUS_TOTAL} verified, 0 errors: ${PINNED_VERUS_CORE} core + ${PINNED_VERUS_V2} v2" \
+    "+ ${PINNED_VERUS_V2_PARITY} v2 vectors"; do
+    if ! grep -Fq -- "${needle}" "${CI_PS}"; then
+        echo "Gate 8 FAILED: scripts/ci_gate.ps1 drifted from pinned Verus counts (missing '${needle}')." >&2
+        exit 1
+    fi
+done
+for needle in \
+    "${PINNED_VERUS_TOTAL} verified, 0 errors: ${PINNED_VERUS_CORE} core + ${PINNED_VERUS_V2} v2" \
+    "+ ${PINNED_VERUS_V2_PARITY} v2 vectors"; do
+    if ! grep -Fq -- "${needle}" "${CI_SH}"; then
+        echo "Gate 8 FAILED: scripts/ci_gate.sh drifted from pinned Verus counts (missing '${needle}')." >&2
         exit 1
     fi
 done

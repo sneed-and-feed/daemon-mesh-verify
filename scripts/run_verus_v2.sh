@@ -7,6 +7,8 @@ VERUS_CRATE_DIR="${REPO_ROOT}/crates/mesh-verus-v2"
 VERUS_CRATE_SRC="${VERUS_CRATE_DIR}/src"
 VERUS_LIB="${VERUS_CRATE_SRC}/lib.rs"
 PARITY_SRC="${VERUS_CRATE_DIR}/parity_check_v2.rs"
+EXPECTED_VERUS_V2_VERIFIED=420
+EXPECTED_VERUS_V2_PARITY_VECTORS=451
 
 # Locate Verus binary (VERUS_BIN env, PATH, or default local install path).
 if [ -n "${VERUS_BIN:-}" ] && [ -x "${VERUS_BIN}" ]; then
@@ -63,6 +65,11 @@ if ! printf '%s\n' "${VERUS_OUT}" | grep -Eq 'verification results:: [0-9]+ veri
     echo "ERROR: Expected 'verification results:: <N> verified, 0 errors' in Verus output" >&2
     exit 1
 fi
+ACTUAL_VERIFIED="$(printf '%s\n' "${VERUS_OUT}" | grep -Eo 'verification results:: [0-9]+ verified, 0 errors' | tail -n 1 | grep -Eo '[0-9]+' | head -n 1)"
+if [ -z "${ACTUAL_VERIFIED}" ] || [ "${ACTUAL_VERIFIED}" -ne "${EXPECTED_VERUS_V2_VERIFIED}" ]; then
+    echo "ERROR: Verus v2 verified count drift: actual=${ACTUAL_VERIFIED:-<none>}, expected=${EXPECTED_VERUS_V2_VERIFIED} (update EXPECTED_VERUS_V2_VERIFIED and documented counts in README.md, RESULTS.md, .github/workflows/ci.yml, and scripts/ci_gate.{sh,ps1})." >&2
+    exit 1
+fi
 
 RLIB_PATH="${TMP_DIR}/libmesh_verus_v2.rlib"
 if [ ! -f "${RLIB_PATH}" ]; then
@@ -97,7 +104,13 @@ else
 fi
 
 echo "==> Executing Verus v2 compiled golden parity harness..."
-"${TMP_DIR}/parity_check_v2"
+PARITY_OUT="$("${TMP_DIR}/parity_check_v2")"
+echo "${PARITY_OUT}"
+ACTUAL_PARITY="$(printf '%s\n' "${PARITY_OUT}" | grep -Eo 'total=[0-9]+ PASS' | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
+if [ -z "${ACTUAL_PARITY}" ] || [ "${ACTUAL_PARITY}" -ne "${EXPECTED_VERUS_V2_PARITY_VECTORS}" ]; then
+    echo "ERROR: Verus v2 compiled parity vector count drift: actual=${ACTUAL_PARITY:-<none>}, expected=${EXPECTED_VERUS_V2_PARITY_VECTORS} (update EXPECTED_VERUS_V2_PARITY_VECTORS and documented counts)." >&2
+    exit 1
+fi
 PARITY_END_NS="$(date +%s%N)"
 PARITY_MS=$(( (PARITY_END_NS - PARITY_START_NS) / 1000000 ))
 TOTAL_MS=$(( (PARITY_END_NS - TOTAL_START_NS) / 1000000 ))
